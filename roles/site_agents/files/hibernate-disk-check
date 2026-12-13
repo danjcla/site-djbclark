@@ -218,5 +218,11 @@ if [[ -z "$HERMES_TO" ]]; then
     HERMES_TO="telegram:838808636:44132"
 fi
 
-"${HERMES_BIN:-$HOME/.local/bin/hermes}" send -t "$HERMES_TO" \
-    "Low disk space for hibernation: ${MSG}" >/dev/null 2>&1 || true
+HERMES_CLI="${HERMES_BIN:-$HOME/.local/bin/hermes}"
+if [[ -x "$HERMES_CLI" ]]; then
+    "$HERMES_CLI" send -t "$HERMES_TO" \
+        "Low disk space for hibernation: ${MSG}" >/dev/null 2>&1 || true
+elif command -v "$HERMES_PING_BIN" >/dev/null 2>&1; then
+    HERMES_PING_TARGET="$HERMES_TO" "$HERMES_PING_BIN" \
+        "Low disk space for hibernation: ${MSG}" >/dev/null 2>&1 || true
+fi
