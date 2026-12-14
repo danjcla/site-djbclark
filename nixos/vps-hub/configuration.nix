@@ -61,7 +61,15 @@
     ];
     networkConfig.IPv6AcceptRA = false;
   };
-  networking.nameservers = [ "1.1.1.1" "9.9.9.9" "2606:4700:4700::1111" ];
+  networking.nameservers = [
+    "1.1.1.1"
+    "8.8.8.8"
+    "2606:4700:4700::1111"
+    "2001:4860:4860::8888"
+  ];
+  # Tailscale's ~. route can forward to Quad9, which refuses github.com here.
+  # Route github.com through the host resolvers and retain Tailscale split DNS.
+  services.resolved.settings.Resolve.Domains = [ "~github.com" ];
   networking.firewall.allowedTCPPorts = [ 22 ];
 
   users.users.root.openssh.authorizedKeys.keys = [
