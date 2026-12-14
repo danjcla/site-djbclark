@@ -8,9 +8,9 @@
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.05";
 
   # services.paseo, the Paseo agent workspace and now the only interface to the agents (2026-10-18; docs/paseo.md). Its package is
-  # a tarball Forgejo CI built (forgejo.mit.edu/djbclark/paseo-nix); the host only downloads it.
+  # a tarball GitHub Actions built (github.com/frdminc/paseo-nix); the host only downloads it.
   inputs.paseo-nix = {
-    url = "git+https://forgejo.mit.edu/djbclark/paseo-nix";
+    url = "github:frdminc/paseo-nix";
     inputs.nixpkgs.follows = "nixpkgs";
   };
   # SIPB's Athena module (Kerberos, OpenAFS, moira/remctl/athrun); public, no credential
@@ -21,8 +21,9 @@
   };
   # Our headless Athena + pushed-ticket OpenAFS modules (extracted 2026-10-16 from the in-tree
   # copies); its nixathena follows ours, so the host keeps building the one locked nixathena.
+  # Temporary public GitHub mirror of forgejo.mit.edu/djbclark/athena-nixos while Forgejo is blocked.
   inputs.athena-nixos = {
-    url = "git+https://forgejo.mit.edu/djbclark/athena-nixos";
+    url = "github:frdminc/athena-nixos";
     inputs.nixpkgs.follows = "nixpkgs";
     inputs.nixathena.follows = "nixathena";
   };
