@@ -67,9 +67,15 @@
     "2606:4700:4700::1111"
     "2001:4860:4860::8888"
   ];
-  # Tailscale's ~. route can forward to Quad9, which refuses github.com here.
-  # Route github.com through the host resolvers and retain Tailscale split DNS.
-  services.resolved.settings.Resolve.Domains = [ "~github.com" ];
+  # Quad9 refuses DNS queries from this host (EDE 18), including outside GitHub.
+  # Route these GitHub suffixes to the host resolvers as a targeted mitigation.
+  # A tailnet-wide DNS change is a separate operator decision.
+  services.resolved.settings.Resolve.Domains = [
+    "~github.com"
+    "~githubusercontent.com"
+    "~ghcr.io"
+    "~github.io"
+  ];
   networking.firewall.allowedTCPPorts = [ 22 ];
 
   users.users.root.openssh.authorizedKeys.keys = [
