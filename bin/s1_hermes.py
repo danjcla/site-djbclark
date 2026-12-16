@@ -34,7 +34,7 @@ from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from s1_evidence import EvidenceStore, SourceMutated, now_iso  # noqa: E402
+from s1_archive import ArchiveStore, SourceMutated, now_iso  # noqa: E402
 
 PRODUCER = "hermes"
 ADAPTER_VERSION = "hermes-sink-1"
@@ -77,7 +77,7 @@ def to_utc(ts: Any) -> tuple[str, str]:
 
 
 def sink(
-    store: EvidenceStore,
+    store: ArchiveStore,
     state_db: Path = STATE_DB,
     *,
     batch: str | None = None,
@@ -160,8 +160,7 @@ def sink(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Ingest Hermes events into S1")
-    parser.add_argument("--db", default=None, help="S1 database")
-    parser.add_argument("--cas", default=None)
+    parser.add_argument("--root", default=None, help="S1 archive root (default root if omitted)")
     parser.add_argument("--state-db", default=str(STATE_DB))
     sub = parser.add_subparsers(dest="command", required=True)
     s = sub.add_parser("sink", help="ingest new Hermes messages, resuming")
@@ -170,15 +169,13 @@ def main(argv: list[str] | None = None) -> int:
 
     args = parser.parse_args(argv)
     kwargs: dict[str, Any] = {}
-    if args.db:
-        kwargs["db_path"] = args.db
-    if args.cas:
-        kwargs["cas_root"] = args.cas
-    store = EvidenceStore(**kwargs)
+    if args.root:
+        kwargs["root"] = args.root
+    store = ArchiveStore(**kwargs)
     result = sink(store, Path(args.state_db).expanduser(),
                   dry_run=args.dry_run, limit=args.limit)
     print(json.dumps({"dry_run": args.dry_run, **result}, indent=2))
-    store.close()
+    store.flush()
     return 0
 
 

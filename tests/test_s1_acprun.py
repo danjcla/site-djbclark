@@ -15,7 +15,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "bin"))
 
-import s1_evidence as s1  # noqa: E402
+import s1_archive as s1  # noqa: E402
 import s1_acprun as adapter  # noqa: E402
 
 
@@ -42,7 +42,7 @@ class AdapterTestCase(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
         self.root = Path(self._tmp.name)
-        self.store = s1.EvidenceStore(self.root / "db.sqlite3", self.root / "cas")
+        self.store = s1.ArchiveStore(root=self.root / "archive")
         self.log_dir = self.root / "acp-run"
         self.log_dir.mkdir()
         # The file name deliberately names the WRONG agent: identity must come
@@ -57,6 +57,12 @@ class AdapterTestCase(unittest.TestCase):
         with self.log.open(mode) as handle:
             for line in lines:
                 handle.write(line + "\n")
+
+    def uri(self) -> str:
+        return self.log.resolve().as_uri()
+
+    def events(self) -> list[dict]:
+        return list(self.store.iter_source(adapter.PRODUCER, self.uri()))
 
     def ingest(self, **kw):
         return adapter.ingest_file(self.store, self.log, batch="test", **kw)
@@ -111,6 +117,19 @@ class TestBasicIngest(AdapterTestCase):
         self.assertEqual(result["read"], 1)
         self.assertEqual(self.store.stats()["events"], 0)
 
+    def test_checkpoint_never_outruns_its_events(self) -> None:
+        # A second reader of the same archive (another process) sees the checkpoint
+        # only if the events it covers are already durable: ingest_file must not
+        # rely on the caller's later flush().
+        self.write(INITIALIZE, NEW_SESSION)
+        self.ingest()
+        other = s1.ArchiveStore(root=self.root / "archive")
+        try:
+            self.assertIsNotNone(other.checkpoint(adapter.PRODUCER, self.uri()))
+            self.assertEqual(len(list(other.iter_source(adapter.PRODUCER, self.uri()))), 2)
+        finally:
+            other.close()
+
 
 class TestContentIdentity(AdapterTestCase):
     def test_agent_and_model_come_from_records_not_filename(self) -> None:
@@ -118,8 +137,7 @@ class TestContentIdentity(AdapterTestCase):
                    record("update", {"sessionUpdate": "agent_message_chunk",
                                      "content": {"type": "text", "text": "ok"}}))
         self.ingest()
-        rows = list(self.store.db.execute(
-            "SELECT scope, producer_version FROM event ORDER BY ingest_lsn"))
+        rows = self.events()
         self.assertEqual(rows[0]["producer_version"], "2.0.22")
         # File name says "wrongagent"; records say OpenCode + its model.
         self.assertEqual(rows[0]["scope"], "opencode")
@@ -137,8 +155,7 @@ class TestContentIdentity(AdapterTestCase):
     def test_epoch_timestamp_is_producer_time(self) -> None:
         self.write(INITIALIZE)
         self.ingest()
-        row = self.store.db.execute(
-            "SELECT ts_utc, ts_source FROM event").fetchone()
+        row = self.events()[0]
         self.assertEqual(row["ts_source"], "producer")
         self.assertTrue(row["ts_utc"].endswith("Z"))
 
@@ -151,9 +168,7 @@ class TestContentIdentity(AdapterTestCase):
             record("prompt_response", {"stopReason": "end_turn"}),
         )
         self.ingest()
-        rows = list(self.store.db.execute(
-            "SELECT role, origin, event_type, tool_name, tool_call_id FROM event"
-            " ORDER BY ingest_lsn"))
+        rows = self.events()
         self.assertEqual((rows[1]["role"], rows[1]["origin"]), ("user", "human"))
         self.assertEqual((rows[2]["role"], rows[2]["origin"]), ("tool", "tool"))
         self.assertEqual(rows[2]["tool_name"], "Bash")
@@ -165,7 +180,7 @@ class TestContentIdentity(AdapterTestCase):
         self.write(record("handshake_timeout", {"attempt": 1, "secs": 5}))
         result = self.ingest()
         self.assertEqual(result["created"], 1)
-        row = self.store.db.execute("SELECT scope, role FROM event").fetchone()
+        row = self.events()[0]
         self.assertEqual(row["scope"], "acp-run")  # no initialize: safe default
         self.assertEqual(row["role"], "system")
 
@@ -184,27 +199,24 @@ class TestAllowList(AdapterTestCase):
         stderr = self.log_dir / "x.stderr"
         stderr.write_text("secret-ish")
         with self.assertRaises(SystemExit) as ctx:
-            adapter.main(["scan", "--log-dir", str(self.log_dir),
-                          "--path", str(stderr),
-                          "--db", str(self.root / "x.sqlite3"),
-                          "--cas", str(self.root / "x-cas")])
+            adapter.main(["--root", str(self.root / "x-archive"),
+                          "--log-dir", str(self.log_dir),
+                          "scan", "--path", str(stderr)])
         self.assertEqual(ctx.exception.code, 2)
 
     def test_missing_log_dir_scans_zero_files(self) -> None:
-        rc = adapter.main(["--db", str(self.root / "n.sqlite3"),
-                           "--cas", str(self.root / "n-cas"),
+        rc = adapter.main(["--root", str(self.root / "n-archive"),
                            "--log-dir", str(self.root / "no-such-dir"),
                            "scan", "--quiet"])
         self.assertEqual(rc, 0)
 
     def test_scan_end_to_end_through_main(self) -> None:
         self.write(INITIALIZE, NEW_SESSION)
-        rc = adapter.main(["--db", str(self.root / "m.sqlite3"),
-                           "--cas", str(self.root / "m-cas"),
+        rc = adapter.main(["--root", str(self.root / "m-archive"),
                            "--log-dir", str(self.log_dir),
                            "scan", "--quiet"])
         self.assertEqual(rc, 0)
-        store = s1.EvidenceStore(self.root / "m.sqlite3", self.root / "m-cas")
+        store = s1.ArchiveStore(root=self.root / "m-archive")
         self.assertEqual(store.stats()["events"], 2)
         store.close()
 

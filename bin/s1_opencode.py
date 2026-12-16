@@ -4,8 +4,8 @@
 Only the explicitly listed session/message tables are queried. Credential,
 account, settings, and operational tables are outside the allow-list. Row
 payloads are canonical JSON over content columns; mutable timestamps and session
-counters are excluded. The raw bytes may contain secrets, so every event and CAS
-object is marked sensitive and is not redacted at capture time.
+counters are excluded. The raw bytes may contain secrets, so every event is
+marked sensitive and is not redacted at capture time.
 
 Resume uses SQLite rowid independently for each table. Event coordinates use the
 table, primary key, and content hash, so an in-place content revision becomes a
@@ -26,7 +26,7 @@ from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from s1_evidence import EvidenceStore, SourceMutated, now_iso  # noqa: E402
+from s1_archive import ArchiveStore, SourceMutated, now_iso  # noqa: E402
 
 PRODUCER = "opencode"
 ADAPTER_VERSION = "opencode-sqlite-1"
@@ -188,7 +188,7 @@ def _columns(con: sqlite3.Connection, table: str) -> set[str]:
 
 
 def _record_gap(
-    store: EvidenceStore,
+    store: ArchiveStore,
     producer: str,
     uri: str,
     reason: str,
@@ -203,7 +203,7 @@ def _record_gap(
 
 
 def sink(
-    store: EvidenceStore,
+    store: ArchiveStore,
     source_db: str | Path = SOURCE_DB,
     *,
     producer: str = PRODUCER,
@@ -459,8 +459,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Ingest OpenCode SQLite history into S1"
     )
-    parser.add_argument("--db", default=None, help="S1 database")
-    parser.add_argument("--cas", default=None, help="S1 content-addressed store")
+    parser.add_argument("--root", default=None, help="S1 archive root (default root if omitted)")
     parser.add_argument(
         "--source-db", default=str(SOURCE_DB), help="OpenCode history database"
     )
@@ -471,11 +470,9 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     kwargs: dict[str, Any] = {}
-    if args.db:
-        kwargs["db_path"] = args.db
-    if args.cas:
-        kwargs["cas_root"] = args.cas
-    store = EvidenceStore(**kwargs)
+    if args.root:
+        kwargs["root"] = args.root
+    store = ArchiveStore(**kwargs)
     try:
         result = sink(
             store, Path(args.source_db), dry_run=args.dry_run, limit=args.limit
@@ -483,7 +480,7 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps({"dry_run": args.dry_run, **result}, indent=2))
         return 1 if result["failed"] else 0
     finally:
-        store.close()
+        store.flush()
 
 
 if __name__ == "__main__":

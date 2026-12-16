@@ -16,7 +16,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "bin"))
 
-import s1_evidence as s1  # noqa: E402
+import s1_archive as s1  # noqa: E402
 import s1_grok as adapter  # noqa: E402
 
 SESSION_ID = "01a029e7-8756-76b1-9be1-b59674ae6d09"
@@ -37,7 +37,7 @@ class AdapterTestCase(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
         self.root = Path(self._tmp.name)
-        self.store = s1.EvidenceStore(self.root / "db.sqlite3", self.root / "cas")
+        self.store = s1.ArchiveStore(root=self.root / "archive")
         self.sessions = self.root / "sessions"
         session_dir = self.sessions / "%2FUsers%2Ftest" / SESSION_ID
         session_dir.mkdir(parents=True)
@@ -51,6 +51,12 @@ class AdapterTestCase(unittest.TestCase):
         with self.updates.open(mode) as handle:
             for line in lines:
                 handle.write(line + "\n")
+
+    def uri(self) -> str:
+        return self.updates.resolve().as_uri()
+
+    def events(self) -> list[dict]:
+        return list(self.store.iter_source(adapter.PRODUCER, self.uri()))
 
     def ingest(self, **kw):
         return adapter.ingest_file(self.store, self.updates, batch="test", **kw)
@@ -103,6 +109,19 @@ class TestBasicIngest(AdapterTestCase):
         self.assertEqual(result["read"], 1)
         self.assertEqual(self.store.stats()["events"], 0)
 
+    def test_checkpoint_never_outruns_its_events(self) -> None:
+        # A second reader of the same archive (another process) sees the checkpoint
+        # only if the events it covers are already durable: ingest_file must not
+        # rely on the caller's later flush().
+        self.write(update("user_message_chunk"), update("agent_message_chunk", n=1))
+        self.ingest()
+        other = s1.ArchiveStore(root=self.root / "archive")
+        try:
+            self.assertIsNotNone(other.checkpoint(adapter.PRODUCER, self.uri()))
+            self.assertEqual(len(list(other.iter_source(adapter.PRODUCER, self.uri()))), 2)
+        finally:
+            other.close()
+
 
 class TestAllowList(AdapterTestCase):
     def test_siblings_are_never_listed(self) -> None:
@@ -141,15 +160,13 @@ class TestAllowList(AdapterTestCase):
         auth = self.sessions / "%2FUsers%2Ftest" / "auth.json"
         auth.write_text('{"token":"x"}')
         with self.assertRaises(SystemExit) as ctx:
-            adapter.main(["scan", "--sessions", str(self.sessions),
-                          "--path", str(auth),
-                          "--db", str(self.root / "x.sqlite3"),
-                          "--cas", str(self.root / "x-cas")])
+            adapter.main(["--root", str(self.root / "x-archive"),
+                          "--sessions", str(self.sessions),
+                          "scan", "--path", str(auth)])
         self.assertEqual(ctx.exception.code, 2)
 
     def test_missing_source_tree_scans_zero_files(self) -> None:
-        rc = adapter.main(["--db", str(self.root / "n.sqlite3"),
-                           "--cas", str(self.root / "n-cas"),
+        rc = adapter.main(["--root", str(self.root / "n-archive"),
                            "--sessions", str(self.root / "no-such-tree"),
                            "scan", "--quiet"])
         self.assertEqual(rc, 0)
@@ -157,12 +174,11 @@ class TestAllowList(AdapterTestCase):
     def test_scan_end_to_end_through_main(self) -> None:
         self.write(update("user_message_chunk"), update("tool_call", n=1, title="Bash",
                                                         toolCallId="tc-1"))
-        rc = adapter.main(["--db", str(self.root / "m.sqlite3"),
-                           "--cas", str(self.root / "m-cas"),
+        rc = adapter.main(["--root", str(self.root / "m-archive"),
                            "--sessions", str(self.sessions),
                            "scan", "--quiet"])
         self.assertEqual(rc, 0)
-        store = s1.EvidenceStore(self.root / "m.sqlite3", self.root / "m-cas")
+        store = s1.ArchiveStore(root=self.root / "m-archive")
         self.assertEqual(store.stats()["events"], 2)
         store.close()
 
@@ -179,8 +195,7 @@ class TestMetadata(AdapterTestCase):
                            "params": {"update": {"sessionUpdate": "background_tasks"}}})
         self.write(line)
         self.ingest()
-        row = self.store.db.execute(
-            "SELECT producer_session_id FROM event").fetchone()
+        row = self.events()[0]
         self.assertEqual(row["producer_session_id"], SESSION_ID)
 
     def test_role_and_tool_mapping(self) -> None:
@@ -191,9 +206,7 @@ class TestMetadata(AdapterTestCase):
             update("hook_execution", n=3, event_name="pre"),
         )
         self.ingest()
-        rows = list(self.store.db.execute(
-            "SELECT role, origin, event_type, tool_name, tool_call_id FROM event"
-            " ORDER BY ingest_lsn"))
+        rows = self.events()
         self.assertEqual((rows[0]["role"], rows[0]["origin"]), ("user", "human"))
         self.assertEqual((rows[1]["role"], rows[1]["origin"]), ("tool", "tool"))
         self.assertEqual(rows[1]["tool_name"], "Bash")
@@ -205,8 +218,7 @@ class TestMetadata(AdapterTestCase):
     def test_epoch_timestamp_is_producer_time(self) -> None:
         self.write(update("user_message_chunk"))
         self.ingest()
-        row = self.store.db.execute(
-            "SELECT ts_utc, ts_source FROM event").fetchone()
+        row = self.events()[0]
         self.assertEqual(row["ts_source"], "producer")
         self.assertTrue(row["ts_utc"].endswith("Z"))
 

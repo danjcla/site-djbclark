@@ -18,7 +18,7 @@ text. JSON text fields are projected through a bounded generic walk;
 protobuf-looking binary uses the schema-agnostic extractor shared with the
 Antigravity adapter. Projection failures never discard the raw row.
 
-Usage: ``s1_cursor_ide.py [--db PATH] [--cas PATH] scan [--kind KIND]``.
+Usage: ``s1_cursor_ide.py [--root PATH] scan [--kind KIND]``.
 """
 
 from __future__ import annotations
@@ -38,7 +38,7 @@ from urllib.parse import quote
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import s1_agy as agy
-from s1_evidence import EvidenceStore, SourceMutated, now_iso
+from s1_archive import ArchiveStore, SourceMutated, now_iso
 
 PRODUCER = "cursor-ide"
 ADAPTER_VERSION = "cursor-ide-v1"
@@ -336,7 +336,7 @@ def _table_checkpoint_uri(source: DatabaseSource, table: str) -> str:
 
 
 def _record_gap(
-    store: EvidenceStore,
+    store: ArchiveStore,
     uri: str,
     reason: str,
     *,
@@ -346,11 +346,7 @@ def _record_gap(
 ) -> int:
     if dry_run:
         return 0
-    found = store.db.execute(
-        "SELECT 1 FROM ingest_gap WHERE producer=? AND source_uri=? AND reason=? "
-        "AND from_locator IS ? AND to_locator IS ? LIMIT 1",
-        (PRODUCER, uri, reason, from_locator, to_locator),
-    ).fetchone()
+    found = store.has_gap(PRODUCER, uri, reason, from_locator, to_locator)
     if found:
         return 0
     store.record_gap(
@@ -360,7 +356,7 @@ def _record_gap(
 
 
 def _put_event(
-    store: EvidenceStore,
+    store: ArchiveStore,
     source: DatabaseSource,
     locator: str,
     raw: bytes,
@@ -395,7 +391,7 @@ def _put_event(
 
 
 def _get_previous(
-    store: EvidenceStore, source: DatabaseSource, table: str
+    store: ArchiveStore, source: DatabaseSource, table: str
 ) -> dict[str, Any]:
     checkpoint = store.checkpoint(PRODUCER, _table_checkpoint_uri(source, table))
     if checkpoint is None:
@@ -427,7 +423,7 @@ def _selected_value_rows(con: sqlite3.Connection, table: str, names: list[str]):
 
 
 def _scan_table(
-    store: EvidenceStore,
+    store: ArchiveStore,
     source: DatabaseSource,
     con: sqlite3.Connection,
     table: str,
@@ -444,15 +440,7 @@ def _scan_table(
         key_digest.update(len(encoded_key).to_bytes(8, "big"))
         key_digest.update(encoded_key)
     previous = {} if dry_run else _get_previous(store, source, table)
-    existing = set()
-    if not dry_run:
-        existing = {
-            str(row[0])
-            for row in store.db.execute(
-                "SELECT source_locator FROM event WHERE producer=? AND source_uri=?",
-                (PRODUCER, source.source_uri),
-            )
-        }
+    existing = set() if dry_run else store.source_locators(PRODUCER, source.source_uri)
     digest = hashlib.sha256()
     max_key = ""
     row_count = 0
@@ -548,7 +536,7 @@ def _scan_table(
 
 
 def _scan_workspace_json(
-    store: EvidenceStore,
+    store: ArchiveStore,
     source: DatabaseSource,
     *,
     batch: str,
@@ -561,13 +549,7 @@ def _scan_workspace_json(
     locator_prefix = "file:workspace.json:sha256:"
     prior = False
     if not dry_run:
-        prior = (
-            store.db.execute(
-                "SELECT 1 FROM event WHERE producer=? AND source_uri=? AND source_locator LIKE ? LIMIT 1",
-                (PRODUCER, source.source_uri, locator_prefix + "%"),
-            ).fetchone()
-            is not None
-        )
+        prior = store.has_locator_prefix(PRODUCER, source.source_uri, locator_prefix)
     if path.is_symlink() or not path.is_file():
         if prior:
             result["gaps"] += _record_gap(
@@ -590,17 +572,8 @@ def _scan_workspace_json(
     result["files_read"] += 1
     digest = hashlib.sha256(raw).hexdigest()
     locator = locator_prefix + digest
-    if (
-        locator
-        in {
-            str(row[0])
-            for row in store.db.execute(
-                "SELECT source_locator FROM event WHERE producer=? AND source_uri=?",
-                (PRODUCER, source.source_uri),
-            )
-        }
-        if not dry_run
-        else False
+    if not dry_run and locator in store.source_locators(
+        PRODUCER, source.source_uri
     ):
         result["skipped"] += 1
         return
@@ -620,7 +593,7 @@ def _scan_workspace_json(
 
 
 def scan_source(
-    store: EvidenceStore,
+    store: ArchiveStore,
     source: DatabaseSource,
     *,
     batch: str,
@@ -678,7 +651,7 @@ def scan_source(
 
 
 def scan(
-    store: EvidenceStore,
+    store: ArchiveStore,
     *,
     roots: dict[str, Path] | None = None,
     kind: str | None = None,
@@ -711,14 +684,10 @@ def scan(
             totals[key] += current.get(key, 0)
     if limit is None and not dry_run:
         selected_kinds = {kind} if kind else {"global", "profile", "workspace"}
-        checkpoints = store.db.execute(
-            "SELECT DISTINCT source_uri FROM ingest_checkpoint WHERE producer=?",
-            (PRODUCER,),
-        ).fetchall()
+        checkpoints = store.checkpoint_source_uris(PRODUCER)
         present = {source.source_uri for source in sources}
         seen: set[str] = set()
-        for row in checkpoints:
-            checkpoint_uri = str(row[0])
+        for checkpoint_uri in checkpoints:
             base_uri = checkpoint_uri.split("#table=", 1)[0]
             if base_uri in present or base_uri in seen:
                 continue
@@ -739,20 +708,14 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Ingest allow-listed Cursor IDE state.vscdb chat evidence into S1"
     )
-    parser.add_argument("--db", default=None, help="S1 control database")
-    parser.add_argument("--cas", default=None, help="S1 CAS root")
+    parser.add_argument("--root", default=None, help="S1 archive root")
     sub = parser.add_subparsers(dest="command", required=True)
     command = sub.add_parser("scan", help="scan Cursor IDE key/value stores")
     command.add_argument("--dry-run", action="store_true")
     command.add_argument("--limit", type=int, default=None, help="limit databases")
     command.add_argument("--kind", choices=("global", "profile", "workspace"))
     args = parser.parse_args(argv)
-    kwargs: dict[str, Any] = {}
-    if args.db:
-        kwargs["db_path"] = args.db
-    if args.cas:
-        kwargs["cas_root"] = args.cas
-    store = EvidenceStore(**kwargs)
+    store = ArchiveStore(root=args.root) if args.root else ArchiveStore()
     try:
         result = scan(
             store,

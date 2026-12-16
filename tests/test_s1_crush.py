@@ -13,7 +13,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "bin"))
 
 import s1_crush as adapter
-import s1_evidence as s1
+import s1_archive as s1
 import s1_search
 
 SCHEMA = """
@@ -48,7 +48,7 @@ class CrushTestCase(unittest.TestCase):
     def setUp(self) -> None:
         self.temporary = tempfile.TemporaryDirectory()
         self.root = Path(self.temporary.name)
-        self.store = s1.EvidenceStore(self.root / "s1.sqlite3", self.root / "cas")
+        self.store = s1.ArchiveStore(root=self.root / "archive")
         self.projects = self.root / "projects"
         self.projects.mkdir()
         self.project = self.projects / "synthetic-project"
@@ -157,13 +157,11 @@ class CrushTestCase(unittest.TestCase):
         )
 
     def events(self):
-        return list(
-            self.store.db.execute(
-                "SELECT event_id, source_uri, source_locator, event_type FROM event "
-                "WHERE producer=? ORDER BY ingest_lsn",
-                (adapter.PRODUCER,),
-            )
-        )
+        return [
+            event
+            for uri in self.store.source_uris(adapter.PRODUCER)
+            for event in self.store.iter_source(adapter.PRODUCER, uri)
+        ]
 
 
 class TestCrushIngest(CrushTestCase):
@@ -174,10 +172,9 @@ class TestCrushIngest(CrushTestCase):
         self.assertEqual(result["created"], 5)
         self.assertEqual(result["skipped_table_names"], ["provider_tokens"])
         self.assertEqual(result["tables_skipped"], 1)
-        event = self.store.db.execute(
-            "SELECT event_id, source_locator FROM event WHERE producer=? AND event_type='message.user'",
-            (adapter.PRODUCER,),
-        ).fetchone()
+        event = next(
+            item for item in self.events() if item["event_type"] == "message.user"
+        )
         table, values = adapter.decode_row(self.store.raw_for(event["event_id"]))
         self.assertEqual(table, "messages")
         source = sqlite3.connect(
@@ -218,10 +215,9 @@ class TestCrushIngest(CrushTestCase):
         connection.commit()
         connection.close()
         self.scan()
-        event = self.store.db.execute(
-            "SELECT event_id FROM event WHERE producer=? AND event_type='message.user' ORDER BY ingest_lsn DESC LIMIT 1",
-            (adapter.PRODUCER,),
-        ).fetchone()
+        event = [
+            item for item in self.events() if item["event_type"] == "message.user"
+        ][-1]
         projection = s1_search.project(self.store.raw_for(event["event_id"]))
         self.assertIn("synthetic searchable phrase", projection)
         self.assertIn("argument phrase", projection)
@@ -243,11 +239,7 @@ class TestCrushIngest(CrushTestCase):
         changed = self.scan()
         self.assertEqual(changed["created"], 1)
         self.assertEqual(
-            self.store.db.execute(
-                "SELECT COUNT(*) FROM event WHERE producer=? AND event_type='sessions.row'",
-                (adapter.PRODUCER,),
-            ).fetchone()[0],
-            2,
+            len([e for e in self.events() if e["event_type"] == "sessions.row"]), 2
         )
 
     def test_table_shrink_is_gap_without_deleting_events(self) -> None:
@@ -285,12 +277,7 @@ class TestCrushIngest(CrushTestCase):
         self.assertEqual(result["read"], 5)
         self.assertEqual(result["created"], 0)
         self.assertEqual(after, before)
-        self.assertEqual(
-            self.store.db.execute("SELECT COUNT(*) FROM ingest_checkpoint").fetchone()[
-                0
-            ],
-            0,
-        )
+        self.assertEqual(self.store.stats()["checkpoints"], 0)
 
     def test_missing_db_after_checkpoint_records_gap_once(self) -> None:
         self.scan()

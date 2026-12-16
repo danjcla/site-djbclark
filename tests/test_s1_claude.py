@@ -15,7 +15,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "bin"))
 
-import s1_evidence as s1  # noqa: E402
+import s1_archive as s1  # noqa: E402
 import s1_claude as adapter  # noqa: E402
 
 
@@ -36,7 +36,7 @@ class AdapterTestCase(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
         self.root = Path(self._tmp.name)
-        self.store = s1.EvidenceStore(self.root / "db.sqlite3", self.root / "cas")
+        self.store = s1.ArchiveStore(root=self.root / "archive")
         self.transcript = self.root / "sess-1.jsonl"
 
     def tearDown(self) -> None:
@@ -47,6 +47,12 @@ class AdapterTestCase(unittest.TestCase):
         with self.transcript.open(mode) as handle:
             for line in lines:
                 handle.write(line + "\n")
+
+    def uri(self) -> str:
+        return self.transcript.resolve().as_uri()
+
+    def events(self) -> list[dict]:
+        return list(self.store.iter_source(adapter.PRODUCER, self.uri()))
 
     def ingest(self, **kw):
         return adapter.ingest_file(self.store, self.transcript, batch="test", **kw)
@@ -71,14 +77,15 @@ class TestBasicIngest(AdapterTestCase):
         line = record(uuid="exact")
         self.write(line)
         self.ingest()
-        stored = list(self.store.db.execute("SELECT event_id FROM event"))
+        stored = self.events()
         raw = self.store.raw_for(stored[0]["event_id"])
         self.assertEqual(raw, (line + "\n").encode())
+        self.assertEqual(stored[0]["raw"], raw)
 
     def test_unknown_record_types_are_still_retained(self) -> None:
         self.write(record(type="some-future-type", uuid="x"))
         self.ingest()
-        row = self.store.db.execute("SELECT role, origin, event_type FROM event").fetchone()
+        row = self.events()[0]
         self.assertEqual(row["event_type"], "some-future-type")
         self.assertEqual(row["role"], "unknown")
 
@@ -139,6 +146,20 @@ class TestTailSemantics(AdapterTestCase):
         self.assertIsNone(self.store.checkpoint(
             adapter.PRODUCER, self.transcript.resolve().as_uri()))
 
+    def test_checkpoint_never_outruns_its_events(self) -> None:
+        # A second reader of the same archive (another process) sees the checkpoint
+        # only if the events it covers are already durable: ingest_file must not
+        # rely on the caller's later flush().
+        self.write(record(uuid="a"), record(uuid="b"))
+        self.ingest()
+        other = s1.ArchiveStore(root=self.root / "archive")
+        try:
+            checkpoint = other.checkpoint(adapter.PRODUCER, self.uri())
+            self.assertIsNotNone(checkpoint)
+            self.assertEqual(len(list(other.iter_source(adapter.PRODUCER, self.uri()))), 2)
+        finally:
+            other.close()
+
 
 class TestMetadata(AdapterTestCase):
     def test_conversation_grouping_by_session(self) -> None:
@@ -152,13 +173,13 @@ class TestMetadata(AdapterTestCase):
         repo = str(Path(__file__).resolve().parent)
         self.write(record(uuid="a", cwd=repo))
         self.ingest()
-        scope = self.store.db.execute("SELECT scope FROM event").fetchone()["scope"]
+        scope = self.events()[0]["scope"]
         self.assertNotEqual(scope, "unknown")
 
     def test_missing_timestamp_falls_back_to_filesystem(self) -> None:
         self.write(json.dumps({"type": "user", "sessionId": "s1", "uuid": "n"}))
         self.ingest()
-        row = self.store.db.execute("SELECT ts_source FROM event").fetchone()
+        row = self.events()[0]
         self.assertEqual(row["ts_source"], "filesystem")
 
     def test_tool_fields_extracted(self) -> None:
@@ -167,7 +188,7 @@ class TestMetadata(AdapterTestCase):
             message={"content": [{"type": "tool_use", "name": "Bash", "id": "call-7"}]},
         ))
         self.ingest()
-        row = self.store.db.execute("SELECT tool_name, tool_call_id FROM event").fetchone()
+        row = self.events()[0]
         self.assertEqual(row["tool_name"], "Bash")
         self.assertEqual(row["tool_call_id"], "call-7")
 

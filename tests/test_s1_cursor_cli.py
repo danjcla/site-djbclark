@@ -15,14 +15,14 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "bin"))
 
 import s1_cursor_cli as adapter
-import s1_evidence as s1
+import s1_archive as s1
 
 
 class CursorCliTestCase(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
         self.root = Path(self._tmp.name)
-        self.store = s1.EvidenceStore(self.root / "s1.sqlite3", self.root / "cas")
+        self.store = s1.ArchiveStore(root=self.root / "archive")
         self.chats = self.root / "chats"
         self.acp = self.root / "acp-sessions"
         self.config = self.root / "config-chats"
@@ -31,6 +31,14 @@ class CursorCliTestCase(unittest.TestCase):
         self.config.mkdir()
         self.session_id = str(uuid.uuid4())
         self.session = self.make_session(self.chats, self.session_id, "chats")
+
+    def events(self, **match):
+        return [
+            event
+            for uri in self.store.source_uris(adapter.PRODUCER)
+            for event in self.store.iter_source(adapter.PRODUCER, uri)
+            if all(event[key] == value for key, value in match.items())
+        ]
 
     def tearDown(self) -> None:
         self.store.close()
@@ -131,35 +139,20 @@ class TestCursorIngest(CursorCliTestCase):
         self.assertEqual(
             self.store.stats()["events"], 8
         )  # five blobs + three metadata values
-        call_row = self.store.db.execute(
-            "SELECT * FROM event WHERE tool_name='FakeTool' AND event_type='tool_call'"
-        ).fetchone()
+        call_row = self.events(tool_name="FakeTool", event_type="tool_call")[0]
         self.assertEqual(call_row["tool_call_id"], f"{self.session_id}:2:0:FakeTool")
-        result_row = self.store.db.execute(
-            "SELECT * FROM event WHERE event_type='tool_result'"
-        ).fetchone()
+        result_row = self.events(event_type="tool_result")[0]
         self.assertEqual(result_row["tool_call_id"], "call-1")
         self.assertEqual(result_row["source_seq"], 3)
         for digest in ids:
-            row = self.store.db.execute(
-                "SELECT event_id FROM event WHERE raw_sha256=?", (digest,)
-            ).fetchone()
-            self.assertIsNotNone(row)
+            rows = self.events(raw_sha256=digest)
+            self.assertTrue(rows)
             self.assertEqual(
-                hashlib.sha256(self.store.raw_for(row["event_id"])).hexdigest(), digest
+                hashlib.sha256(self.store.raw_for(rows[0]["event_id"])).hexdigest(),
+                digest,
             )
-        self.assertEqual(
-            self.store.db.execute(
-                "SELECT COUNT(*) FROM event WHERE event_type='unknown'"
-            ).fetchone()[0],
-            2,
-        )
-        self.assertEqual(
-            self.store.db.execute(
-                "SELECT COUNT(*) FROM event WHERE sensitivity='sensitive'"
-            ).fetchone()[0],
-            8,
-        )
+        self.assertEqual(len(self.events(event_type="unknown")), 2)
+        self.assertEqual(len(self.events(sensitivity="sensitive")), 8)
 
     def test_plain_json_meta_row_is_ingested(self) -> None:
         self.create_db(self.session, meta="plain")
@@ -168,20 +161,13 @@ class TestCursorIngest(CursorCliTestCase):
         raw = json.dumps(
             {"agentId": "fixture", "latestRootBlobId": "root"}, separators=(",", ":")
         ).encode()
-        self.assertIsNotNone(
-            self.store.db.execute(
-                "SELECT 1 FROM event WHERE raw_sha256=?",
-                (hashlib.sha256(raw).hexdigest(),),
-            ).fetchone()
-        )
+        self.assertTrue(self.events(raw_sha256=hashlib.sha256(raw).hexdigest()))
 
     def test_json_object_without_message_role_is_preserved_as_unknown(self) -> None:
         self.create_db(self.session)
         self.add_blob(self.session, b'{"fixtureField":"synthetic"}')
         result = self.run_scan()
-        row = self.store.db.execute(
-            "SELECT role,event_type FROM event WHERE event_type='unknown'"
-        ).fetchone()
+        row = self.events(event_type="unknown")[0]
         self.assertEqual((row["role"], row["event_type"]), ("unknown", "unknown"))
         self.assertEqual(result["json_parsed"], 1)
 
@@ -211,11 +197,7 @@ class TestCursorIngest(CursorCliTestCase):
         other = self.make_session(self.acp, other_id, "acp-sessions")
         self.create_db(other, meta="plain")
         self.run_scan()
-        values = list(
-            self.store.db.execute(
-                "SELECT raw_sha256 FROM event WHERE event_type='session_meta_row'"
-            )
-        )
+        values = self.events(event_type="session_meta_row")
         self.assertEqual(len(values), 2)
 
     def test_corrupt_store_records_gap_and_does_not_crash(self) -> None:
@@ -308,12 +290,7 @@ class TestCursorIngest(CursorCliTestCase):
         self.assertFalse(second["failed"])
         self.assertEqual(second["created"], 0)
         self.assertEqual(second["gaps"], 0)
-        uris = {
-            row[0]
-            for row in self.store.db.execute(
-                "SELECT DISTINCT source_uri FROM event WHERE producer='cursor-cli'"
-            )
-        }
+        uris = {event["source_uri"] for event in self.events()}
         self.assertGreaterEqual(len(uris), 2)
 
     def test_store_shrink_records_gap_and_rescans(self) -> None:

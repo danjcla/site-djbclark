@@ -17,7 +17,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "bin"))
 
-import s1_evidence as s1  # noqa: E402
+import s1_archive as s1  # noqa: E402
 import s1_codex as adapter  # noqa: E402
 
 SESSION_ID = "01a0fec1-638a-71e3-aa2a-fad65b0a2d3d"
@@ -49,7 +49,7 @@ class AdapterTestCase(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
         self.root = Path(self._tmp.name)
-        self.store = s1.EvidenceStore(self.root / "db.sqlite3", self.root / "cas")
+        self.store = s1.ArchiveStore(root=self.root / "archive")
         self.sessions = self.root / "sessions"
         day = self.sessions / "2026" / "10" / "02"
         day.mkdir(parents=True)
@@ -63,6 +63,12 @@ class AdapterTestCase(unittest.TestCase):
         with self.rollout.open(mode) as handle:
             for line in lines:
                 handle.write(line + "\n")
+
+    def uri(self) -> str:
+        return f"codex://sessions/{SESSION_ID}"
+
+    def events(self) -> list[dict]:
+        return list(self.store.iter_source(adapter.PRODUCER, self.uri()))
 
     def ingest(self, **kw):
         return adapter.ingest_file(self.store, self.rollout, batch="test", **kw)
@@ -86,10 +92,10 @@ class TestBasicIngest(AdapterTestCase):
         line = record(1, role="user", content=[{"type": "input_text", "text": "hi"}])
         self.write(meta_line(), line)
         self.ingest()
-        rows = list(self.store.db.execute(
-            "SELECT event_id FROM event ORDER BY ingest_lsn"))
+        rows = self.events()
         raw = self.store.raw_for(rows[1]["event_id"])
         self.assertEqual(raw, (line + "\n").encode())
+        self.assertEqual(rows[1]["raw"], raw)
 
     def test_malformed_json_is_retained_not_dropped(self) -> None:
         self.write(meta_line(), "{not valid json")
@@ -101,6 +107,19 @@ class TestBasicIngest(AdapterTestCase):
         result = self.ingest(dry_run=True)
         self.assertEqual(result["read"], 2)
         self.assertEqual(self.store.stats()["events"], 0)
+
+    def test_checkpoint_never_outruns_its_events(self) -> None:
+        # A second reader of the same archive (another process) sees the checkpoint
+        # only if the events it covers are already durable: ingest_file must not
+        # rely on the caller's later flush().
+        self.write(meta_line(), record(1, role="user"))
+        self.ingest()
+        other = s1.ArchiveStore(root=self.root / "archive")
+        try:
+            self.assertIsNotNone(other.checkpoint(adapter.PRODUCER, self.uri()))
+            self.assertEqual(len(list(other.iter_source(adapter.PRODUCER, self.uri()))), 2)
+        finally:
+            other.close()
 
 
 class TestTailSemantics(AdapterTestCase):
@@ -154,10 +173,9 @@ class TestContentKeyedIdentity(AdapterTestCase):
     def test_source_uri_derives_from_session_id(self) -> None:
         self.write(meta_line(), record(1))
         self.ingest()
-        row = self.store.db.execute(
-            "SELECT DISTINCT source_uri, producer_session_id FROM event").fetchone()
-        self.assertEqual(row["source_uri"], f"codex://sessions/{SESSION_ID}")
-        self.assertEqual(row["producer_session_id"], SESSION_ID)
+        rows = self.events()
+        self.assertEqual({r["source_uri"] for r in rows}, {f"codex://sessions/{SESSION_ID}"})
+        self.assertEqual({r["producer_session_id"] for r in rows}, {SESSION_ID})
 
     def test_rollout_without_session_id_records_gap_not_path_identity(self) -> None:
         with self.rollout.open("w") as handle:
@@ -195,26 +213,23 @@ class TestAllowList(AdapterTestCase):
 
     def test_path_option_refuses_non_allowlisted_file(self) -> None:
         with self.assertRaises(SystemExit) as ctx:
-            adapter.main(["scan", "--sessions", str(self.sessions),
-                          "--path", str(self.root / "auth.json"),
-                          "--db", str(self.root / "x.sqlite3"),
-                          "--cas", str(self.root / "x-cas")])
+            adapter.main(["--root", str(self.root / "x-archive"),
+                          "--sessions", str(self.sessions),
+                          "scan", "--path", str(self.root / "auth.json")])
         self.assertEqual(ctx.exception.code, 2)
 
     def test_scan_end_to_end_through_main(self) -> None:
         self.write(meta_line(), record(1, role="user"))
-        rc = adapter.main(["--db", str(self.root / "m.sqlite3"),
-                           "--cas", str(self.root / "m-cas"),
+        rc = adapter.main(["--root", str(self.root / "m-archive"),
                            "--sessions", str(self.sessions),
                            "scan", "--quiet"])
         self.assertEqual(rc, 0)
-        store = s1.EvidenceStore(self.root / "m.sqlite3", self.root / "m-cas")
+        store = s1.ArchiveStore(root=self.root / "m-archive")
         self.assertEqual(store.stats()["events"], 2)
         store.close()
 
     def test_missing_source_tree_scans_zero_files(self) -> None:
-        rc = adapter.main(["--db", str(self.root / "n.sqlite3"),
-                           "--cas", str(self.root / "n-cas"),
+        rc = adapter.main(["--root", str(self.root / "n-archive"),
                            "--sessions", str(self.root / "no-such-tree"),
                            "scan", "--quiet"])
         self.assertEqual(rc, 0)
@@ -234,9 +249,7 @@ class TestMetadata(AdapterTestCase):
             record(3, "custom_tool_call_output", call_id="call-9"),
         )
         self.ingest()
-        rows = list(self.store.db.execute(
-            "SELECT role, origin, event_type, tool_name, tool_call_id FROM event"
-            " ORDER BY ingest_lsn"))
+        rows = self.events()
         self.assertEqual((rows[1]["role"], rows[1]["origin"]), ("user", "human"))
         self.assertEqual((rows[2]["role"], rows[2]["origin"]), ("tool", "tool"))
         self.assertEqual(rows[2]["tool_name"], "shell")
@@ -248,8 +261,7 @@ class TestMetadata(AdapterTestCase):
                            "payload": {"type": "message", "role": "user"}})
         self.write(meta_line(), line)
         self.ingest()
-        row = self.store.db.execute(
-            "SELECT ts_source FROM event ORDER BY ingest_lsn DESC LIMIT 1").fetchone()
+        row = self.events()[-1]
         self.assertEqual(row["ts_source"], "filesystem")
 
 

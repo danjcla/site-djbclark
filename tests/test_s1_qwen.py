@@ -10,7 +10,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "bin"))
 
-import s1_evidence as s1
+import s1_archive as s1
 import s1_qwen as adapter
 
 
@@ -22,13 +22,19 @@ class QwenTestCase(unittest.TestCase):
         self.chats.mkdir(parents=True)
         self.path = self.chats / "chat-fixture.jsonl"
         self.runtime = self.chats / "chat-fixture.runtime.json"
-        self.store = s1.EvidenceStore(
-            Path(self.temp.name) / "s1.db", Path(self.temp.name) / "cas"
-        )
+        self.store = s1.ArchiveStore(root=Path(self.temp.name) / "archive")
 
     def tearDown(self) -> None:
         self.store.close()
         self.temp.cleanup()
+
+    def events(self, **match):
+        return [
+            event
+            for uri in self.store.source_uris("qwen")
+            for event in self.store.iter_source("qwen", uri)
+            if all(event[key] == value for key, value in match.items())
+        ]
 
     def scan(self, **kwargs):
         return adapter.scan(self.store, root=self.root, batch="qwen-test", **kwargs)
@@ -52,11 +58,7 @@ class QwenTestCase(unittest.TestCase):
         self.assertEqual(first["created"], 3)
         second = self.scan()
         self.assertEqual(second["created"], 0)
-        events = list(
-            self.store.db.execute(
-                "SELECT event_id, event_type FROM event WHERE producer='qwen'"
-            )
-        )
+        events = self.events()
         chat_raw = [
             self.store.raw_for(row["event_id"])
             for row in events
@@ -106,11 +108,7 @@ class QwenTestCase(unittest.TestCase):
         self.runtime.write_bytes(b'{"state":"second synthetic"}')
         result = self.scan()
         self.assertEqual(result["created"], 1)
-        rows = list(
-            self.store.db.execute(
-                "SELECT event_id FROM event WHERE event_type='runtime_snapshot'"
-            )
-        )
+        rows = self.events(event_type="runtime_snapshot")
         self.assertEqual(len(rows), 2)
 
     def test_missing_previously_captured_runtime_records_gap(self) -> None:
@@ -126,17 +124,13 @@ class QwenTestCase(unittest.TestCase):
         before = (
             self.store.stats()["events"],
             self.store.stats()["gaps"],
-            self.store.db.execute("SELECT COUNT(*) FROM ingest_checkpoint").fetchone()[
-                0
-            ],
+            self.store.stats()["checkpoints"],
         )
         result = self.scan(dry_run=True)
         after = (
             self.store.stats()["events"],
             self.store.stats()["gaps"],
-            self.store.db.execute("SELECT COUNT(*) FROM ingest_checkpoint").fetchone()[
-                0
-            ],
+            self.store.stats()["checkpoints"],
         )
         self.assertEqual(result["created"], 0)
         self.assertEqual(after, before)
@@ -156,7 +150,7 @@ class QwenTestCase(unittest.TestCase):
         result = self.scan()
         self.assertEqual(result["created"], 1)
         self.assertEqual(result["unparsed"], 1)
-        row = self.store.db.execute("SELECT event_id FROM event").fetchone()
+        row = self.events()[0]
         self.assertEqual(self.store.raw_for(row["event_id"]), b"{not valid json\n")
 
 

@@ -13,7 +13,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "bin"))
 
-import s1_evidence as s1  # noqa: E402
+import s1_archive as s1  # noqa: E402
 import s1_opencode as adapter  # noqa: E402
 
 SCHEMA = """
@@ -51,7 +51,7 @@ class SQLiteAdapterTestCase(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
         self.root = Path(self._tmp.name)
-        self.store = s1.EvidenceStore(self.root / "s1.sqlite3", self.root / "cas")
+        self.store = s1.ArchiveStore(root=self.root / "archive")
         self.source = self.root / "opencode.db"
         con = sqlite3.connect(self.source)
         con.executescript(SCHEMA)
@@ -142,22 +142,24 @@ class SQLiteAdapterTestCase(unittest.TestCase):
             adapter.PRODUCER, adapter.checkpoint_uri(adapter.PRODUCER, table)
         )
 
+    def events(self, producer: str = adapter.PRODUCER) -> list[dict]:
+        found: list[dict] = []
+        for uri in self.store.source_uris(producer):
+            found.extend(self.store.iter_source(producer, uri))
+        return found
+
 
 class TestSQLiteIngest(SQLiteAdapterTestCase):
     def test_ingests_v1_and_v2_content_tables(self) -> None:
         result = self.sink()
         self.assertEqual((result["read"], result["created"]), (5, 5))
         self.assertEqual(self.store.stats()["events"], 5)
-        row = self.store.db.execute(
-            "SELECT role,origin,tool_name,tool_call_id,sensitivity,redaction_state "
-            "FROM event WHERE event_type='part.tool'"
-        ).fetchone()
+        row = next(e for e in self.events() if e["event_type"] == "part.tool")
         self.assertEqual((row["role"], row["origin"]), ("assistant", "model"))
         self.assertEqual(
             (row["tool_name"], row["tool_call_id"]), ("FixtureTool", "call-1")
         )
         self.assertEqual(row["sensitivity"], "sensitive")
-        self.assertEqual(row["redaction_state"], "none")
 
     def test_unchanged_rerun_is_idempotent(self) -> None:
         self.sink()
@@ -232,10 +234,11 @@ class TestSQLiteIngest(SQLiteAdapterTestCase):
         self.assertEqual(result["failed"], 0)
         self.assertEqual(len(opened), 1)
         self.assertIn("opencode.db", opened[0])
-        payloads = [
-            self.store.get_bytes(row[0])
-            for row in self.store.db.execute("SELECT sha256 FROM raw_object")
-        ]
+        payloads = [event["raw"] for event in self.events()]
+        self.assertEqual(len(payloads), 5)
+        # State files (checkpoints, gaps, heads) must not carry secrets either.
+        for state_file in sorted((self.root / "archive" / "state").iterdir()):
+            payloads.append(state_file.read_bytes())
         combined = b"\n".join(payloads)
         for sentinel in (
             "SIBLING_AUTH_SENTINEL",
@@ -271,6 +274,28 @@ class TestSQLiteIngest(SQLiteAdapterTestCase):
         self.assertEqual(result["created"], 0)
         self.assertEqual(self.store.stats()["events"], 0)
         self.assertIsNone(self.table_checkpoint("part"))
+
+    def test_checkpoint_never_outruns_its_events(self) -> None:
+        # A second reader of the same archive (another process) sees a checkpoint
+        # only if the events it covers are already durable: sink must not rely on
+        # the caller's later flush().
+        self.sink()
+        other = s1.ArchiveStore(root=self.root / "archive")
+        try:
+            for table in ("session", "message", "part"):
+                self.assertIsNotNone(
+                    other.checkpoint(
+                        adapter.PRODUCER,
+                        adapter.checkpoint_uri(adapter.PRODUCER, table),
+                    )
+                )
+            durable = sum(
+                len(list(other.iter_source(adapter.PRODUCER, uri)))
+                for uri in other.source_uris(adapter.PRODUCER)
+            )
+            self.assertEqual(durable, 5)
+        finally:
+            other.close()
 
 
 if __name__ == "__main__":

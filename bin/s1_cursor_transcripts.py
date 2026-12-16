@@ -24,7 +24,7 @@ from urllib.parse import quote
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from s1_evidence import EvidenceStore, SourceMutated, now_iso
+from s1_archive import ArchiveStore, SourceMutated, now_iso
 from s1_jsonl import fingerprint_prefix, iter_records, parse_locator
 
 PRODUCER = "cursor-project-transcript"
@@ -96,7 +96,7 @@ def source_uri(path: Path, root: Path) -> str:
 
 
 def _record_gap(
-    store: EvidenceStore,
+    store: ArchiveStore,
     uri: str,
     reason: str,
     *,
@@ -106,11 +106,7 @@ def _record_gap(
 ) -> int:
     if dry_run:
         return 0
-    found = store.db.execute(
-        "SELECT 1 FROM ingest_gap WHERE producer=? AND source_uri=? AND reason=? "
-        "AND from_locator IS ? AND to_locator IS ? LIMIT 1",
-        (PRODUCER, uri, reason, from_locator, to_locator),
-    ).fetchone()
+    found = store.has_gap(PRODUCER, uri, reason, from_locator, to_locator)
     if found:
         return 0
     store.record_gap(
@@ -149,7 +145,7 @@ def _record_fields(record: dict[str, Any]) -> tuple[str, str, str, dict[str, Any
 
 
 def ingest_file(
-    store: EvidenceStore,
+    store: ArchiveStore,
     path: Path,
     *,
     root: Path,
@@ -281,7 +277,7 @@ def ingest_file(
 
 
 def scan(
-    store: EvidenceStore,
+    store: ArchiveStore,
     *,
     root: Path = PROJECTS_ROOT,
     batch: str | None = None,
@@ -312,19 +308,8 @@ def scan(
         for key in ("read", "created", "skipped", "gaps", "failed", "unparsed"):
             totals[key] += values[key]
     if limit is None and not dry_run:
-        previous = {
-            str(row[0])
-            for row in store.db.execute(
-                "SELECT DISTINCT source_uri FROM ingest_checkpoint WHERE producer=?",
-                (PRODUCER,),
-            )
-        }
-        previous.update(
-            str(row[0])
-            for row in store.db.execute(
-                "SELECT DISTINCT source_uri FROM event WHERE producer=?", (PRODUCER,)
-            )
-        )
+        previous = set(store.checkpoint_source_uris(PRODUCER))
+        previous.update(store.source_uris(PRODUCER))
         for uri in sorted(previous - present):
             totals["gaps"] += _record_gap(
                 store,
@@ -338,8 +323,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Tail Cursor project agent transcripts into S1"
     )
-    parser.add_argument("--db", default=None, help="S1 control database")
-    parser.add_argument("--cas", default=None, help="S1 CAS root")
+    parser.add_argument("--root", default=None, help="S1 archive root")
     parser.add_argument(
         "--projects", default=str(PROJECTS_ROOT), help="Cursor projects root"
     )
@@ -350,12 +334,7 @@ def main(argv: list[str] | None = None) -> int:
         "--limit", type=int, default=None, help="limit transcript files"
     )
     args = parser.parse_args(argv)
-    kwargs: dict[str, Any] = {}
-    if args.db:
-        kwargs["db_path"] = args.db
-    if args.cas:
-        kwargs["cas_root"] = args.cas
-    store = EvidenceStore(**kwargs)
+    store = ArchiveStore(root=args.root) if args.root else ArchiveStore()
     try:
         result = scan(
             store,

@@ -25,7 +25,7 @@ from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from s1_evidence import EvidenceStore, SourceMutated, now_iso
+from s1_archive import ArchiveStore, SourceMutated, now_iso
 
 PRODUCER = "cursor-cli"
 ADAPTER_VERSION = "cursor-cli-scan-1"
@@ -209,7 +209,7 @@ def open_store_readonly(session: Session) -> Iterator[sqlite3.Connection]:
 
 
 def _record_gap(
-    store: EvidenceStore,
+    store: ArchiveStore,
     uri: str,
     reason: str,
     *,
@@ -219,11 +219,7 @@ def _record_gap(
 ) -> int:
     if dry_run:
         return 0
-    exists = store.db.execute(
-        "SELECT 1 FROM ingest_gap WHERE producer=? AND source_uri=? AND reason=? "
-        "AND from_locator IS ? AND to_locator IS ? LIMIT 1",
-        (PRODUCER, uri, reason, from_locator, to_locator),
-    ).fetchone()
+    exists = store.has_gap(PRODUCER, uri, reason, from_locator, to_locator)
     if exists:
         return 0
     store.record_gap(
@@ -233,7 +229,7 @@ def _record_gap(
 
 
 def _put_raw(
-    store: EvidenceStore,
+    store: ArchiveStore,
     session: Session,
     locator: str,
     raw: bytes,
@@ -276,7 +272,7 @@ def _put_raw(
 
 
 def _metadata_events(
-    store: EvidenceStore, session: Session, *, batch: str, dry_run: bool
+    store: ArchiveStore, session: Session, *, batch: str, dry_run: bool
 ) -> tuple[int, int, int]:
     created = skipped = gaps = 0
     for name, event_type in (
@@ -491,7 +487,7 @@ def _parse_checkpoint(locator: str | None) -> int:
 
 
 def _blob_event(
-    store: EvidenceStore,
+    store: ArchiveStore,
     session: Session,
     rowid: int,
     blob_id: str,
@@ -565,7 +561,7 @@ def _blob_event(
 
 
 def scan_session(
-    store: EvidenceStore,
+    store: ArchiveStore,
     session: Session,
     *,
     batch: str,
@@ -722,7 +718,7 @@ def scan_session(
 
 
 def scan(
-    store: EvidenceStore,
+    store: ArchiveStore,
     *,
     chats: Path = CHAT_ROOT,
     acp_sessions: Path = ACP_ROOT,
@@ -762,11 +758,7 @@ def scan(
             totals[key] = int(totals[key]) + int(current[key])
         totals["failed"] = bool(totals["failed"]) or bool(current["failed"])
     if not dry_run:
-        rows = store.db.execute(
-            "SELECT source_uri FROM ingest_checkpoint WHERE producer=?", (PRODUCER,)
-        ).fetchall()
-        for row in rows:
-            uri = str(row["source_uri"])
+        for uri in store.checkpoint_source_uris(PRODUCER):
             session_id = uri.removeprefix("cursor-cli:")
             if session_id not in present:
                 totals["gaps"] = int(totals["gaps"]) + _record_gap(
@@ -783,8 +775,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Ingest Cursor agent CLI sessions into S1"
     )
-    parser.add_argument("--db", default=None, help="S1 database")
-    parser.add_argument("--cas", default=None, help="S1 content-addressed store")
+    parser.add_argument("--root", default=None, help="S1 archive root")
     parser.add_argument("--chats", default=str(CHAT_ROOT), help="Cursor CLI chats root")
     parser.add_argument(
         "--acp-sessions", default=str(ACP_ROOT), help="acp-run Cursor sessions root"
@@ -803,12 +794,7 @@ def main(argv: list[str] | None = None) -> int:
         "--limit", type=int, default=None, help="limit session directories"
     )
     args = parser.parse_args(argv)
-    kwargs: dict[str, Any] = {}
-    if args.db:
-        kwargs["db_path"] = args.db
-    if args.cas:
-        kwargs["cas_root"] = args.cas
-    store = EvidenceStore(**kwargs)
+    store = ArchiveStore(root=args.root) if args.root else ArchiveStore()
     try:
         result = scan(
             store,

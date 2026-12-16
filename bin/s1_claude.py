@@ -37,7 +37,7 @@ from typing import Any, Iterator
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from s1_evidence import EvidenceStore, SourceMutated, now_iso  # noqa: E402
+from s1_archive import ArchiveStore, SourceMutated, now_iso  # noqa: E402
 
 PRODUCER = "claude-code"
 ADAPTER_VERSION = "claude-tail-1"
@@ -154,7 +154,7 @@ def iter_records(path: Path, start: int) -> Iterator[tuple[int, int, bytes]]:
 
 
 def ingest_file(
-    store: EvidenceStore,
+    store: ArchiveStore,
     path: Path,
     *,
     batch: str,
@@ -264,8 +264,7 @@ def transcript_paths(root: Path) -> list[Path]:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Ingest Claude Code transcripts into S1")
-    parser.add_argument("--db", default=None)
-    parser.add_argument("--cas", default=None)
+    parser.add_argument("--root", default=None, help="S1 archive root (default root if omitted)")
     parser.add_argument("--projects", default=str(Path.home() / ".claude" / "projects"))
     sub = parser.add_subparsers(dest="command", required=True)
     scan = sub.add_parser("scan", help="ingest new records from every transcript")
@@ -276,11 +275,9 @@ def main(argv: list[str] | None = None) -> int:
 
     args = parser.parse_args(argv)
     kwargs: dict[str, Any] = {}
-    if args.db:
-        kwargs["db_path"] = args.db
-    if args.cas:
-        kwargs["cas_root"] = args.cas
-    store = EvidenceStore(**kwargs)
+    if args.root:
+        kwargs["root"] = args.root
+    store = ArchiveStore(**kwargs)
 
     paths = [Path(args.path)] if args.path else transcript_paths(Path(args.projects).expanduser())
     if args.limit:
@@ -302,7 +299,7 @@ def main(argv: list[str] | None = None) -> int:
         if not args.quiet and result["read"]:
             print(f"  {result['file'][:44]:44} read={result['read']:6} new={result['created']:6}")
     print(json.dumps({"dry_run": args.dry_run, **totals}, indent=2))
-    store.close()
+    store.flush()
     return 0
 
 

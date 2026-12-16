@@ -26,7 +26,7 @@ from urllib.parse import quote
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from s1_evidence import EvidenceStore, SourceMutated, now_iso
+from s1_archive import ArchiveStore, SourceMutated, now_iso
 
 PRODUCER = "cline"
 ADAPTER_VERSION = "cline-snapshot-1"
@@ -228,7 +228,7 @@ def _file_source_uri(path: Path, root: Path) -> str:
 
 
 def _record_gap(
-    store: EvidenceStore,
+    store: ArchiveStore,
     uri: str,
     reason: str,
     *,
@@ -238,11 +238,7 @@ def _record_gap(
 ) -> int:
     if dry_run:
         return 0
-    found = store.db.execute(
-        "SELECT 1 FROM ingest_gap WHERE producer=? AND source_uri=? AND reason=? "
-        "AND from_locator IS ? AND to_locator IS ? LIMIT 1",
-        (PRODUCER, uri, reason, from_locator, to_locator),
-    ).fetchone()
+    found = store.has_gap(PRODUCER, uri, reason, from_locator, to_locator)
     if found:
         return 0
     store.record_gap(
@@ -259,7 +255,7 @@ def _timestamp(value: Any, path: Path) -> tuple[str, str]:
 
 
 def ingest_session_file(
-    store: EvidenceStore,
+    store: ArchiveStore,
     path: Path,
     *,
     root: Path,
@@ -370,7 +366,7 @@ def _checkpoint_sequence(value: str | None) -> int:
 
 
 def ingest_hub_events(
-    store: EvidenceStore,
+    store: ArchiveStore,
     *,
     data_root: Path = DATA_ROOT,
     db_path: Path | None = None,
@@ -531,7 +527,7 @@ def ingest_hub_events(
 
 
 def scan(
-    store: EvidenceStore,
+    store: ArchiveStore,
     *,
     data_root: Path = DATA_ROOT,
     db_path: Path | None = None,
@@ -585,12 +581,8 @@ def scan(
     for key, value in hub.items():
         totals[key] += value
     if limit is None and not dry_run:
-        known = store.db.execute(
-            "SELECT DISTINCT source_uri FROM event WHERE producer=? AND source_uri LIKE 'cline://sessions/%'",
-            (PRODUCER,),
-        )
-        for row in known:
-            uri = str(row["source_uri"])
+        known = store.source_uris(PRODUCER, prefix="cline://sessions/")
+        for uri in known:
             if uri not in present:
                 totals["gaps"] += _record_gap(
                     store, uri, "previously captured session file is no longer present"
@@ -602,8 +594,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Ingest allow-listed Cline evidence into S1"
     )
-    parser.add_argument("--db", default=None, help="S1 control database")
-    parser.add_argument("--cas", default=None, help="S1 CAS root")
+    parser.add_argument("--root", default=None, help="S1 archive root")
     parser.add_argument("--data", default=str(DATA_ROOT), help="Cline data root")
     parser.add_argument(
         "--source-db", default=None, help="override the allow-listed hub database path"
@@ -617,12 +608,7 @@ def main(argv: list[str] | None = None) -> int:
         "--limit", type=int, default=None, help="limit files and hub rows"
     )
     args = parser.parse_args(argv)
-    kwargs: dict[str, Any] = {}
-    if args.db:
-        kwargs["db_path"] = args.db
-    if args.cas:
-        kwargs["cas_root"] = args.cas
-    store = EvidenceStore(**kwargs)
+    store = ArchiveStore(root=args.root) if args.root else ArchiveStore()
     try:
         result = scan(
             store,

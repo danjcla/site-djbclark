@@ -13,7 +13,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "bin"))
 
-import s1_evidence as s1  # noqa: E402
+import s1_archive as s1  # noqa: E402
 import s1_opencode  # noqa: E402
 import s1_zcode as adapter  # noqa: E402
 
@@ -42,7 +42,7 @@ class ZcodeAdapterTestCase(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
         self.root = Path(self._tmp.name)
-        self.store = s1.EvidenceStore(self.root / "s1.sqlite3", self.root / "cas")
+        self.store = s1.ArchiveStore(root=self.root / "archive")
         self.source = self.root / "db.sqlite"
         con = sqlite3.connect(self.source)
         con.executescript(SCHEMA)
@@ -106,18 +106,19 @@ class ZcodeAdapterTestCase(unittest.TestCase):
             adapter.PRODUCER, s1_opencode.checkpoint_uri(adapter.PRODUCER, table)
         )
 
+    def events(self, producer: str = adapter.PRODUCER) -> list[dict]:
+        found: list[dict] = []
+        for uri in self.store.source_uris(producer):
+            found.extend(self.store.iter_source(producer, uri))
+        return found
+
 
 class TestZcodeSink(ZcodeAdapterTestCase):
     def test_reuses_reader_with_distinct_producer(self) -> None:
         self.assertEqual(adapter.PRODUCER, "zcode")
         first = self.sink()
         self.assertEqual((first["read"], first["created"]), (3, 3))
-        self.assertEqual(
-            self.store.db.execute(
-                "SELECT COUNT(*) FROM event WHERE producer='zcode'"
-            ).fetchone()[0],
-            3,
-        )
+        self.assertEqual(len(self.events("zcode")), 3)
         second = self.sink()
         self.assertEqual((second["read"], second["created"]), (0, 0))
 
@@ -179,10 +180,12 @@ class TestZcodeSink(ZcodeAdapterTestCase):
         )
         self.assertEqual(len(opened), 1)
         self.assertIn("db.sqlite", opened[0])
-        payloads = [
-            self.store.get_bytes(row[0])
-            for row in self.store.db.execute("SELECT sha256 FROM raw_object")
-        ]
+        payloads = [event["raw"] for event in self.events("zcode")]
+        payloads += [event["raw"] for event in self.events("opencode")]
+        self.assertEqual(len(payloads), 3)
+        # State files (checkpoints, gaps, heads) must not carry secrets either.
+        for state_file in sorted((self.root / "archive" / "state").iterdir()):
+            payloads.append(state_file.read_bytes())
         combined = b"\n".join(payloads)
         for sentinel in (
             "ZCODE_AUTH_SENTINEL",
@@ -209,6 +212,28 @@ class TestZcodeSink(ZcodeAdapterTestCase):
         result = self.sink()
         self.assertEqual((result["failed"], result["gaps"]), (1, 1))
         self.assertEqual(self.checkpoint("part")["committed_locator"], before)
+
+    def test_checkpoint_never_outruns_its_events(self) -> None:
+        # A second reader of the same archive (another process) sees a checkpoint
+        # only if the events it covers are already durable: sink must not rely on
+        # the caller's later flush().
+        self.sink()
+        other = s1.ArchiveStore(root=self.root / "archive")
+        try:
+            for table in ("session", "message", "part"):
+                self.assertIsNotNone(
+                    other.checkpoint(
+                        adapter.PRODUCER,
+                        s1_opencode.checkpoint_uri(adapter.PRODUCER, table),
+                    )
+                )
+            durable = sum(
+                len(list(other.iter_source(adapter.PRODUCER, uri)))
+                for uri in other.source_uris(adapter.PRODUCER)
+            )
+            self.assertEqual(durable, 3)
+        finally:
+            other.close()
 
 
 if __name__ == "__main__":

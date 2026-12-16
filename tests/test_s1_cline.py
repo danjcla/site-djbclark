@@ -11,7 +11,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "bin"))
 
 import s1_cline as adapter
-import s1_evidence as s1
+import s1_archive as s1
 import s1_search
 
 
@@ -25,9 +25,7 @@ class ClineTestCase(unittest.TestCase):
         self.messages_file = self.sessions / "session-fixture.messages.json"
         self.db = self.root / "db" / "hub-events-hub-production.db"
         self.db.parent.mkdir(parents=True)
-        self.store = s1.EvidenceStore(
-            Path(self.temp.name) / "s1.db", Path(self.temp.name) / "cas"
-        )
+        self.store = s1.ArchiveStore(root=Path(self.temp.name) / "archive")
         self.create_db(
             [
                 (
@@ -69,6 +67,14 @@ class ClineTestCase(unittest.TestCase):
         else:
             con.close()
 
+    def events(self, **match):
+        return [
+            event
+            for uri in self.store.source_uris("cline")
+            for event in self.store.iter_source("cline", uri)
+            if all(event[key] == value for key, value in match.items())
+        ]
+
     def scan(self, **kwargs):
         return adapter.scan(
             self.store, data_root=self.root, batch="cline-test", **kwargs
@@ -95,9 +101,7 @@ class ClineTestCase(unittest.TestCase):
         )
         self.assertEqual(unchanged["created"], 0)
         self.assertEqual(unchanged["skipped"], 1)
-        row = self.store.db.execute(
-            "SELECT event_id FROM event WHERE event_type='session.snapshot'"
-        ).fetchone()
+        row = self.events(event_type="session.snapshot")[0]
         stored = self.store.raw_for(row["event_id"])
         self.assertEqual(adapter.decode_source_file(stored), original)
         self.assertIn("synthetic original phrase", s1_search.project(stored))
@@ -109,12 +113,7 @@ class ClineTestCase(unittest.TestCase):
             self.store, self.session_file, root=self.root, batch="three"
         )
         self.assertEqual(changed["created"], 1)
-        self.assertEqual(
-            self.store.db.execute(
-                "SELECT COUNT(*) FROM event WHERE event_type='session.snapshot'"
-            ).fetchone()[0],
-            2,
-        )
+        self.assertEqual(len(self.events(event_type="session.snapshot")), 2)
 
     def test_hub_rows_round_trip_search_and_second_scan_is_empty(self) -> None:
         self.session_file.write_text('{"text":"synthetic session file"}')
@@ -126,9 +125,7 @@ class ClineTestCase(unittest.TestCase):
         self.assertEqual(second["rows_read"], 0)
         self.assertEqual(second["created"], 0)
 
-        row = self.store.db.execute(
-            "SELECT event_id, source_seq FROM event WHERE event_type='reasoning.delta'"
-        ).fetchone()
+        row = self.events(event_type="reasoning.delta")[0]
         table, decoded = adapter.decode_row(self.store.raw_for(row["event_id"]))
         self.assertEqual(table, "hub_events")
         self.assertEqual(decoded["sequence"], row["source_seq"])
@@ -194,12 +191,7 @@ class ClineTestCase(unittest.TestCase):
         )
         self.assertGreaterEqual(result["gaps"], 1)
         self.assertEqual(result["created"], 2)
-        self.assertEqual(
-            self.store.db.execute(
-                "SELECT COUNT(*) FROM event WHERE producer='cline'"
-            ).fetchone()[0],
-            4,
-        )
+        self.assertEqual(len(self.events(producer="cline")), 4)
 
     def test_dry_run_writes_no_events_gaps_or_checkpoints(self) -> None:
         self.session_file.write_text('{"text":"synthetic dry run"}')
@@ -207,17 +199,13 @@ class ClineTestCase(unittest.TestCase):
         before = (
             self.store.stats()["events"],
             self.store.stats()["gaps"],
-            self.store.db.execute("SELECT COUNT(*) FROM ingest_checkpoint").fetchone()[
-                0
-            ],
+            self.store.stats()["checkpoints"],
         )
         result = self.scan(dry_run=True)
         after = (
             self.store.stats()["events"],
             self.store.stats()["gaps"],
-            self.store.db.execute("SELECT COUNT(*) FROM ingest_checkpoint").fetchone()[
-                0
-            ],
+            self.store.stats()["checkpoints"],
         )
         self.assertEqual(result["created"], 0)
         self.assertEqual(after, before)
@@ -241,9 +229,7 @@ class ClineTestCase(unittest.TestCase):
         )
         self.assertEqual(result["created"], 1)
         self.assertEqual(result["unparsed"], 1)
-        row = self.store.db.execute(
-            "SELECT event_id FROM event WHERE producer='cline'"
-        ).fetchone()
+        row = self.events(producer="cline")[0]
         self.assertEqual(
             adapter.decode_source_file(self.store.raw_for(row["event_id"])),
             b"{not json\n",

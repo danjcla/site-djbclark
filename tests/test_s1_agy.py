@@ -14,7 +14,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "bin"))
 
 import s1_agy as adapter
-import s1_evidence as s1
+import s1_archive as s1
 import s1_search
 
 STEPS_SCHEMA = """CREATE TABLE steps (
@@ -72,7 +72,7 @@ class AgyTestCase(unittest.TestCase):
     def setUp(self) -> None:
         self.temporary = tempfile.TemporaryDirectory()
         self.root = Path(self.temporary.name)
-        self.store = s1.EvidenceStore(self.root / "s1.sqlite3", self.root / "cas")
+        self.store = s1.ArchiveStore(root=self.root / "archive")
         self.roots = {
             name: self.root / name / "conversations" for name in adapter.STORE_ROOTS
         }
@@ -80,6 +80,14 @@ class AgyTestCase(unittest.TestCase):
             path.mkdir(parents=True)
         self.session_id = str(uuid.uuid4())
         self.session = self.make_session("cli", self.session_id)
+
+    def events(self, **match):
+        return [
+            event
+            for uri in self.store.source_uris("agy")
+            for event in self.store.iter_source("agy", uri)
+            if all(event[key] == value for key, value in match.items())
+        ]
 
     def tearDown(self) -> None:
         writer = getattr(self, "_wal_writer", None)
@@ -152,9 +160,7 @@ class TestAgyEncodingAndIngest(AgyTestCase):
         )
         result = self.scan()
         self.assertEqual(result["created"], 8)  # seven table rows and .meta
-        rows = self.store.db.execute(
-            "SELECT event_id, source_locator FROM event WHERE producer='agy' AND event_type='steps.row'"
-        ).fetchall()
+        rows = self.events(event_type="steps.row")
         self.assertEqual(len(rows), 1)
         table, decoded = adapter.decode_row(self.store.raw_for(rows[0]["event_id"]))
         self.assertEqual(table, "steps")
@@ -201,17 +207,13 @@ class TestAgyEncodingAndIngest(AgyTestCase):
             con.execute("UPDATE steps SET status=4 WHERE idx=7")
         changed = self.scan()
         self.assertEqual(changed["created"], 1)
-        self.assertEqual(
-            self.store.db.execute(
-                "SELECT COUNT(*) FROM event WHERE event_type='steps.row'"
-            ).fetchone()[0],
-            2,
-        )
+        steps = self.events(event_type="steps.row")
+        self.assertEqual(len(steps), 2)
         statuses = []
-        for row in self.store.db.execute(
-            "SELECT event_id FROM event WHERE event_type='steps.row' ORDER BY ingest_lsn"
-        ):
-            statuses.append(adapter.decode_row(self.store.raw_for(row[0]))[1]["status"])
+        for row in steps:
+            statuses.append(
+                adapter.decode_row(self.store.raw_for(row["event_id"]))[1]["status"]
+            )
         self.assertEqual(statuses, [3, 4])
 
     def test_wal_resident_rows_are_visible_without_immutable_mode(self) -> None:
@@ -233,12 +235,7 @@ class TestAgyEncodingAndIngest(AgyTestCase):
         self.assertEqual(first["created"], 7)
         result = adapter.scan_session(self.store, other, batch="duplicate-uuid")
         self.assertEqual(result["created"], 7)
-        uris = {
-            row[0]
-            for row in self.store.db.execute(
-                "SELECT DISTINCT source_uri FROM event WHERE producer='agy'"
-            )
-        }
+        uris = {event["source_uri"] for event in self.events()}
         self.assertEqual(
             uris, {f"agy://cli/{self.session_id}", f"agy://acp/{self.session_id}"}
         )
@@ -247,17 +244,13 @@ class TestAgyEncodingAndIngest(AgyTestCase):
         before = {
             "events": self.store.stats()["events"],
             "gaps": self.store.stats()["gaps"],
-            "checkpoints": self.store.db.execute(
-                "SELECT COUNT(*) FROM ingest_checkpoint"
-            ).fetchone()[0],
+            "checkpoints": self.store.stats()["checkpoints"],
         }
         result = self.scan(dry_run=True)
         after = {
             "events": self.store.stats()["events"],
             "gaps": self.store.stats()["gaps"],
-            "checkpoints": self.store.db.execute(
-                "SELECT COUNT(*) FROM ingest_checkpoint"
-            ).fetchone()[0],
+            "checkpoints": self.store.stats()["checkpoints"],
         }
         self.assertEqual(result["created"], 0)
         self.assertEqual(after, before)
@@ -316,12 +309,7 @@ class TestAgyAllowLists(AgyTestCase):
         result = self.scan()
         self.assertEqual(result["brain_files"], 2)
         self.assertGreaterEqual(result["gaps"], 1)
-        locators = {
-            row[0]
-            for row in self.store.db.execute(
-                "SELECT source_locator FROM event WHERE producer='agy'"
-            )
-        }
+        locators = {event["source_locator"] for event in self.events()}
         self.assertTrue(any(value.startswith("brain:notes.md:") for value in locators))
         self.assertFalse(
             any("skip.bin" in value or "auth-notes" in value for value in locators)

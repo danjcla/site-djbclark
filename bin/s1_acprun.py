@@ -36,7 +36,7 @@ from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from s1_evidence import EvidenceStore, SourceMutated, now_iso  # noqa: E402
+from s1_archive import ArchiveStore, SourceMutated, now_iso  # noqa: E402
 from s1_jsonl import fingerprint_prefix, iter_records, parse_locator  # noqa: E402
 
 PRODUCER = "acp-run"
@@ -101,7 +101,7 @@ def model_of(config_options: Any) -> str | None:
 
 
 def ingest_file(
-    store: EvidenceStore,
+    store: ArchiveStore,
     path: Path,
     *,
     batch: str,
@@ -243,8 +243,7 @@ def log_paths(root: Path) -> list[Path]:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Ingest acp-run headless-run logs into S1")
-    parser.add_argument("--db", default=None)
-    parser.add_argument("--cas", default=None)
+    parser.add_argument("--root", default=None, help="S1 archive root (default root if omitted)")
     parser.add_argument("--log-dir", default=str(LOG_DIR))
     sub = parser.add_subparsers(dest="command", required=True)
     scan = sub.add_parser("scan", help="ingest new records from every run log")
@@ -255,11 +254,9 @@ def main(argv: list[str] | None = None) -> int:
 
     args = parser.parse_args(argv)
     kwargs: dict[str, Any] = {}
-    if args.db:
-        kwargs["db_path"] = args.db
-    if args.cas:
-        kwargs["cas_root"] = args.cas
-    store = EvidenceStore(**kwargs)
+    if args.root:
+        kwargs["root"] = args.root
+    store = ArchiveStore(**kwargs)
 
     root = Path(args.log_dir).expanduser()
     if args.path:
@@ -288,7 +285,7 @@ def main(argv: list[str] | None = None) -> int:
         if not args.quiet and result["read"]:
             print(f"  {result['file'][:44]:44} read={result['read']:6} new={result['created']:6}")
     print(json.dumps({"dry_run": args.dry_run, **totals}, indent=2))
-    store.close()
+    store.flush()
     return 0
 
 

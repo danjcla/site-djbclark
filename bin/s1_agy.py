@@ -39,7 +39,7 @@ from urllib.parse import quote
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from s1_evidence import EvidenceStore, SourceMutated, now_iso
+from s1_archive import ArchiveStore, SourceMutated, now_iso
 
 PRODUCER = "agy"
 ADAPTER_VERSION = "agy-sqlite-1"
@@ -385,7 +385,7 @@ def _table_checkpoint_uri(session: Session, table: str) -> str:
 
 
 def _record_gap(
-    store: EvidenceStore,
+    store: ArchiveStore,
     uri: str,
     reason: str,
     *,
@@ -395,11 +395,7 @@ def _record_gap(
 ) -> int:
     if dry_run:
         return 0
-    found = store.db.execute(
-        "SELECT 1 FROM ingest_gap WHERE producer=? AND source_uri=? AND reason=? "
-        "AND from_locator IS ? AND to_locator IS ? LIMIT 1",
-        (PRODUCER, uri, reason, from_locator, to_locator),
-    ).fetchone()
+    found = store.has_gap(PRODUCER, uri, reason, from_locator, to_locator)
     if found:
         return 0
     store.record_gap(
@@ -409,7 +405,7 @@ def _record_gap(
 
 
 def _put_event(
-    store: EvidenceStore,
+    store: ArchiveStore,
     session: Session,
     locator: str,
     raw: bytes,
@@ -451,7 +447,7 @@ def _put_event(
 
 
 def _ingest_metadata(
-    store: EvidenceStore, session: Session, *, batch: str, dry_run: bool
+    store: ArchiveStore, session: Session, *, batch: str, dry_run: bool
 ) -> dict[str, int]:
     result = {"files_read": 0, "created": 0, "skipped": 0, "gaps": 0}
     path = session.meta_path
@@ -541,7 +537,7 @@ def _brain_files(session: Session) -> list[Path]:
 
 
 def _ingest_brain(
-    store: EvidenceStore, session: Session, *, batch: str, dry_run: bool
+    store: ArchiveStore, session: Session, *, batch: str, dry_run: bool
 ) -> dict[str, int]:
     result = {"brain_files": 0, "created": 0, "skipped": 0, "gaps": 0}
     for path in _brain_files(session):
@@ -602,7 +598,7 @@ def _as_int(value: Any) -> int:
 
 
 def scan_session(
-    store: EvidenceStore,
+    store: ArchiveStore,
     session: Session,
     *,
     batch: str,
@@ -627,10 +623,11 @@ def scan_session(
 
     if session.db_path is None:
         # ACP metadata-only sessions are legitimate unless this URI had prior rows.
-        prior = store.db.execute(
-            "SELECT 1 FROM ingest_checkpoint WHERE producer=? AND source_uri LIKE ? LIMIT 1",
-            (PRODUCER, session.source_uri + "#table=%"),
-        ).fetchone()
+        table_prefix = session.source_uri + "#table="
+        prior = any(
+            uri.startswith(table_prefix)
+            for uri in store.checkpoint_source_uris(PRODUCER)
+        )
         if prior:
             result["gaps"] += _record_gap(
                 store,
@@ -652,13 +649,7 @@ def scan_session(
             missing = [table for table in TABLES if table not in present]
             if missing:
                 raise sqlite3.DatabaseError("required Antigravity tables absent")
-            source_events = {
-                str(row[0])
-                for row in store.db.execute(
-                    "SELECT source_locator FROM event WHERE producer=? AND source_uri=?",
-                    (PRODUCER, session.source_uri),
-                )
-            }
+            source_events = store.source_locators(PRODUCER, session.source_uri)
             for table in TABLES:
                 columns = _column_names(con, table)
                 pk_columns = _pk_names(con, table)
@@ -791,7 +782,7 @@ def scan_session(
 
 
 def scan(
-    store: EvidenceStore,
+    store: ArchiveStore,
     *,
     roots: dict[str, Path] | None = None,
     store_filter: str | None = None,
@@ -843,13 +834,9 @@ def scan(
     if limit is None and not dry_run:
         present_sources = {session.source_uri for session in sessions}
         prefixes = tuple(f"agy://{name}/" for name in selected)
-        checkpoints = store.db.execute(
-            "SELECT DISTINCT source_uri FROM ingest_checkpoint WHERE producer=?",
-            (PRODUCER,),
-        ).fetchall()
+        checkpoints = store.checkpoint_source_uris(PRODUCER)
         checked_missing: set[str] = set()
-        for row in checkpoints:
-            checkpoint_uri = str(row["source_uri"])
+        for checkpoint_uri in checkpoints:
             base_uri = checkpoint_uri.split("#table=", 1)[0]
             if not base_uri.startswith(prefixes) or base_uri in present_sources:
                 continue
@@ -869,8 +856,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Ingest Antigravity conversation evidence into S1"
     )
-    parser.add_argument("--db", default=None, help="S1 control database")
-    parser.add_argument("--cas", default=None, help="S1 CAS root")
+    parser.add_argument("--root", default=None, help="S1 archive root")
     sub = parser.add_subparsers(dest="command", required=True)
     command = sub.add_parser("scan", help="ingest allow-listed Antigravity stores")
     command.add_argument("--dry-run", action="store_true")
@@ -879,12 +865,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     command.add_argument("--store", choices=tuple(STORE_ROOTS), default=None)
     args = parser.parse_args(argv)
-    kwargs: dict[str, Any] = {}
-    if args.db:
-        kwargs["db_path"] = args.db
-    if args.cas:
-        kwargs["cas_root"] = args.cas
-    store = EvidenceStore(**kwargs)
+    store = ArchiveStore(root=args.root) if args.root else ArchiveStore()
     try:
         result = scan(
             store,

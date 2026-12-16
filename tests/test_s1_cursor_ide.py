@@ -13,7 +13,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "bin"))
 
 import s1_cursor_ide as adapter
-import s1_evidence as s1
+import s1_archive as s1
 import s1_search
 
 TABLE_SCHEMA = (
@@ -27,7 +27,7 @@ class CursorIdeTestCase(unittest.TestCase):
     def setUp(self) -> None:
         self.temporary = tempfile.TemporaryDirectory()
         self.root = Path(self.temporary.name)
-        self.store = s1.EvidenceStore(self.root / "s1.sqlite3", self.root / "cas")
+        self.store = s1.ArchiveStore(root=self.root / "archive")
         self.profile_root = self.root / "profiles"
         self.workspace_root = self.root / "workspaceStorage"
         self.profile_root.mkdir()
@@ -108,6 +108,13 @@ class CursorIdeTestCase(unittest.TestCase):
         else:
             con.close()
 
+    def events(self):
+        return [
+            event
+            for uri in self.store.source_uris(adapter.PRODUCER)
+            for event in self.store.iter_source(adapter.PRODUCER, uri)
+        ]
+
     def scan(self, **kwargs):
         return adapter.scan_source(
             self.store,
@@ -121,10 +128,7 @@ class TestCursorIdeIngest(CursorIdeTestCase):
     def test_typed_round_trip_search_projection_and_allow_lists(self) -> None:
         result = self.scan()
         self.assertEqual(result["created"], 9)  # eight rows plus workspace.json
-        events = self.store.db.execute(
-            "SELECT event_id, source_locator FROM event WHERE producer=? ORDER BY ingest_lsn",
-            (adapter.PRODUCER,),
-        ).fetchall()
+        events = self.events()
         self.assertEqual(len(events), 9)
         decoded_by_key = {}
         for event in events:
@@ -154,11 +158,8 @@ class TestCursorIdeIngest(CursorIdeTestCase):
         )
         self.assertFalse(
             any(
-                "PLANTED" in self.store.raw_for(row[0]).decode("utf-8", "ignore")
-                for row in self.store.db.execute(
-                    "SELECT event_id FROM event WHERE producer=?",
-                    (adapter.PRODUCER,),
-                )
+                "PLANTED" in self.store.raw_for(event["event_id"]).decode("utf-8", "ignore")
+                for event in self.events()
             )
         )
 
@@ -181,18 +182,17 @@ class TestCursorIdeIngest(CursorIdeTestCase):
         changed = self.scan()
         self.assertEqual(changed["created"], 1)
         rows = []
-        for row in self.store.db.execute(
-            "SELECT event_id, event_type FROM event WHERE producer=? ORDER BY ingest_lsn",
-            (adapter.PRODUCER,),
-        ):
+        for row in self.events():
             if (
-                row[1] == "cursorDiskKV.row"
-                and adapter.decode_row(self.store.raw_for(row[0]))[2]
+                row["event_type"] == "cursorDiskKV.row"
+                and adapter.decode_row(self.store.raw_for(row["event_id"]))[2]
                 == "bubbleId:fixture"
             ):
                 rows.append(row)
         self.assertEqual(len(rows), 2)
-        values = [adapter.decode_row(self.store.raw_for(row[0]))[3] for row in rows]
+        values = [
+            adapter.decode_row(self.store.raw_for(row["event_id"]))[3] for row in rows
+        ]
         self.assertIn("synthetic assistant response", values[0])
         self.assertEqual(values[1], '{"text":"synthetic revised bubble"}')
 
@@ -212,17 +212,13 @@ class TestCursorIdeIngest(CursorIdeTestCase):
         before = (
             self.store.stats()["events"],
             self.store.stats()["gaps"],
-            self.store.db.execute("SELECT COUNT(*) FROM ingest_checkpoint").fetchone()[
-                0
-            ],
+            self.store.stats()["checkpoints"],
         )
         result = self.scan(dry_run=True)
         after = (
             self.store.stats()["events"],
             self.store.stats()["gaps"],
-            self.store.db.execute("SELECT COUNT(*) FROM ingest_checkpoint").fetchone()[
-                0
-            ],
+            self.store.stats()["checkpoints"],
         )
         self.assertEqual(result["created"], 0)
         self.assertEqual(after, before)
@@ -262,6 +258,17 @@ class TestCursorIdeIngest(CursorIdeTestCase):
         self.assertGreaterEqual(result["gaps"], 1)
         self.assertEqual(result["created"], 0)
         self.assertEqual(self.store.stats()["events"], before)
+
+    def test_vanished_workspace_json_after_capture_is_a_gap_recorded_once(self) -> None:
+        self.scan()
+        self.workspace_json.unlink()
+        events = self.store.stats()["events"]
+        first = self.scan()
+        second = self.scan()
+        self.assertEqual(first["gaps"], 1)
+        self.assertEqual(second["gaps"], 0)
+        self.assertEqual(first["created"], 0)
+        self.assertEqual(self.store.stats()["events"], events)
 
     def test_value_selects_never_include_blocked_key_names(self) -> None:
         statements: list[str] = []

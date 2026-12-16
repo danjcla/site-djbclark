@@ -33,7 +33,7 @@ from urllib.parse import quote
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from s1_evidence import EvidenceStore, SourceMutated, now_iso
+from s1_archive import ArchiveStore, SourceMutated, now_iso
 
 PRODUCER = "crush"
 ADAPTER_VERSION = "crush-sqlite-1"
@@ -358,7 +358,7 @@ def _table_is_sensitive(table: str, columns: list[str]) -> bool:
 
 
 def _record_gap(
-    store: EvidenceStore,
+    store: ArchiveStore,
     uri: str,
     reason: str,
     *,
@@ -368,11 +368,7 @@ def _record_gap(
 ) -> int:
     if dry_run:
         return 0
-    exists = store.db.execute(
-        "SELECT 1 FROM ingest_gap WHERE producer=? AND source_uri=? AND reason=? "
-        "AND from_locator IS ? AND to_locator IS ? LIMIT 1",
-        (PRODUCER, uri, reason, from_locator, to_locator),
-    ).fetchone()
+    exists = store.has_gap(PRODUCER, uri, reason, from_locator, to_locator)
     if exists:
         return 0
     store.record_gap(
@@ -399,7 +395,7 @@ def _event_fields(table: str, row: sqlite3.Row) -> tuple[str, str, str | None]:
 
 
 def _put_event(
-    store: EvidenceStore,
+    store: ArchiveStore,
     source: Source,
     table: str,
     locator: str,
@@ -453,7 +449,7 @@ def _put_event(
 
 
 def _scan_database(
-    store: EvidenceStore,
+    store: ArchiveStore,
     source: Source,
     *,
     batch: str,
@@ -572,17 +568,14 @@ def _scan_database(
 
             # The first pass hashes every row cheaply into the table fingerprint.
             # Only a changed table needs row payloads for envelope emission.
+            existing = store.source_locators(PRODUCER, source.source_uri)
             for primary_key, canonical in rows:
                 row_hash = hashlib.sha256(canonical).hexdigest()
                 locator = (
                     f"project:{quote(str(source.project_path), safe='/')}"
                     f"/table:{quote(table, safe='')}/key:{primary_key}/sha256:{row_hash}"
                 )
-                found = store.db.execute(
-                    "SELECT 1 FROM event WHERE producer=? AND source_uri=? AND source_locator=? LIMIT 1",
-                    (PRODUCER, source.source_uri, locator),
-                ).fetchone()
-                if found:
+                if locator in existing:
                     result["skipped"] += 1
                     continue
                 # Re-read just this primary key to keep row values typed by sqlite3
@@ -681,7 +674,7 @@ def _scan_database(
 
 
 def scan(
-    store: EvidenceStore,
+    store: ArchiveStore,
     *,
     registry_paths: list[Path] | None = None,
     global_db: Path | None = GLOBAL_DB,
@@ -741,15 +734,11 @@ def scan(
             )
         if not dry_run:
             live_uris = {source.source_uri for source in sources}
-            checkpoints = store.db.execute(
-                "SELECT DISTINCT source_uri FROM ingest_checkpoint WHERE producer=?",
-                (PRODUCER,),
-            ).fetchall()
+            checkpoints = store.checkpoint_source_uris(PRODUCER)
             missing_reported = {
                 source_uri(project / ".crush" / "crush.db") for project in missing
             }
-            for row in checkpoints:
-                checkpoint_uri = str(row["source_uri"])
+            for checkpoint_uri in checkpoints:
                 base_uri = checkpoint_uri.split("#table=", 1)[0]
                 if (
                     not base_uri.startswith("crush://db/")
@@ -783,8 +772,7 @@ def _decode_tag(tagged: dict[str, Any]) -> Any:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Rescue Crush SQLite history into S1")
-    parser.add_argument("--db", default=None, help="S1 control database")
-    parser.add_argument("--cas", default=None, help="S1 CAS root")
+    parser.add_argument("--root", default=None, help="S1 archive root")
     sub = parser.add_subparsers(dest="command", required=True)
     command = sub.add_parser("scan", help="scan Crush project and global history DBs")
     command.add_argument("--dry-run", action="store_true")
@@ -798,12 +786,7 @@ def main(argv: list[str] | None = None) -> int:
         "--no-global", action="store_true", help="skip the global Crush DB"
     )
     args = parser.parse_args(argv)
-    kwargs: dict[str, Any] = {}
-    if args.db:
-        kwargs["db_path"] = args.db
-    if args.cas:
-        kwargs["cas_root"] = args.cas
-    store = EvidenceStore(**kwargs)
+    store = ArchiveStore(root=args.root) if args.root else ArchiveStore()
     try:
         result = scan(
             store,

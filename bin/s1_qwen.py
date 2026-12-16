@@ -22,7 +22,7 @@ from urllib.parse import quote
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from s1_evidence import EvidenceStore, SourceMutated, now_iso
+from s1_archive import ArchiveStore, SourceMutated, now_iso
 from s1_jsonl import fingerprint_prefix, iter_records, parse_locator
 
 PRODUCER = "qwen"
@@ -69,7 +69,7 @@ def source_uri(path: Path, root: Path) -> str:
 
 
 def _record_gap(
-    store: EvidenceStore,
+    store: ArchiveStore,
     uri: str,
     reason: str,
     *,
@@ -79,11 +79,7 @@ def _record_gap(
 ) -> int:
     if dry_run:
         return 0
-    found = store.db.execute(
-        "SELECT 1 FROM ingest_gap WHERE producer=? AND source_uri=? AND reason=? "
-        "AND from_locator IS ? AND to_locator IS ? LIMIT 1",
-        (PRODUCER, uri, reason, from_locator, to_locator),
-    ).fetchone()
+    found = store.has_gap(PRODUCER, uri, reason, from_locator, to_locator)
     if found:
         return 0
     store.record_gap(
@@ -109,7 +105,7 @@ def _event_fields(record: dict[str, Any]) -> tuple[str, str, str]:
 
 
 def ingest_chat(
-    store: EvidenceStore,
+    store: ArchiveStore,
     path: Path,
     *,
     root: Path,
@@ -218,7 +214,7 @@ def ingest_chat(
 
 
 def ingest_runtime(
-    store: EvidenceStore,
+    store: ArchiveStore,
     path: Path,
     *,
     chat_path: Path,
@@ -280,7 +276,7 @@ def ingest_runtime(
 
 
 def scan(
-    store: EvidenceStore,
+    store: ArchiveStore,
     *,
     root: Path = PROJECTS_ROOT,
     batch: str | None = None,
@@ -327,23 +323,18 @@ def scan(
                 totals[key] += value
             totals["files"] += 1
     if limit is None and not dry_run:
-        for row in store.db.execute(
-            "SELECT DISTINCT source_uri FROM ingest_checkpoint WHERE producer=?",
-            (PRODUCER,),
-        ):
-            uri = str(row["source_uri"])
+        for uri in store.checkpoint_source_uris(PRODUCER):
             if uri.startswith("qwen://") and uri not in present:
                 totals["gaps"] += _record_gap(
                     store,
                     uri,
                     "previously checkpointed chat source is no longer present",
                 )
-        for row in store.db.execute(
-            "SELECT DISTINCT source_uri FROM event WHERE producer=? AND event_type='runtime_snapshot'",
-            (PRODUCER,),
-        ):
-            uri = str(row["source_uri"])
-            if uri.startswith("qwen://") and uri not in runtime_present:
+        for uri in store.source_uris(PRODUCER, prefix="qwen://"):
+            if (
+                store.has_locator_prefix(PRODUCER, uri, "runtime:sha256:")
+                and uri not in runtime_present
+            ):
                 totals["gaps"] += _record_gap(
                     store,
                     uri,
@@ -354,8 +345,7 @@ def scan(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Rescue Qwen CLI chats into S1")
-    parser.add_argument("--db", default=None, help="S1 control database")
-    parser.add_argument("--cas", default=None, help="S1 CAS root")
+    parser.add_argument("--root", default=None, help="S1 archive root")
     parser.add_argument("--projects", default=str(PROJECTS_ROOT))
     sub = parser.add_subparsers(dest="command", required=True)
     command = sub.add_parser(
@@ -364,12 +354,7 @@ def main(argv: list[str] | None = None) -> int:
     command.add_argument("--dry-run", action="store_true")
     command.add_argument("--limit", type=int, default=None, help="limit chat files")
     args = parser.parse_args(argv)
-    kwargs: dict[str, Any] = {}
-    if args.db:
-        kwargs["db_path"] = args.db
-    if args.cas:
-        kwargs["cas_root"] = args.cas
-    store = EvidenceStore(**kwargs)
+    store = ArchiveStore(root=args.root) if args.root else ArchiveStore()
     try:
         result = scan(
             store, root=Path(args.projects), dry_run=args.dry_run, limit=args.limit

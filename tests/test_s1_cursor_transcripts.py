@@ -12,7 +12,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "bin"))
 
 import s1_cursor_transcripts as adapter
-import s1_evidence as s1
+import s1_archive as s1
 
 
 class CursorTranscriptTestCase(unittest.TestCase):
@@ -20,9 +20,7 @@ class CursorTranscriptTestCase(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.root = Path(self.temp.name) / "projects"
         self.root.mkdir()
-        self.store = s1.EvidenceStore(
-            Path(self.temp.name) / "s1.db", Path(self.temp.name) / "cas"
-        )
+        self.store = s1.ArchiveStore(root=Path(self.temp.name) / "archive")
         self.session_id = str(uuid.uuid4())
         self.path = self.make_transcript("project-fixture", self.session_id)
 
@@ -41,6 +39,13 @@ class CursorTranscriptTestCase(unittest.TestCase):
             "utf-8"
         )
 
+    def events(self):
+        return [
+            event
+            for uri in self.store.source_uris(adapter.PRODUCER)
+            for event in self.store.iter_source(adapter.PRODUCER, uri)
+        ]
+
     def scan(self, **kwargs):
         return adapter.scan(
             self.store, root=self.root, batch="cursor-transcript-test", **kwargs
@@ -57,12 +62,7 @@ class CursorTranscriptTestCase(unittest.TestCase):
         self.assertEqual((first["read"], first["created"]), (2, 2))
         self.assertEqual(second["created"], 0)
         self.assertEqual(second["read"], 0)
-        rows = list(
-            self.store.db.execute(
-                "SELECT event_id,role,sensitivity FROM event WHERE producer=? ORDER BY source_seq",
-                (adapter.PRODUCER,),
-            )
-        )
+        rows = sorted(self.events(), key=lambda event: event["source_seq"])
         self.assertEqual([row["role"] for row in rows], ["user", "assistant"])
         self.assertEqual({row["sensitivity"] for row in rows}, {"sensitive"})
         self.assertEqual(
@@ -108,9 +108,7 @@ class CursorTranscriptTestCase(unittest.TestCase):
         before = (
             self.store.stats()["events"],
             self.store.stats()["gaps"],
-            self.store.db.execute("SELECT COUNT(*) FROM ingest_checkpoint").fetchone()[
-                0
-            ],
+            self.store.stats()["checkpoints"],
         )
 
         result = self.scan(dry_run=True)
@@ -118,9 +116,7 @@ class CursorTranscriptTestCase(unittest.TestCase):
         after = (
             self.store.stats()["events"],
             self.store.stats()["gaps"],
-            self.store.db.execute("SELECT COUNT(*) FROM ingest_checkpoint").fetchone()[
-                0
-            ],
+            self.store.stats()["checkpoints"],
         )
         self.assertEqual(result["created"], 0)
         self.assertEqual(after, before)
@@ -148,7 +144,7 @@ class CursorTranscriptTestCase(unittest.TestCase):
         result = self.scan()
 
         self.assertEqual((result["created"], result["unparsed"]), (1, 1))
-        row = self.store.db.execute("SELECT event_id FROM event").fetchone()
+        row = self.events()[0]
         self.assertEqual(self.store.raw_for(row["event_id"]), raw)
 
     def test_same_uuid_in_another_project_has_distinct_source_identity(self) -> None:
@@ -159,13 +155,7 @@ class CursorTranscriptTestCase(unittest.TestCase):
         result = self.scan()
 
         self.assertEqual(result["created"], 2)
-        uris = {
-            row[0]
-            for row in self.store.db.execute(
-                "SELECT DISTINCT source_uri FROM event WHERE producer=?",
-                (adapter.PRODUCER,),
-            )
-        }
+        uris = {event["source_uri"] for event in self.events()}
         self.assertEqual(len(uris), 2)
 
     def test_vanished_previously_captured_transcript_records_gap(self) -> None:

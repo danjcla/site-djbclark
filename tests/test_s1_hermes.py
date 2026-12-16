@@ -16,7 +16,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "bin"))
 
-import s1_evidence as s1  # noqa: E402
+import s1_archive as s1  # noqa: E402
 import s1_hermes as sink  # noqa: E402
 
 SCHEMA = """
@@ -52,7 +52,7 @@ class HermesSinkTestCase(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
         root = Path(self._tmp.name)
-        self.store = s1.EvidenceStore(root / "s1.sqlite3", root / "cas")
+        self.store = s1.ArchiveStore(root=root / "archive")
         self.state = root / "state.db"
         con = sqlite3.connect(self.state)
         con.executescript(SCHEMA)
@@ -73,6 +73,12 @@ class HermesSinkTestCase(unittest.TestCase):
                     tuple(cols.values()))
         con.commit()
         con.close()
+
+    def uri(self) -> str:
+        return self.state.resolve().as_uri()
+
+    def events(self) -> list[dict]:
+        return list(self.store.iter_source(sink.PRODUCER, self.uri()))
 
     def run_sink(self, **kw):
         return sink.sink(self.store, self.state, **kw)
@@ -104,8 +110,7 @@ class TestBasicSink(HermesSinkTestCase):
         self.add(role="tool", content="result", tool_name="Bash",
                  tool_call_id="call-1")
         self.run_sink()
-        row = self.store.db.execute(
-            "SELECT role, origin, event_type, tool_name, tool_call_id FROM event").fetchone()
+        row = self.events()[0]
         self.assertEqual(row["role"], "tool")
         self.assertEqual(row["origin"], "tool")
         self.assertEqual(row["event_type"], "message.tool")
@@ -122,6 +127,20 @@ class TestBasicSink(HermesSinkTestCase):
         r = self.run_sink(dry_run=True)
         self.assertEqual(r["read"], 1)
         self.assertEqual(self.store.stats()["events"], 0)
+
+    def test_checkpoint_never_outruns_its_events(self) -> None:
+        # A second reader of the same archive (another process) sees the checkpoint
+        # only if the events it covers are already durable: sink must not rely on
+        # the caller's later flush().
+        self.add(content="first")
+        self.add(role="assistant", content="second")
+        self.run_sink()
+        other = s1.ArchiveStore(root=Path(self._tmp.name) / "archive")
+        try:
+            self.assertIsNotNone(other.checkpoint(sink.PRODUCER, self.uri()))
+            self.assertEqual(len(list(other.iter_source(sink.PRODUCER, self.uri()))), 2)
+        finally:
+            other.close()
 
 
 class TestMutabilityHandling(HermesSinkTestCase):
@@ -190,7 +209,7 @@ class TestGroupingAndTime(HermesSinkTestCase):
     def test_epoch_timestamp_converted_to_z_suffixed_utc(self) -> None:
         self.add()
         self.run_sink()
-        ts = self.store.db.execute("SELECT ts_utc, ts_source FROM event").fetchone()
+        ts = self.events()[0]
         self.assertTrue(ts["ts_utc"].endswith("Z"))
         self.assertEqual(ts["ts_source"], "producer")
 
@@ -207,7 +226,7 @@ class TestGroupingAndTime(HermesSinkTestCase):
     def test_raw_payload_round_trips(self) -> None:
         self.add(content="exact ✓ payload")
         self.run_sink()
-        eid = self.store.db.execute("SELECT event_id FROM event").fetchone()["event_id"]
+        eid = self.events()[0]["event_id"]
         self.assertEqual(json.loads(self.store.raw_for(eid))["content"], "exact ✓ payload")
 
 
