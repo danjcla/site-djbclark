@@ -170,8 +170,9 @@ hosts:
       # stale. There was never a second proxy: the uv-tool install IS what
       # serves the :4000 litellm-proxy row above, so the two were the same
       # process recorded twice. Verified nothing listens on 14000.
-      - {port: 24543, bind: "127.0.0.1", owner: site, service: moshi-hook, status: active,
-         note: "/opt/homebrew/opt/moshi-hook/bin/moshi-hook serve, via brew services (homebrew.mxcl.moshi-hook). KEEP — confirmed wanted by the operator 2026-08-07: the Moshi mobile app is in active use and this daemon is its agent bridge. What was retired 2026-07-30 was only the Moshi *webhook* ping path in favour of `hermes send`; that retirement never applied to moshi-hook itself, and the tap formula (rjyo/moshi) is not deprecated. Do not reclaim."}
+      # :24543 moshi-hook removed 2026-12-16. Moshi is deprecated: Homebrew tap
+      # untapped, launch agent booted out, agent hooks and the moshi-visuals skill
+      # deleted. Do not reinstall. The 2026-08-07 KEEP note is superseded.
       - {port: 19825, bind: "127.0.0.1", owner: site, service: opencli-browser-bridge, status: default-claim,
          note: "site-djbclark#105: @jackwener/opencli's own micro-daemon (its hardcoded default port), auto-started on demand by the `opencli` CLI -- not a launchd service we manage. Backs bin/gemini_opencli_bridge.py (Hermes gemini_status/gemini_read/gemini_ask). See docs/reference/gemini-opencli-bridge.md."}
       - {port: 25463, bind: "127.0.0.1", owner: site, service: cline-hub, status: default-claim, must_be_up: false,
