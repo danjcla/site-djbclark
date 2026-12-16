@@ -1,12 +1,13 @@
-#!/usr/bin/env python3
 """Tests for bin/s1_cycle.py: the scheduled S1 ingest cycle.
 
 The three adapters are replaced by stub scripts in a temp bin dir, so no store
 is touched; each stub records that it ran and behaves as its STUB_<NAME>
 environment variable says (ok, fail, sleep, maintenance).
 """
+
 from __future__ import annotations
 
+import argparse
 import fcntl
 import os
 import signal
@@ -17,9 +18,12 @@ import textwrap
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 REPO = Path(__file__).resolve().parent.parent
 CYCLE = REPO / "bin" / "s1_cycle.py"
+sys.path.insert(0, str(CYCLE.parent))
+import s1_cycle as cycle
 
 STUB = textwrap.dedent(
     """\
@@ -38,6 +42,9 @@ STUB = textwrap.dedent(
         time.sleep(60)
     if mode == "maintenance":
         (Path(os.environ["DATA_DIR"]) / "maintenance.lock").write_text("pid=1 purpose=test")
+    if mode == "budget":
+        print(json.dumps({"indexed": 2, "remaining": 7, "stopped": "budget"}))
+        sys.exit(0)
     print("  indexed 10/20")
     print(json.dumps({"dry_run": False, "files": 2, "created": 5, "note": "x"}, indent=2))
     """
@@ -78,7 +85,7 @@ class CycleTestCase(unittest.TestCase):
 
     def run_cycle(self, *extra: str, **stub_modes: str) -> subprocess.CompletedProcess[str]:
         env = dict(self.env, **{f"STUB_{k.upper()}": v for k, v in stub_modes.items()})
-        return subprocess.run(self.argv(*extra), env=env, capture_output=True, text=True,
+        return subprocess.run(self.argv(*extra), env=env, check=False, capture_output=True, text=True,
                               timeout=60)
 
     def ran(self, name: str) -> bool:
@@ -100,12 +107,18 @@ class TestCycle(CycleTestCase):
         self.assertIn("cycle end status=ok", log)
         self.assertNotIn("dry_run", log)  # booleans are not counts
         # The store arguments reach every step, before its subcommand.
-        self.assertEqual((self.stubs / "s1_claude.ran").read_text(),
-                         "--db /nonexistent/s1.sqlite3 scan --quiet")
-        self.assertEqual((self.stubs / "s1_hermes.ran").read_text(),
-                         "--db /nonexistent/s1.sqlite3 sink")
-        self.assertEqual((self.stubs / "s1_search.ran").read_text(),
-                         "--db /nonexistent/s1.sqlite3 index --limit 4000")
+        self.assertEqual(
+            (self.stubs / "s1_claude.ran").read_text(),
+            "--db /nonexistent/s1.sqlite3 scan --quiet",
+        )
+        self.assertEqual(
+            (self.stubs / "s1_hermes.ran").read_text(),
+            "--db /nonexistent/s1.sqlite3 sink",
+        )
+        self.assertRegex(
+            (self.stubs / "s1_search.ran").read_text(),
+            r"^--db /nonexistent/s1.sqlite3 index --limit 4000 --commit-every 100 --deadline-at \d+\.\d+$",
+        )
         # The lock is released and no longer names a pid.
         self.assertEqual((self.data / "ingest.lock").read_text(), "")
 
@@ -209,6 +222,59 @@ class TestCycle(CycleTestCase):
         self.assertIn("step=search-index status=skipped reason=quiet-hours", log)
         self.assertIn("cycle end status=ok", log)
 
+    def test_search_budget_accounts_for_earlier_steps(self) -> None:
+        def assert_budget(prior_seconds: int, should_start: bool) -> None:
+            with self.subTest(prior_seconds=prior_seconds):
+                clock = 100.0
+
+                def run_step(name, script, argv, workdir):
+                    nonlocal clock
+                    if name == "agy-scan":
+                        clock += prior_seconds
+                    return "ok"
+
+                args = argparse.Namespace(
+                    data_dir=self.data,
+                    bin_dir=self.bin,
+                    python=sys.executable,
+                    db=None,
+                    cas=None,
+                    deadline=3000,
+                    quiet_hours=False,
+                )
+                with mock.patch.object(
+                    cycle.time, "monotonic", side_effect=lambda: clock
+                ):
+                    runner = cycle.Cycle(args)
+                    with mock.patch.object(
+                        runner, "run_step", side_effect=run_step
+                    ) as step:
+                        self.assertEqual(runner._steps(), 0)
+                if should_start:
+                    name, script, argv, _ = step.call_args.args
+                    self.assertEqual((name, script), ("search-index", "s1_search.py"))
+                    self.assertEqual(argv[-2], "--deadline-at")
+                    self.assertEqual(float(argv[-1]) - clock, 2355)
+                else:
+                    self.assertNotIn(
+                        "search-index", [call.args[0] for call in step.call_args_list]
+                    )
+                    self.assertIn(
+                        "step=search-index status=skipped reason=budget", self.log()
+                    )
+
+        assert_budget(600, True)
+        assert_budget(2941, False)
+
+    def test_search_budget_stop_logs_counts_and_succeeds(self) -> None:
+        result = self.run_cycle(s1_search="budget")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertRegex(
+            self.log(),
+            r"step=search-index status=ok rc=0 secs=\S+ indexed=2 remaining=7 reason=budget\n",
+        )
+        self.assertIn("cycle end status=ok", self.log())
+
 
 class TestWaitIdle(CycleTestCase):
     def test_wait_idle_times_out_while_held_and_returns_when_free(self) -> None:
@@ -218,11 +284,11 @@ class TestWaitIdle(CycleTestCase):
             fh.flush()
             fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
             held = subprocess.run(self.argv("wait-idle", "--timeout", "1"),
-                                  capture_output=True, text=True, timeout=30)
+                                  check=False, capture_output=True, text=True, timeout=30)
         self.assertEqual(held.returncode, 1)
         self.assertIn("still locked by pid=4242", held.stderr)
         free = subprocess.run(self.argv("wait-idle", "--timeout", "1"),
-                              capture_output=True, text=True, timeout=30)
+                              check=False, capture_output=True, text=True, timeout=30)
         self.assertEqual(free.returncode, 0)
 
 

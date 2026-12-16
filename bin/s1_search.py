@@ -65,17 +65,19 @@ mmap, and (for `index`) commit in small batches with a short pause between
 them. Prefer `--fast` only when catching up matters more than staying out of
 the way of the rest of the machine.
 """
+
 from __future__ import annotations
 
 import argparse
-from datetime import datetime
 import json
+import math
 import os
 import re
 import sqlite3
 import sys
 import time
 from collections.abc import Callable
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -713,6 +715,7 @@ class SearchIndex:
         progress: int = _INDEX_COMMIT_EVERY,
         fetch_batch: int = _INDEX_FETCH_BATCH,
         pace_ms: int = _INDEX_PACE_MS,
+        deadline_at: float | None = None,
         check_quiet_hours: bool = False,
         quiet_hours_start: int = QUIET_HOURS_START,
         quiet_hours_end: int = QUIET_HOURS_END,
@@ -720,9 +723,9 @@ class SearchIndex:
         """Index events that have no current-version entry. Resumable by design.
 
         Pulls pending rows in small LIMIT batches (never the whole backlog at
-        once), commits every ``progress`` events so a SIGTERM from the cycle
-        deadline keeps most work, and sleeps ``pace_ms`` after each commit so
-        indexing yields the disks and CPU to everything else.
+        once), commits every ``progress`` events, and sleeps ``pace_ms`` between
+        commits. At the monotonic deadline it takes no new rows and commits the
+        current batch. Callers reserve time for an in-flight row and finalization.
         """
         if progress < 1:
             raise ValueError("progress must be positive")
@@ -730,6 +733,8 @@ class SearchIndex:
             raise ValueError("fetch_batch must be positive")
         if pace_ms < 0:
             raise ValueError("pace_ms must be non-negative")
+        if deadline_at is not None and not math.isfinite(deadline_at):
+            raise ValueError("deadline_at must be finite")
 
         if check_quiet_hours and in_quiet_hours(start=quiet_hours_start, end=quiet_hours_end):
             return {
@@ -742,15 +747,23 @@ class SearchIndex:
         done = missing = considered = 0
         last_lsn: int | None = None
         drained = False
-        stopped_quiet_hours = False
+        stopped: str | None = None
         target = limit  # None = drain; int = hard cap on rows considered
         while target is None or considered < target:
-            room = fetch_batch if target is None else min(fetch_batch, target - considered)
+            if deadline_at is not None and time.monotonic() >= deadline_at:
+                stopped = "budget"
+                break
+            room = (
+                fetch_batch if target is None else min(fetch_batch, target - considered)
+            )
             rows = self._pending_batch(limit=room, after_lsn=last_lsn)
             if not rows:
                 drained = target is None
                 break
             for row in rows:
+                if deadline_at is not None and time.monotonic() >= deadline_at:
+                    stopped = "budget"
+                    break
                 last_lsn = int(row["ingest_lsn"])
                 considered += 1
                 try:
@@ -763,38 +776,38 @@ class SearchIndex:
                 self._put_text(row["event_id"], project(payload))
                 self.db.execute(
                     "INSERT OR REPLACE INTO search_indexed (event_id, indexed_at, version)"
-                    " VALUES (?,?,?)", (row["event_id"], now_iso(), INDEX_VERSION))
+                    " VALUES (?,?,?)",
+                    (row["event_id"], now_iso(), INDEX_VERSION),
+                )
                 done += 1
                 if done % progress == 0:
                     self.db.commit()
                     print(f"  indexed {done}", flush=True)
-                    if check_quiet_hours and in_quiet_hours(start=quiet_hours_start, end=quiet_hours_end):
-                        stopped_quiet_hours = True
+                    if check_quiet_hours and in_quiet_hours(
+                        start=quiet_hours_start, end=quiet_hours_end
+                    ):
+                        stopped = "quiet_hours"
                         break
                     if pace_ms:
                         time.sleep(pace_ms / 1000.0)
                 if target is not None and considered >= target:
                     break
-            if stopped_quiet_hours:
+            if stopped:
                 break
             if len(rows) < room:
                 drained = target is None
                 break
         self.db.commit()
-        if stopped_quiet_hours:
-            return {
-                "indexed": done,
-                "cas_missing": missing,
-                "remaining": self.pending(),
-                "stopped": "quiet_hours",
-            }
         # pending() is a full-table anti-join (~seconds on the live store).
         # After a clean drain with no CAS misses, remaining is zero by construction.
         if drained and missing == 0:
             remaining = 0
         else:
             remaining = self.pending()
-        return {"indexed": done, "cas_missing": missing, "remaining": remaining}
+        result = {"indexed": done, "cas_missing": missing, "remaining": remaining}
+        if stopped:
+            return {**result, "stopped": stopped}
+        return result
 
     def _put_text(self, event_id: str, body: str) -> None:
         """Write one event's text to event_text and both indexes, in step.
@@ -1001,6 +1014,11 @@ def main(argv: list[str] | None = None) -> int:
     )
     b.add_argument("--limit", type=int, default=None)
     b.add_argument(
+        "--deadline-at",
+        type=float,
+        help="stop taking new rows at this absolute time.monotonic() timestamp",
+    )
+    b.add_argument(
         "--commit-every",
         type=int,
         default=_INDEX_COMMIT_EVERY,
@@ -1120,15 +1138,21 @@ def _run(args: argparse.Namespace, store: EvidenceStore) -> int:
     if args.command == "index":
         pace_ms = 0 if args.fast else args.pace_ms
         enforce_quiet = args.quiet_hours and not getattr(args, "force", False)
-        print(json.dumps(index.build(
-            limit=args.limit,
-            progress=args.commit_every,
-            fetch_batch=args.fetch_batch,
-            pace_ms=pace_ms,
-            check_quiet_hours=enforce_quiet,
-            quiet_hours_start=args.quiet_hours_start,
-            quiet_hours_end=args.quiet_hours_end,
-        ), indent=2))
+        print(
+            json.dumps(
+                index.build(
+                    limit=args.limit,
+                    progress=args.commit_every,
+                    fetch_batch=args.fetch_batch,
+                    pace_ms=pace_ms,
+                    deadline_at=args.deadline_at,
+                    check_quiet_hours=enforce_quiet,
+                    quiet_hours_start=args.quiet_hours_start,
+                    quiet_hours_end=args.quiet_hours_end,
+                ),
+                indent=2,
+            )
+        )
     elif args.command == "search":
         _print(index.search(args.query, mode=args.mode, limit=args.limit))
     elif args.command == "neighbours":

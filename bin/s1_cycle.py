@@ -12,12 +12,12 @@ Steps, in order, each in its own process group with its exit status checked:
     claude-scan    s1_claude.py scan --quiet
     hermes-sink    s1_hermes.py sink
     …              (producer adapters)
-    search-index   s1_search.py index --limit INDEX_LIMIT
+    search-index   s1_search.py index --limit INDEX_LIMIT --deadline-at …
 
 No step depends on another succeeding (the index covers whatever is in the
 store), so a failed step never skips the later ones; the cycle exits 1 if any
-failed. ``search-index`` is capped per cycle so a backlog cannot consume the
-whole deadline; the next cycle continues. Each step appends one line with its
+failed. ``search-index`` stops taking new work before the cycle deadline and
+commits its progress for the next cycle. Each step appends one line with its
 counts (the numbers in its closing JSON) to `cycle.log` in the data directory,
 which is capped at 1 MiB with one rotated generation (`cycle.log.1`).
 
@@ -49,6 +49,7 @@ Usage:
     s1_cycle.py [run] [--deadline SECONDS]
     s1_cycle.py wait-idle [--timeout SECONDS]   # exit 0 once no cycle runs
 """
+
 from __future__ import annotations
 
 import argparse
@@ -61,7 +62,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -72,10 +73,14 @@ KILL_GRACE_S = 10
 LOG_CAP_BYTES = 1 << 20
 EXIT_FAILED = 1
 EXIT_DEADLINE = 124
-# Cap per-cycle indexing so a backlog cannot burn the whole deadline (and so
-# catch-up spreads across the 15-minute calendar slots). Remaining pending
-# events wait for the next cycle; build() is resumable.
+# Keep the existing per-cycle catch-up cap. Row cost varies widely, so the
+# cooperative deadline independently caps the time spent taking on new rows.
 INDEX_LIMIT = 4000
+INDEX_COMMIT_EVERY = 100
+# Leave time for an in-flight row (SQLite busy timeout is 30 s), the final
+# commit, the full pending count, and process exit before the wedge guard.
+INDEX_EXIT_MARGIN_S = 45
+INDEX_MIN_WORK_S = 15
 
 # Default quiet hours during which heavy indexing is paused: 7am to 11pm local time.
 # Ingest adapters still run every 15 min to keep the store fresh.
@@ -112,12 +117,22 @@ STEPS: list[tuple[str, str, list[str]]] = [
     ("qwen-scan", "s1_qwen.py", ["scan"]),
     ("cursor-ide-scan", "s1_cursor_ide.py", ["scan"]),
     ("cursor-transcripts-scan", "s1_cursor_transcripts.py", ["scan"]),
-    ("search-index", "s1_search.py", ["index", "--limit", str(INDEX_LIMIT)]),
+    (
+        "search-index",
+        "s1_search.py",
+        [
+            "index",
+            "--limit",
+            str(INDEX_LIMIT),
+            "--commit-every",
+            str(INDEX_COMMIT_EVERY),
+        ],
+    ),
 ]
 
 
 def now_iso() -> str:
-    return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+    return datetime.now(UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
 
 class CycleLog:
@@ -280,19 +295,32 @@ class Cycle:
         started = time.monotonic()
         with out_path.open("wb") as out, err_path.open("wb") as err:
             try:
-                self.child = subprocess.Popen(cmd, stdout=out, stderr=err,
-                                              stdin=subprocess.DEVNULL, start_new_session=True)
+                self.child = subprocess.Popen(
+                    cmd,
+                    stdout=out,
+                    stderr=err,
+                    stdin=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
             except OSError as exc:
-                self.log.line(f"step={name} status=failed rc=127 error={exc.__class__.__name__}")
+                self.log.line(
+                    f"step={name} status=failed rc=127 error={exc.__class__.__name__}"
+                )
                 return "failed"
             try:
                 rc, timed_out = self._wait(self.child)
             finally:
                 self.child = None
-        fields = [f"step={name}", "", f"rc={rc}", f"secs={time.monotonic() - started:.1f}"]
-        result = counts(last_json(out_path.read_text(encoding="utf-8", errors="replace")))
-        if result:
-            fields.append(result)
+        fields = [
+            f"step={name}",
+            "",
+            f"rc={rc}",
+            f"secs={time.monotonic() - started:.1f}",
+        ]
+        result = last_json(out_path.read_text(encoding="utf-8", errors="replace"))
+        numeric_counts = counts(result)
+        if numeric_counts:
+            fields.append(numeric_counts)
         if timed_out:
             fields[1] = "status=killed"
             self.log.line(" ".join(fields + [f"reason=deadline-{self.budget}s"]))
@@ -306,6 +334,8 @@ class Cycle:
                 print(f"{name}: {line}", file=sys.stderr)
             return "failed"
         fields[1] = "status=ok"
+        if name == "search-index" and result.get("stopped") == "budget":
+            fields.append("reason=budget")
         self.log.line(" ".join(fields))
         return "ok"
 
@@ -363,6 +393,13 @@ class Cycle:
                         f" ({self.quiet_hours_start:02d}:00-{self.quiet_hours_end:02d}:00)"
                     )
                     continue
+                if name == "search-index":
+                    index_deadline = self.deadline - INDEX_EXIT_MARGIN_S
+                    if index_deadline - time.monotonic() < INDEX_MIN_WORK_S:
+                        statuses[name] = "skipped"
+                        self.log.line("step=search-index status=skipped reason=budget")
+                        continue
+                    argv = [*argv, "--deadline-at", str(index_deadline)]
                 statuses[name] = self.run_step(name, script, argv, Path(tmp))
         failed = [n for n, s in statuses.items() if s in ("failed", "deadline")]
         secs = f"{time.monotonic() - started:.1f}"

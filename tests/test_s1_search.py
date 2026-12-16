@@ -5,10 +5,13 @@ from __future__ import annotations
 
 import json
 import random
+import signal
 import sqlite3
 import string
+import subprocess
 import sys
 import tempfile
+import textwrap
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -104,6 +107,117 @@ class TestIndexing(SearchTestCase):
         r = self.index.build(limit=2, pace_ms=0)
         self.assertEqual(r["indexed"], 2)
         self.assertEqual(r["remaining"], 3)
+
+    def test_budget_stop_commits_partial_batch_and_resumes_without_duplicates(
+        self,
+    ) -> None:
+        ids = [self.add(f"budgetneedle row{i}") for i in range(5)]
+        clock = 10.0
+        put_text = self.index._put_text
+
+        def index_one(event_id: str, body: str) -> None:
+            nonlocal clock
+            put_text(event_id, body)
+            clock += 1
+
+        with (
+            mock.patch.object(search.time, "monotonic", side_effect=lambda: clock),
+            mock.patch.object(self.index, "_put_text", side_effect=index_one),
+        ):
+            result = self.index.build(deadline_at=12, progress=4, pace_ms=0)
+        self.assertEqual(
+            result,
+            {"indexed": 2, "cas_missing": 0, "remaining": 3, "stopped": "budget"},
+        )
+        self.assertFalse(self.store.db.in_transaction)
+        with sqlite3.connect(self.store.path) as reader:
+            self.assertCountEqual(
+                reader.execute("SELECT event_id FROM search_indexed").fetchall(),
+                [(event_id,) for event_id in ids[:2]],
+            )
+        self.assertEqual(self.index.build(pace_ms=0)["indexed"], 3)
+        self.assert_search_rows(ids)
+
+    def test_expired_budget_stops_before_fetching_rows(self) -> None:
+        self.add("pending")
+        with (
+            mock.patch.object(search.time, "monotonic", return_value=20),
+            mock.patch.object(self.index, "_pending_batch") as fetch,
+        ):
+            result = self.index.build(deadline_at=20)
+        fetch.assert_not_called()
+        self.assertEqual(
+            result,
+            {"indexed": 0, "cas_missing": 0, "remaining": 1, "stopped": "budget"},
+        )
+
+    def test_kill_mid_batch_preserves_previous_commit_and_rolls_back_partial_row(
+        self,
+    ) -> None:
+        ids = [self.add(f"budgetneedle row{i}") for i in range(3)]
+        script = textwrap.dedent(
+            """\
+            import os
+            import signal
+            import sys
+
+            sys.path.insert(0, sys.argv[1])
+            from s1_evidence import EvidenceStore
+            from s1_search import SearchIndex
+
+            index = SearchIndex(EvidenceStore(sys.argv[2], sys.argv[3]))
+            put_text = index._put_text
+
+            def kill_after_text(event_id, body):
+                put_text(event_id, body)
+                if event_id == sys.argv[4]:
+                    assert index.db.in_transaction
+                    print("killing before checkpoint", flush=True)
+                    os.kill(os.getpid(), signal.SIGKILL)
+
+            index._put_text = kill_after_text
+            index.build(progress=1, pace_ms=0)
+            """
+        )
+        child = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                script,
+                str(Path(search.__file__).parent),
+                str(self.store.path),
+                str(self.store.cas_root),
+                ids[1],
+            ],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        self.assertEqual(child.returncode, -signal.SIGKILL, child.stderr)
+        self.assertIn("killing before checkpoint", child.stdout)
+        self.assert_search_rows(ids[:1])
+        self.assertEqual(self.index.build(pace_ms=0)["indexed"], 2)
+        self.assert_search_rows(ids)
+
+    def assert_search_rows(self, ids: list[str]) -> None:
+        for table in ("event_text", "search_indexed"):
+            self.assertCountEqual(
+                [
+                    row[0]
+                    for row in self.store.db.execute(f"SELECT event_id FROM {table}")
+                ],
+                ids,
+            )
+        for mode in ("fts", "trigram"):
+            self.assertCountEqual(
+                [
+                    row["event_id"]
+                    for row in self.index.search("budgetneedle", mode=mode)
+                ],
+                ids,
+            )
+        self.assertEqual(self.index.check(), dict.fromkeys(search.INDEX_TABLES, "ok"))
 
     def test_missing_cas_object_is_counted_not_fatal(self) -> None:
         eid = self.add("vanishing")
