@@ -118,6 +118,22 @@
         "type": "github"
       }
     },
+    "nixpkgs-broker": {
+      "locked": {
+        "lastModified": 1796799557,
+        "narHash": "sha256-rrW2cA6jM5VYd2NOOsqf+MhcY+SbEPWKqzGN5HQ7pIY=",
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "rev": "1a679097240bd2402722c2ee3340320ee9b770c5",
+        "type": "github"
+      },
+      "original": {
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "rev": "1a679097240bd2402722c2ee3340320ee9b770c5",
+        "type": "github"
+      }
+    },
     "paseo-nix": {
       "inputs": {
         "nixpkgs": [
@@ -162,6 +178,7 @@
         "disko": "disko",
         "nixathena": "nixathena",
         "nixpkgs": "nixpkgs",
+        "nixpkgs-broker": "nixpkgs-broker",
         "paseo-nix": "paseo-nix",
         "rex": "rex",
         "sudo-secretspec": "sudo-secretspec"
@@ -170,7 +187,7 @@
     "sudo-secretspec": {
       "inputs": {
         "nixpkgs": [
-          "nixpkgs"
+          "nixpkgs-broker"
         ]
       },
       "locked": {

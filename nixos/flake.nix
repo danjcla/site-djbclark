@@ -32,11 +32,16 @@
   # it ships its own NixOS module (`nixosModules.default`, option services.sudo-secretspec),
   # whose sudoers policy is derived from the broker binary by import-from-derivation (Nix's
   # default allows it; vps-hub/sudo-secretspec.nix pins it). Follows our nixpkgs, same as
-  # site-dann. `sudo-main` is the shipping branch (release v0.21.1-sudo.3); the weekly
-  # nixos-lock-update workflow moves it and builds the result before promoting.
+  # site-dann. `sudo-main` is the shipping branch (release v0.21.1-sudo.3).
+  # Held (operator ruling 2026-12-17, djbclark-ade Carried 161 ruling 5): the broker binary changes only
+  # by a reviewed pin PR, never by the weekly nixos-lock-update bump. Holding the source rev alone is not
+  # enough, because a follows on the root nixpkgs rebuilds the broker every week. So it follows its own
+  # nixpkgs-broker, pinned by rev (set to the root nixpkgs rev of 2026-12-17, so the deployed broker
+  # store path did not change), and the workflow holds both inputs and refuses if the broker's out path moves.
+  inputs.nixpkgs-broker.url = "github:NixOS/nixpkgs/1a679097240bd2402722c2ee3340320ee9b770c5";
   inputs.sudo-secretspec = {
     url = "github:frdminc/sudo-secretspec/sudo-main";
-    inputs.nixpkgs.follows = "nixpkgs";
+    inputs.nixpkgs.follows = "nixpkgs-broker";
   };
 
   # 2026-10-28: disko, sops-nix and hermes-agent were dropped with the `dann` output — that
