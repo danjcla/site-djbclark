@@ -1,4 +1,5 @@
-# Weekly nixpkgs bump for the NixOS hosts in nixos/ (vps-hub).
+# Weekly nixpkgs bump for the NixOS hosts in nixos/ (vps-hub). Every input except the held ones
+# (sudo-secretspec: moved only by its own reviewed pin PR, operator ruling 2026-12-17).
 #
 # The host builds exactly nixos/flake.lock from the deploy-vps-hub branch, so this job is
 # what moves nixpkgs forward: update the lock, BUILD the whole vps-hub system on the runner
@@ -70,7 +71,21 @@ jobs:
         run: |
           set -euo pipefail
           old=$(jq -r '.nodes.nixpkgs.locked.rev[0:7]' nixos/flake.lock)
-          nix flake update --flake ./nixos
+          # Held inputs never move in this unattended bump: each moves only by its own reviewed pin PR.
+          # sudo-secretspec is the credential privilege boundary (operator ruling 2026-12-17,
+          # djbclark-ade queue Carried 161, ruling 5: no broker bump without a canary and the operator's merge).
+          held="sudo-secretspec"
+          held_rev_before=$(jq -r '.nodes["sudo-secretspec"].locked.rev' nixos/flake.lock)
+          mapfile -t inputs < <(jq -r '.nodes.root.inputs | keys[]' nixos/flake.lock | grep -vxF "$held")
+          if [ "${#inputs[@]}" -eq 0 ]; then
+            echo "::error::no inputs left to update after holding: $held"; exit 1
+          fi
+          echo "updating: ${inputs[*]} (held: $held)"
+          nix flake update --flake ./nixos "${inputs[@]}"
+          held_rev_after=$(jq -r '.nodes["sudo-secretspec"].locked.rev' nixos/flake.lock)
+          if [ "$held_rev_before" != "$held_rev_after" ]; then
+            echo "::error::held input sudo-secretspec moved ($held_rev_before -> $held_rev_after); refusing"; exit 1
+          fi
           new=$(jq -r '.nodes.nixpkgs.locked.rev[0:7]' nixos/flake.lock)
           if git diff --quiet -- nixos/flake.lock; then
             echo "changed=false" >>"$GITHUB_OUTPUT"
