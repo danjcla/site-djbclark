@@ -80,20 +80,6 @@
     "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEctUwAnenMPBTnUER+av7j7Z79anThVkNt6Ymxz8fUQ djbclark-mac-vps-hub"
   ];
 
-  # Outbound SSH to the operator's Mac (ADE fleet tools: ade-worker-run --target-host, archive-window).
-  # Before this, vps-hub had no stored key for the Mac, so every BatchMode SSH failed with
-  # "Host key verification failed". The key was attested on 2026-12-18 by a worker running on the Mac
-  # (ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub, sent back over the Paseo daemon channel), and it
-  # matched ssh-keyscan from vps-hub: SHA256:e8LK3uFk+Wh5FnYpT0QlUCr9uhk8KEzuZe0BLV9Sqxs.
-  programs.ssh.knownHosts.mac = {
-    hostNames = [
-      "mac"
-      "mac.greyhound-sidemirror.ts.net"
-      "100.75.47.12"
-    ];
-    publicKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILmrTa3b0WUDUVXjkVEQoTCaemgCowOYlTBHHO5g21UF";
-  };
-
   services.openssh = {
     enable = true;
     settings = {
