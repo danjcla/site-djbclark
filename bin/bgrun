@@ -162,6 +162,7 @@ unset bg_p bg_d bg_ifs bg_ifs_set
 #   - a targeted test run stays here, but once the gate has held it for BG_OFFLOAD_AFTER seconds (default 60) it
 #     goes to CI instead (2026-10-23: a 2 s pytest file sat over an hour in the gate at load 25-93 on 8 cores, the
 #     carve-out defeated CI-first exactly when the machine is busiest). No route or a refusal: it keeps waiting;
+#   - allowlisted cheap checks always wait for local load-watch admission.
 #   - a release, `local`, `pending` and undecided repos: unchanged, nothing offloads.
 # Routes (header of bin/bg-offload): (1) a tracked scripts/bg-offload-run, (2) a tracked scripts/github-ci-run,
 # (3) Forgejo, for a repo with a tracked scripts/forgejo-ci-run: bg-offload pushes the checked commit to ci-run on the
@@ -178,7 +179,8 @@ unset bg_p bg_d bg_ifs bg_ifs_set
 # bg waits up to BG_OFFLOAD_WAIT (2400 s; the offload has its own budget, outside BG_MAX_WAIT). It needs `gh`,
 # `git` and the GNU tools bg-offload lists (gdate, gawk, gtimeout...). Exit codes: 0 CI's workflow passed on this
 # tree (not "the test you named passed": CI runs the repo's whole workflow), 1 CI failed (log tail printed; it can
-# come from a test you did not name), 76 CI still running at BG_OFFLOAD_WAIT, 77 pushed but no verdict (nothing
+# come from a test you did not name), 76 CI still running at BG_OFFLOAD_WAIT or a covering run already queued/running,
+# 77 pushed but no verdict (nothing
 # succeeded, cancelled, no run); 3 and 75 keep their meaning. BG_OFFLOAD=0 keeps the old behaviour (refuse a
 # build, wait with a targeted run). bg-offload publishes NOTHING that is not already on
 # the remote (a public repo's CI is outward-facing, the checkout may hold another session's work; djbclark's
@@ -1083,6 +1085,18 @@ offload_ok=0
 bg_offload=$(greadlink -f "$0") && bg_offload="${bg_offload%/*}/bg-offload" || bg_offload=
 bg_fleet_offload=$(greadlink -f "$0") && bg_fleet_offload="${bg_fleet_offload%/*}/bg-fleet-offload" || bg_fleet_offload=
 offload_after="${BG_OFFLOAD_AFTER:-60}"
+bg_cheap_local=0
+if [ -n "$bg_offload" ] && [ -r "${bg_offload%/*}/bgrun-cheap-local.sh" ]; then
+  source "${bg_offload%/*}/bgrun-cheap-local.sh"
+  if bg_is_cheap_local "$@"; then
+    bg_cheap_local=1
+    BG_LOCAL_ONLY=1
+    if [ ! -x "$lw" ]; then
+      echo "bg: cheap check requires load-watch admission, but $lw is unavailable" >&2
+      exit 75
+    fi
+  fi
+fi
 bg_fleet_shadow=0
 if [ "${ADE_FLEET_NO_RECURSION:-0}" = 1 ] \
     && top=$(git -C "$PWD" rev-parse --show-toplevel 2>/dev/null) && [ -n "$top" ]; then
@@ -1093,7 +1107,7 @@ if [ "${ADE_FLEET_NO_RECURSION:-0}" = 1 ] \
     *) case "$bg_top_real/" in "$bg_shadow_root"/*) bg_fleet_shadow=1 ;; esac ;;
   esac
 fi
-if [ "$bg_fleet_shadow" = 0 ] && [ -x "$lw" ] && [ "${BG_ALLOW_LOCAL_CI_ONLY:-0}" != 1 ] \
+if [ "$bg_cheap_local" = 0 ] && [ "$bg_fleet_shadow" = 0 ] && [ -x "$lw" ] && [ "${BG_ALLOW_LOCAL_CI_ONLY:-0}" != 1 ] \
     && top=$(git -C "$PWD" rev-parse --show-toplevel 2>/dev/null) && [ -n "$top" ]; then
   dec=$("$lw" ci check "$top" 2>/dev/null); rc=$?
   mode=${dec%%$'\t'*}; rest=${dec#*$'\t'}; text=${rest%%$'\t'*}; dec_key=${rest#*$'\t'}
@@ -1354,6 +1368,10 @@ max_per_core="${BG_MAX_LOAD_PER_CORE:-5.0}"
 wait_s="${BG_LOAD_WAIT:-900}"
 # A Gradle build always keeps the load gate (2026-10-10: a release build started with
 # BG_LOAD_WAIT=0 at load 30 and the machine went to 50-70). BG_LOAD_WAIT=0 is for small test files.
+if [ "$bg_cheap_local" = 1 ] && [ "$wait_s" = 0 ]; then
+  echo "bg: cheap checks require load-watch admission (BG_LOAD_WAIT=0 ignored)" >&2
+  wait_s=900
+fi
 if [ "$is_gradle" = 1 ] && [ "$wait_s" = 0 ]; then
   echo "bg: Gradle builds always wait for low load (BG_LOAD_WAIT=0 ignored)" >&2
   wait_s=900
@@ -1365,8 +1383,13 @@ if [ "$wait_s" != 0 ]; then
   cores=$(sysctl -n hw.ncpu)
   announced=0
   clear=0
+  lw_errors=0 lw_error_since=0
   lw_since= lw_flag_ok=1   # epoch of this hold's first refusal; 0 once an older load-watch rejected --refused-since
   while :; do
+    if [ "$lw_errors" -gt 0 ] && [ "$((SECONDS - lw_error_since))" -ge 60 ]; then
+      echo "bg: $why after 60 seconds of errors; giving up without running the check" >&2
+      exit 75
+    fi
     lw_wait=0 lw_rc=x lw_t=$SECONDS   # reset every pass: the sleep decision at the loop end must never read a stale call
     load1=$(sysctl -n vm.loadavg | gawk '{print $2}')
     over=$(gawk -v l="$load1" -v c="$cores" -v m="$max_per_core" 'BEGIN { print (l / c > m) ? 1 : 0 }')
@@ -1386,7 +1409,7 @@ if [ "$wait_s" != 0 ]; then
       # bare `--wait 0` poll loop could get. A chunk, not the whole budget, so bg still ticks its own budget, ping, deadline
       # heartbeat and offload between calls (BG_ADMIT_CHUNK 420; the valve clock spans chunks via `--refused-since`, see below).
       lw_wait=0
-      if [ "$announced" = 1 ]; then
+      if [ "$announced" = 1 ] && [ "$lw_errors" = 0 ]; then
         lw_wait=$((max_wait - $(waited_s)))
         # digits only, at most 4 (a leading zero would read as octal; 10# forces decimal), clamped to 480 s: bg's wait record
         # beats a 10 min heartbeat once per chunk, and bg's own 5-30 s pause plus process start-up add to the gap between beats
@@ -1415,13 +1438,21 @@ if [ "$wait_s" != 0 ]; then
         else lw_flag_ok=0; echo "bg: no temp file for load-watch's stderr; waiting without --refused-since" >&2; fi
       fi
       lw_args+=(--max-per-core "$max_per_core")
-      lw_out=$("$lw" "${lw_args[@]}" 2>"${lw_errf:-/dev/null}") || lw_rc=$?
+      lw_cmd=("$lw")
+      if [ "$lw_errors" -gt 0 ]; then
+        lw_remaining=$((60 - (SECONDS - lw_error_since)))
+        [ "$lw_remaining" -gt 0 ] || lw_remaining=1
+        lw_cmd=(gtimeout -k 1 "$lw_remaining" "$lw")
+      elif [ "$bg_cheap_local" = 1 ]; then
+        lw_cmd=(gtimeout -k 1 "$((lw_wait + 60))" "$lw")
+      fi
+      lw_out=$("${lw_cmd[@]}" "${lw_args[@]}" 2>"${lw_errf:-/dev/null}") || lw_rc=$?
       if [ "$lw_rc" = 2 ] && [ -n "$lw_errf" ] && grep -q 'unrecognized arguments:.*--refused-since' "$lw_errf" 2>/dev/null; then
         lw_flag_ok=0
         echo "bg: this load-watch does not know --refused-since; waiting without it" >&2
         lw_rc=0
         lw_t=$SECONDS   # the rejected call took no wait: the "load-watch waited" test below must time the retry only
-        lw_out=$("$lw" admit --wait "$lw_wait" --max-per-core "$max_per_core" 2>/dev/null) || lw_rc=$?
+        lw_out=$("${lw_cmd[@]}" admit --wait "$lw_wait" --max-per-core "$max_per_core" 2>/dev/null) || lw_rc=$?
       fi
       [ -z "$lw_errf" ] || rm -f "$lw_errf"
       if [ "$lw_rc" = 75 ]; then
@@ -1438,6 +1469,20 @@ if [ "$wait_s" != 0 ]; then
         fi
         case "$lw_out" in *forced=starved*) echo "bg: load-watch's starvation valve admitted this job after a long hold (${lw_out#*admit ok })" >&2 ;; esac
       fi
+    fi
+    if [ "$bg_cheap_local" = 1 ]; then
+      case "$lw_rc" in
+        0|75) lw_errors=0 ;;
+        *)
+          [ "$lw_errors" -gt 0 ] || lw_error_since=$SECONDS
+          lw_errors=$((lw_errors + 1))
+          over=1; why="load-watch admission unavailable (status $lw_rc)"
+          if [ "$lw_errors" -ge 3 ] || [ "$((SECONDS - lw_error_since))" -ge 60 ]; then
+            echo "bg: $why after $lw_errors consecutive errors; giving up without running the check" >&2
+            exit 75
+          fi
+          ;;
+      esac
     fi
     if [ "$over" = 0 ]; then
       # Straight through at low load; after a wait, read it twice with a random pause between.
@@ -1466,7 +1511,15 @@ if [ "$wait_s" != 0 ]; then
     if [ "${lw_rc:-x}" = 75 ]; then
       if [ "$((SECONDS - ${lw_t:-0}))" -ge $((${lw_wait:-0} - 2)) ]; then lw_waited=1; fi
     fi
-    [ "$lw_waited" = 1 ] || sleep 15
+    if [ "$lw_waited" = 0 ]; then
+      lw_pause=15
+      if [ "$lw_errors" -gt 0 ]; then
+        lw_remaining=$((60 - (SECONDS - lw_error_since)))
+        [ "$lw_remaining" -ge 0 ] || lw_remaining=0
+        [ "$lw_remaining" -ge "$lw_pause" ] || lw_pause=$lw_remaining
+      fi
+      sleep "$lw_pause"
+    fi
   done
 fi
 

@@ -166,13 +166,13 @@
 #   0   at least one CI run concluded success and none failed: "CI's workflow passed on this tree". It does NOT
 #       mean the test the caller named passed on its own: CI ran the repo's whole workflow
 #   1   a CI run concluded failure: the failed-step (GitHub) or job (Forgejo) log tail is printed
-#   69  not offloaded (no route: none tracked, a private repo without a usable Forgejo route, visibility unreadable;
+#   69  not offloaded (cheap local check; no route: none tracked, a private repo without a usable Forgejo route, visibility unreadable;
 #       no gh or GNU tool, a tracked change, an unpushed commit, ci/base commits not on the remote, an unverifiable
 #       push target, a named test path CI cannot see, a --no-wait runner that failed: it may have pushed before
 #       failing, but no run is followed; or FORGEJO UNREACHABLE: route (3)'s git-forgejo or API failed, its push
 #       failed, or no run of its push appeared): bg refuses a build (exit 3), or falls back to waiting at the gate
 #       with a targeted run
-#   76  CI did not finish within BG_OFFLOAD_WAIT; the run is still going, its URL is printed
+#   76  CI did not finish within BG_OFFLOAD_WAIT, or a covering exact-SHA run is queued/in progress. The URL is printed.
 #   77  pushed, but no verdict: no GitHub run appeared, gh or the Forgejo API kept failing after a run was seen,
 #       every run was skipped/neutral, a run was cancelled/timed out, or the runner's printed repo is not the CI
 #       remote's
@@ -687,9 +687,14 @@ if [ -z "$top" ] || [ "${2:-}" != -- ]; then
   exit 2
 fi
 shift 2
-cmd_text="$*"
-
 tools_ok || exit 69
+self=$(greadlink -f "$0") || exit 69
+source "${self%/*}/bgrun-cheap-local.sh" || exit 69
+if bg_is_cheap_local "$@"; then
+  say "offload: cheap checks require local load-watch admission; run through bgrun"
+  exit 69
+fi
+cmd_text="$*"
 top=$(greadlink -f "$top") || exit 69
 mktmp
 route || { say "offload: no CI route: $route_why"; exit 69; }
@@ -860,8 +865,6 @@ fi
 # starts; the others run their runner (its own wait is skipped: --no-wait) and this helper polls GitHub below.
 if [ "$kind" = forgejo ]; then
   say "offload: running the repo's CI on $what: push to forgejo ci-run, then follow its Forgejo run"
-else
-  say "offload: running the repo's CI on $what via ${runner#$top/}${remote:+ (remote $remote)}"
 fi
 out="$tmp/runner.out"
 cd "$top" || exit 69
@@ -1001,6 +1004,79 @@ if [ "$kind" = forgejo ]; then
     wait $!
   done
 fi
+# download_artifacts: header, Artifacts. Never changes the verdict. Each run is downloaded into a temporary directory
+# beside its target and moved into place (adversary F10: a re-run keeps its id, and a partial download must not
+# linger); then runs older than 7 days, and all but the newest 20 per repo, are pruned.
+download_artifacts() {
+  local repo="$1" id d base part
+  shift
+  [ "${BG_OFFLOAD_ARTIFACTS:-1}" = 0 ] && return 0
+  base="$HOME/.local/state/bg-offload/artifacts/${repo%%/*}__${repo#*/}"
+  mkdir -p "$base" || { say "offload: warning: cannot create $base; artifacts not downloaded (the verdict stands)"; return 0; }
+  for id in "$@"; do
+    case "$id" in ""|*[!0-9]*) continue ;; esac
+    d="$base/$id"
+    part=$(gmktemp -d "$base/.part.XXXXXX") || { say "offload: warning: cannot create a download directory in $base (the verdict stands)"; continue; }
+    if gtimeout "$t_art" "$gh_bin" run download "$id" -R "$repo" -D "$part" > "$tmp/dl.out" 2> "$tmp/dl.err" \
+        && rm -rf -- "$d" && mv -- "$part" "$d"; then
+      touch -- "$d"
+      echo "bg: artifacts of run $id: $d"
+    else
+      rm -rf -- "$part"
+      say "offload: warning: could not download the artifacts of run $id to $d (the verdict stands): $(ghead -n 1 "$tmp/dl.err")"
+    fi
+  done
+  gfind "$base" -mindepth 1 -maxdepth 1 -type d -name '.part.*' -mmin +120 -exec rm -rf -- {} + 2>/dev/null
+  gfind "$base" -mindepth 1 -maxdepth 1 -type d -regex '.*/[0-9]+' -mtime +7 -exec rm -rf -- {} + 2>/dev/null
+  gfind "$base" -mindepth 1 -maxdepth 1 -type d -regex '.*/[0-9]+' -printf '%T@\t%p\n' 2>/dev/null \
+    | gsort -rn | gtail -n +21 | gawk -F'\t' '{ print $2 }' | while IFS= read -r d; do rm -rf -- "$d"; done
+}
+
+# Only an explicitly designated full-suite equivalent for this CI remote
+# can replace the offload workflow. The runner may otherwise overlay a new SHA.
+workflow=$(git config --get "remote.$remote.bgoffloadfullsuiteworkflow")
+if [[ "$workflow" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]*\.ya?ml$ ]]; then
+  run_group 15 "$tmp/existing.out" "$tmp/existing.err" \
+    "$gh_bin" run list -R "$gh_repo" --commit "$ref" --workflow "$workflow" \
+    --json headSha,headBranch,event,createdAt,status,conclusion,databaseId
+  if [ "$rc" = 0 ]; then
+    candidates=$(jq -er --arg sha "$ref" '
+      map(select(.headSha == $sha and (.headBranch | type == "string" and length > 0) and
+        (.event == "push" or .event == "pull_request") and
+        (.status == "in_progress" or
+         (.status == "queued" and ((try (.createdAt | fromdateiso8601) catch 0) >= (now - 21600))) or
+         (.status == "completed" and .conclusion == "success")) and
+        (.databaseId | type == "number")))
+      | sort_by(.status != "completed", .event != "push")[]
+      | [.databaseId, (if .status == "completed" then .conclusion else .status end), .event]
+      | @tsv
+    ' "$tmp/existing.out" 2>/dev/null) || candidates=
+    checked_pr_repos=0
+    while IFS=$'\t' read -r existing_id existing_status existing_event; do
+      [[ "$existing_id" =~ ^[0-9]+$ ]] || continue
+      if [ "$existing_event" = pull_request ]; then
+        # gh run list omits the head repository. Verify PR run IDs against
+        # GitHub's REST response, never against a branch name alone.
+        if [ "$checked_pr_repos" = 0 ]; then
+          checked_pr_repos=1
+          run_group 15 "$tmp/pr-run-ids" "$tmp/pr-runs.err" \
+            "$gh_bin" api --hostname github.com --method GET "repos/$gh_repo/actions/workflows/$workflow/runs" \
+            -f "head_sha=$ref" -f event=pull_request -F per_page=100 \
+            --jq '.workflow_runs[] | select(.head_repository.id != null and .head_repository.id == .repository.id) | .id'
+          [ "$rc" = 0 ] || : > "$tmp/pr-run-ids"
+        fi
+        grep -Fxq -- "$existing_id" "$tmp/pr-run-ids" || continue
+      fi
+      say "offload: existing CI run ($existing_status) for $ref: https://github.com/$gh_repo/actions/runs/$existing_id"
+      if [ "$existing_status" = success ]; then
+        download_artifacts "$gh_repo" "$existing_id"
+        exit 0
+      fi
+      exit 76
+    done <<< "$candidates"
+  fi
+fi
+say "offload: running the repo's CI on $what via ${runner#$top/}${remote:+ (remote $remote)}"
 export GITHUB_CI_REMOTE="$remote"  # the CI remote the checks above asked; github-ci-run pushes to it
 run_group "$t_push" "$out" "$tmp/runner.err" "$runner" --no-wait "$ref"
 if [ "$rc" != 0 ]; then
@@ -1029,33 +1105,6 @@ fi
 repo="$gh_repo"
 say "offload: pushed $branch on $repo (commit ${commit:0:8}); waiting for CI, up to $t_wait s"
 say "offload: this runs the repo's whole CI workflow, not only: $cmd_text"
-
-# download_artifacts: header, Artifacts. Never changes the verdict. Each run is downloaded into a temporary directory
-# beside its target and moved into place (adversary F10: a re-run keeps its id, and a partial download must not
-# linger); then runs older than 7 days, and all but the newest 20 per repo, are pruned.
-download_artifacts() {
-  local id d base part
-  [ "${BG_OFFLOAD_ARTIFACTS:-1}" = 0 ] && return 0
-  base="$HOME/.local/state/bg-offload/artifacts/${repo%%/*}__${repo#*/}"
-  mkdir -p "$base" || { say "offload: warning: cannot create $base; artifacts not downloaded (the verdict stands)"; return 0; }
-  for id in "${ok_ids[@]}"; do
-    case "$id" in ""|*[!0-9]*) continue ;; esac
-    d="$base/$id"
-    part=$(gmktemp -d "$base/.part.XXXXXX") || { say "offload: warning: cannot create a download directory in $base (the verdict stands)"; continue; }
-    if gtimeout "$t_art" "$gh_bin" run download "$id" -R "$repo" -D "$part" > "$tmp/dl.out" 2> "$tmp/dl.err" \
-        && rm -rf -- "$d" && mv -- "$part" "$d"; then
-      touch -- "$d"
-      echo "bg: artifacts of run $id: $d"
-    else
-      rm -rf -- "$part"
-      say "offload: warning: could not download the artifacts of run $id to $d (the verdict stands): $(ghead -n 1 "$tmp/dl.err")"
-    fi
-  done
-  gfind "$base" -mindepth 1 -maxdepth 1 -type d -name '.part.*' -mmin +120 -exec rm -rf -- {} + 2>/dev/null
-  gfind "$base" -mindepth 1 -maxdepth 1 -type d -regex '.*/[0-9]+' -mtime +7 -exec rm -rf -- {} + 2>/dev/null
-  gfind "$base" -mindepth 1 -maxdepth 1 -type d -regex '.*/[0-9]+' -printf '%T@\t%p\n' 2>/dev/null \
-    | gsort -rn | gtail -n +21 | gawk -F'\t' '{ print $2 }' | while IFS= read -r d; do rm -rf -- "$d"; done
-}
 
 # 5. Wait for every run on that commit.
 t0=$(gdate +%s)
@@ -1120,7 +1169,7 @@ while :; do
         fi
         echo "bg: CI workflow PASSED on this tree (${el} s, $ok of $n run(s) succeeded): $first_url"
         echo "bg: ref: $what. The repo's whole CI workflow passed; the command you named was not selected on its own: $cmd_text"
-        download_artifacts
+        download_artifacts "$repo" "${ok_ids[@]}"
         exit 0
       fi
     fi

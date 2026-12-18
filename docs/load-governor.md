@@ -173,3 +173,56 @@ The log directory must exist before launchd starts it (`mkdir -p ~/.local/state/
    throttled will keep it engaged, rotating by the cap and grace windows.
 7. Replacing static throttling in `home-agents.md` (the "heavy builds run at background
    QoS" rule) is left to the operator; this tool does not edit it.
+
+
+## bgrun admission and CI offload
+
+`bgrun` always runs these checks locally after `load-watch admit` succeeds,
+including in CI-first repositories.
+
+- `ade-lint`
+- `instruction-lint`
+- `changelog-fold`
+- `ade-queue build --check`
+- `ruff`
+- `actionlint`
+- `zizmor`
+
+The allowlist matches the executable basename or the script basename after
+`python3` or `uv run` with recognized wrapper options. A repository-local
+script named `ruff` matches by basename. Shell snippets and arguments to
+unrelated programs do not qualify. `ruff server` and commands with a
+`--watch` flag follow normal routing, as do Ruff checks using its short
+`-w` flag by itself or in a flag cluster.
+
+Cheap checks use the normal admission wait budget even with
+`BG_LOAD_WAIT=0`. If load-watch is missing or the wait budget expires, bgrun
+returns 75. If load-watch reports errors, bgrun returns 75 after three
+consecutive errors or 60 seconds of errors, whichever comes first. A direct
+`bg-offload` request for one of these checks exits 69 and points back to
+`bgrun`.
+
+### Reusing an existing GitHub Actions run
+
+For a CI remote with an equivalent full-suite workflow, configure its workflow
+**filename**, for example `git config remote.origin.bgoffloadfullsuiteworkflow tests.yml`.
+Set this only when that workflow covers all work the offload route promises,
+including the relevant tests and build jobs. This also covers requests for a
+subset of that work. A workflow with a similar name, a lint workflow, or a
+workflow that runs only a subset is insufficient. Leave the key unset when
+the remote has no equivalent workflow. For example, this repo's
+`moved-tests.yml` runs a subset.
+
+Before invoking the GitHub push runner, `bg-offload` queries that workflow on
+the configured GitHub CI remote using `gh run list --commit` with the full
+original HEAD SHA. It verifies the returned head SHA and accepts push runs
+and pull request runs whose head repository is the CI repository. GitHub's
+workflow-run API provides the head repository. A queued run must be at most
+six hours old. If an eligible run is queued or in progress, the helper prints
+its URL and status and returns 76. A successful eligible run downloads
+artifacts from that run, prints the download path, and returns 0.
+`BG_OFFLOAD_ARTIFACTS=0` skips the download. Download failures warn and
+preserve the successful verdict. Both outcomes skip the `ci/run/*` push.
+An API error, unavailable lookup, unsuccessful run, or missing match leaves
+the usual offload path in place. The check is best effort
+and simultaneous lookups can still race. Forgejo keeps its existing behavior.
