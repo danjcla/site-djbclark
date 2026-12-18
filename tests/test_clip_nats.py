@@ -41,12 +41,39 @@ class ClipLinuxRelayTests(unittest.TestCase):
             check=False,
         )
 
-    def test_sender_absent_exits_3_with_clear_message(self) -> None:
-        res = self._run_clip([], stdin_bytes=b"hello", sender_bin="")
-        self.assertEqual(res.returncode, 3)
-        stderr = res.stderr.decode("utf-8")
-        self.assertIn("clip: no pbcopy here; Mac clipboard route unavailable", stderr)
-        self.assertIn("ade-clip-send not on PATH", stderr)
+    def test_sender_absent_and_unexecutable_env_exit_3_with_accurate_message(self) -> None:
+        # Empty ADE_CLIP_SEND_BIN -> explicit message, not "not on PATH".
+        res_empty = self._run_clip([], stdin_bytes=b"hello", sender_bin="")
+        self.assertEqual(res_empty.returncode, 3)
+        stderr_empty = res_empty.stderr.decode("utf-8")
+        self.assertIn("clip: no pbcopy here; Mac clipboard route unavailable", stderr_empty)
+        self.assertIn("ADE_CLIP_SEND_BIN is empty", stderr_empty)
+        self.assertNotIn("not on PATH", stderr_empty)
+
+        # Non-executable ADE_CLIP_SEND_BIN -> explicit message, not "not on PATH".
+        nonexec = self.root / "not-executable"
+        nonexec.write_text("#!/bin/sh\n", encoding="utf-8")
+        nonexec.chmod(0o600)
+        res_nonexec = self._run_clip([], stdin_bytes=b"hello", sender_bin=str(nonexec))
+        self.assertEqual(res_nonexec.returncode, 3)
+        stderr_nonexec = res_nonexec.stderr.decode("utf-8")
+        self.assertIn("ADE_CLIP_SEND_BIN is not executable", stderr_nonexec)
+        self.assertNotIn("not on PATH", stderr_nonexec)
+
+        # Unset ADE_CLIP_SEND_BIN and absent from PATH -> "ade-clip-send not on PATH".
+        import shutil
+        bash_dir = str(Path(shutil.which("bash") or "/bin/bash").parent)
+        uname_dir = str(Path(shutil.which("uname") or "/usr/bin/uname").parent)
+        env = dict(os.environ)
+        env.pop("ADE_CLIP_SEND_BIN", None)
+        env["PATH"] = f"{bash_dir}:{uname_dir}:/usr/bin:/bin"
+        res_path = subprocess.run([str(CLIP)], input=b"hello", capture_output=True, env=env, timeout=15, check=False)
+        self.assertEqual(res_path.returncode, 3, res_path.stderr.decode("utf-8", "replace"))
+        self.assertIn("ade-clip-send not on PATH", res_path.stderr.decode("utf-8"))
+
+    def test_unwrap_uses_no_mktemp_file(self) -> None:
+        script_text = CLIP.read_text(encoding="utf-8")
+        self.assertNotIn("mktemp", script_text)
 
     def test_sender_exit_3_wraps_reason_cleanly(self) -> None:
         fake = _write_fake_sender(

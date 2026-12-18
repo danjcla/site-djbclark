@@ -27,15 +27,20 @@ done
 
 if [ "$(uname -s)" != "Darwin" ]; then
   sender=""
+  missing_reason="ade-clip-send not on PATH"
   if [ -n "${ADE_CLIP_SEND_BIN+set}" ]; then
     if [ -n "$ADE_CLIP_SEND_BIN" ] && [ -x "$ADE_CLIP_SEND_BIN" ]; then
       sender="$ADE_CLIP_SEND_BIN"
+    elif [ -n "$ADE_CLIP_SEND_BIN" ]; then
+      missing_reason="ADE_CLIP_SEND_BIN is not executable"
+    else
+      missing_reason="ADE_CLIP_SEND_BIN is empty"
     fi
   else
     sender=$(command -v ade-clip-send 2>/dev/null || true)
   fi
   if [ -z "$sender" ]; then
-    echo "clip: no pbcopy here; Mac clipboard route unavailable (ADE NATS clip relay not live: ade-clip-send not on PATH)" >&2
+    echo "clip: no pbcopy here; Mac clipboard route unavailable (ADE NATS clip relay not live: $missing_reason)" >&2
     exit 3
   fi
   if [ -n "$file" ] && { [ -d "$file" ] || [ ! -r "$file" ]; }; then
@@ -44,12 +49,12 @@ if [ "$(uname -s)" != "Darwin" ]; then
   fi
   sender_args=()
   [ "$quiet" = 1 ] && sender_args+=(--quiet)
-  tmp_in=""
+  rc=0
   if [ "$unwrap" = 1 ]; then
-    tmp_in=$(mktemp) || exit 1
-    trap 'rm -f "$tmp_in"' EXIT
-    unwrap_py='
-import re, sys
+    unwrap_and_send_py='
+import re, subprocess, sys
+sender = sys.argv[1]
+sender_args = sys.argv[2:]
 raw = sys.stdin.buffer.read()
 if b"\x00" in raw:
     sys.stderr.write("clip: input contains NUL byte\n")
@@ -61,21 +66,21 @@ except UnicodeDecodeError:
     sys.exit(1)
 blocks = re.split(r"\n\s*\n", text)
 out = [re.sub(r"\s*\n\s*", " ", b).strip() for b in blocks]
-sys.stdout.write("\n\n".join(b for b in out if b))
+data = "\n\n".join(b for b in out if b).encode("utf-8")
+proc = subprocess.run([sender, *sender_args], input=data, capture_output=True, check=False)
+if proc.stderr:
+    sys.stderr.buffer.write(proc.stderr)
+sys.exit(proc.returncode)
 '
     if [ -n "$file" ]; then
-      LC_CTYPE=UTF-8 python3 -c "$unwrap_py" < "$file" > "$tmp_in" || exit 1
+      err=$(LC_CTYPE=UTF-8 python3 -c "$unwrap_and_send_py" "$sender" ${sender_args[@]+"${sender_args[@]}"} < "$file" 2>&1 >/dev/null) || rc=$?
     else
-      LC_CTYPE=UTF-8 python3 -c "$unwrap_py" > "$tmp_in" || exit 1
+      err=$(LC_CTYPE=UTF-8 python3 -c "$unwrap_and_send_py" "$sender" ${sender_args[@]+"${sender_args[@]}"} 2>&1 >/dev/null) || rc=$?
     fi
-  fi
-  rc=0
-  if [ -n "$tmp_in" ]; then
-    err=$("$sender" "${sender_args[@]}" < "$tmp_in" 2>&1 >/dev/null) || rc=$?
   elif [ -n "$file" ]; then
-    err=$("$sender" "${sender_args[@]}" < "$file" 2>&1 >/dev/null) || rc=$?
+    err=$("$sender" ${sender_args[@]+"${sender_args[@]}"} < "$file" 2>&1 >/dev/null) || rc=$?
   else
-    err=$("$sender" "${sender_args[@]}" 2>&1 >/dev/null) || rc=$?
+    err=$("$sender" ${sender_args[@]+"${sender_args[@]}"} 2>&1 >/dev/null) || rc=$?
   fi
   if [ "$rc" -eq 0 ]; then
     if [ "$quiet" != 1 ] && [ -n "$err" ]; then
