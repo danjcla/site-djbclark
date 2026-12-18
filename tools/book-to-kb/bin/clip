@@ -25,6 +25,84 @@ while [ $# -gt 0 ]; do
   shift
 done
 
+if [ "$(uname -s)" != "Darwin" ]; then
+  sender=""
+  if [ -n "${ADE_CLIP_SEND_BIN+set}" ]; then
+    if [ -n "$ADE_CLIP_SEND_BIN" ] && [ -x "$ADE_CLIP_SEND_BIN" ]; then
+      sender="$ADE_CLIP_SEND_BIN"
+    fi
+  else
+    sender=$(command -v ade-clip-send 2>/dev/null || true)
+  fi
+  if [ -z "$sender" ]; then
+    echo "clip: no pbcopy here; Mac clipboard route unavailable (ADE NATS clip relay not live: ade-clip-send not on PATH)" >&2
+    exit 3
+  fi
+  if [ -n "$file" ] && { [ -d "$file" ] || [ ! -r "$file" ]; }; then
+    echo "clip: cannot read $file" >&2
+    exit 1
+  fi
+  sender_args=()
+  [ "$quiet" = 1 ] && sender_args+=(--quiet)
+  tmp_in=""
+  if [ "$unwrap" = 1 ]; then
+    tmp_in=$(mktemp) || exit 1
+    trap 'rm -f "$tmp_in"' EXIT
+    unwrap_py='
+import re, sys
+raw = sys.stdin.buffer.read()
+if b"\x00" in raw:
+    sys.stderr.write("clip: input contains NUL byte\n")
+    sys.exit(1)
+try:
+    text = raw.decode("utf-8")
+except UnicodeDecodeError:
+    sys.stderr.write("clip: input is not valid UTF-8\n")
+    sys.exit(1)
+blocks = re.split(r"\n\s*\n", text)
+out = [re.sub(r"\s*\n\s*", " ", b).strip() for b in blocks]
+sys.stdout.write("\n\n".join(b for b in out if b))
+'
+    if [ -n "$file" ]; then
+      LC_CTYPE=UTF-8 python3 -c "$unwrap_py" < "$file" > "$tmp_in" || exit 1
+    else
+      LC_CTYPE=UTF-8 python3 -c "$unwrap_py" > "$tmp_in" || exit 1
+    fi
+  fi
+  rc=0
+  if [ -n "$tmp_in" ]; then
+    err=$("$sender" "${sender_args[@]}" < "$tmp_in" 2>&1 >/dev/null) || rc=$?
+  elif [ -n "$file" ]; then
+    err=$("$sender" "${sender_args[@]}" < "$file" 2>&1 >/dev/null) || rc=$?
+  else
+    err=$("$sender" "${sender_args[@]}" 2>&1 >/dev/null) || rc=$?
+  fi
+  if [ "$rc" -eq 0 ]; then
+    if [ "$quiet" != 1 ] && [ -n "$err" ]; then
+      printf '%s\n' "$err" >&2
+    fi
+    exit 0
+  fi
+  if [ "$rc" -eq 3 ]; then
+    reason=${err//$'\r'/ }
+    reason=${reason//$'\n'/ }
+    reason=${reason#ade-clip-send:}
+    reason=${reason#"${reason%%[![:space:]]*}"}
+    reason=${reason#no route:}
+    reason=${reason#"${reason%%[![:space:]]*}"}
+    reason=${reason%"${reason##*[![:space:]]}"}
+    [ -z "$reason" ] && reason="no route"
+    echo "clip: no pbcopy here; Mac clipboard route unavailable (ADE NATS clip relay not live: $reason)" >&2
+    exit 3
+  fi
+  if [ -n "$err" ]; then
+    printf '%s\n' "$err" >&2
+  else
+    echo "clip: ade-clip-send failed (exit $rc)" >&2
+  fi
+  exit "$rc"
+fi
+
 text=$(if [ -n "$file" ]; then cat -- "$file"; else cat; fi) || exit 1
 
 if [ "$unwrap" = 1 ]; then
