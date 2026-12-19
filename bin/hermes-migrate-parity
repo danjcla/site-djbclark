@@ -115,6 +115,8 @@ CRON_JOB_CLASSIFICATIONS: dict[str, dict[str, Any]] = {
         "external_state_paths": ["/Applications/Orca.app"],
         "commands": ["bin/orca_upstream_watch.py", "defaults"],
         "delivery_route": "mac_only_disabled_on_vps",
+        "cadence": "periodic",
+        "baseline_health": "baseline_alert_exit_10",
         "vps_enabled": False,
     },
     "aba7fec8f5f8": {
@@ -123,6 +125,8 @@ CRON_JOB_CLASSIFICATIONS: dict[str, dict[str, Any]] = {
         "external_state_paths": ["/Applications/Orca.app"],
         "commands": ["bin/orca_upstream_watch.py", "defaults"],
         "delivery_route": "mac_only_disabled_on_vps",
+        "cadence": "periodic",
+        "baseline_health": "green",
         "vps_enabled": False,
     },
     "686a1823ce6d": {
@@ -131,6 +135,8 @@ CRON_JOB_CLASSIFICATIONS: dict[str, dict[str, Any]] = {
         "external_state_paths": ["~/.cache/aiuse", "~/.claude/projects", "~/.local/state/agent-stats/stats.sqlite3"],
         "commands": ["agent_stats.py"],
         "delivery_route": "mac_collector_remote_aggregate_disabled_on_vps",
+        "cadence": "daily",
+        "baseline_health": "baseline_alert_exit_10",
         "vps_enabled": False,
     },
     "9af9aeff6a7f": {
@@ -139,6 +145,8 @@ CRON_JOB_CLASSIFICATIONS: dict[str, dict[str, Any]] = {
         "external_state_paths": ["~/.cache/aiuse", "~/.claude/projects", "~/.local/state/agent-stats/stats.sqlite3"],
         "commands": ["agent_stats.py"],
         "delivery_route": "mac_collector_remote_aggregate_disabled_on_vps",
+        "cadence": "periodic",
+        "baseline_health": "green",
         "vps_enabled": False,
     },
     "7815f71831f5": {
@@ -147,6 +155,8 @@ CRON_JOB_CLASSIFICATIONS: dict[str, dict[str, Any]] = {
         "external_state_paths": ["~/.claude/projects", "~/.local/state/session-watch/alerted.json", "~/.local/state/agent-stats/stats.sqlite3"],
         "commands": ["ps"],
         "delivery_route": "mac_interactive_disabled_on_vps",
+        "cadence": "periodic",
+        "baseline_health": "green",
         "vps_enabled": False,
     },
     "9d3c911fc0c5": {
@@ -155,6 +165,8 @@ CRON_JOB_CLASSIFICATIONS: dict[str, dict[str, Any]] = {
         "external_state_paths": ["~/Library/Application Support/Shortwave", "~/.hermes/inbox/shortwave-todos"],
         "commands": ["shortwave-todos-sync"],
         "delivery_route": "mac_atomic_push_bridge",
+        "cadence": "every 30m",
+        "baseline_health": "green",
         "vps_enabled": False,
     },
     "ac5b83ee2df8": {
@@ -163,6 +175,18 @@ CRON_JOB_CLASSIFICATIONS: dict[str, dict[str, Any]] = {
         "external_state_paths": ["~/.hermes/hermes-agent"],
         "commands": ["check-gateway-fork-invariants.sh", "systemctl"],
         "delivery_route": "vps_systemd_timer",
+        "cadence": "every 360m",
+        "baseline_health": "green",
+        "vps_enabled": False,
+    },
+    "1ccb235e9d50": {
+        "name": "Memory Journal Consumer (duplicate of launchd/systemd timer)",
+        "execution_hosts": ["vps-hub"],
+        "external_state_paths": ["~/.hermes/state.db"],
+        "commands": ["hermes --run-module cron.scripts.memory_journal_consumer"],
+        "delivery_route": "vps_systemd_timer_dedup",
+        "cadence": "every 5m",
+        "baseline_health": "green",
         "vps_enabled": False,
     },
     "4620fcd9c175": {
@@ -171,6 +195,8 @@ CRON_JOB_CLASSIFICATIONS: dict[str, dict[str, Any]] = {
         "external_state_paths": ["~/.hermes/state.db", "~/.local/state/hermes-context-watch/alerted.json"],
         "commands": ["hermes-context-watch"],
         "delivery_route": "vps_portable_with_external_state_copy",
+        "cadence": "periodic",
+        "baseline_health": "green",
         "vps_enabled": True,
     },
     "b75bca72f1cf": {
@@ -179,6 +205,8 @@ CRON_JOB_CLASSIFICATIONS: dict[str, dict[str, Any]] = {
         "external_state_paths": ["~/Library/Logs/litellm", "systemd:litellm.service"],
         "commands": ["python3"],
         "delivery_route": "dual_host_split_linux_port_plus_retained_mac",
+        "cadence": "periodic",
+        "baseline_health": "green",
         "vps_enabled": True,
     },
     "39d3abfde579": {
@@ -187,6 +215,8 @@ CRON_JOB_CLASSIFICATIONS: dict[str, dict[str, Any]] = {
         "external_state_paths": ["/opt/homebrew", "~/.config"],
         "commands": ["graft", "python3"],
         "delivery_route": "dual_host_split_linux_port_plus_retained_mac",
+        "cadence": "periodic",
+        "baseline_health": "baseline_red_drift",
         "vps_enabled": True,
     },
     "062d7913eeb1": {
@@ -232,7 +262,7 @@ MAC_ONLY_DISABLED_CRONS = {
     )
 }
 MAC_BRIDGED_CRONS = {"9d3c911fc0c5"}
-SYSTEMD_PORTED_CRONS = {"ac5b83ee2df8"}
+SYSTEMD_PORTED_CRONS = {"ac5b83ee2df8", "1ccb235e9d50"}
 LINUX_REWRITTEN_CRONS = {"b75bca72f1cf", "39d3abfde579"}
 HELD_DEP_CRONS = {"062d7913eeb1"}
 HISTORICAL_DISABLED_CRONS = {"f821be766a47", "9e0629a2a54d", "38e26afc7395"}
@@ -594,11 +624,16 @@ def check_parity(
         elif jid in MAC_BRIDGED_CRONS:
             if tjob.get("enabled"):
                 gaps.append(f"Mac-bridged cron job {jid} (Shortwave Todos) MUST be disabled on vps-hub (runs on bigmac with atomic push)")
-            if shortwave_deliveries is not None and shortwave_deliveries < 2:
+            if stage == "post-cutover":
+                if shortwave_deliveries is None or shortwave_deliveries < 2:
+                    gaps.append(f"post-cutover Shortwave Todos recurring bridge requires >= 2 verified deliveries (got {shortwave_deliveries!r})")
+            elif shortwave_deliveries is not None and shortwave_deliveries < 2:
                 gaps.append(f"Shortwave Todos recurring bridge requires >= 2 verified deliveries (got {shortwave_deliveries})")
         elif jid in SYSTEMD_PORTED_CRONS:
             if tjob.get("enabled"):
-                gaps.append(f"systemd-ported cron job {jid} MUST be disabled in Hermes cron on vps-hub")
+                gaps.append(f"systemd-ported/dedup cron job {jid} MUST be disabled in Hermes cron on vps-hub (single scheduler owner)")
+                if jid == "1ccb235e9d50" and (t_svcs.get("hermes-memory-journal.timer") or {}).get("load_state") == "loaded":
+                    gaps.append("duplicate memory-journal schedulers: BOTH cron 1ccb235e9d50 and hermes-memory-journal.timer are runnable")
         elif jid in HELD_DEP_CRONS:
             deps = tjob.get("script_deps", {})
             if tjob.get("enabled") and "plocate" in deps.get("missing_tools", []):
@@ -741,8 +776,12 @@ def check_parity(
                     gaps.append("LiteLLM PG public table list digest mismatch")
                 for tbl, bcnt in sorted((b_pg.get("selected_row_counts") or {}).items()):
                     tcnt = (t_pg.get("selected_row_counts") or {}).get(tbl)
-                    if tcnt is None or tcnt < bcnt:
-                        gaps.append(f"LiteLLM PG table {tbl} row regression: target={tcnt} < baseline={bcnt}")
+                    if stage in ("staged", "pre-release"):
+                        if tcnt is None or tcnt != bcnt:
+                            gaps.append(f"LiteLLM PG table {tbl} exact snapshot mismatch: target={tcnt} != baseline={bcnt}")
+                    else:
+                        if tcnt is None or tcnt < bcnt:
+                            gaps.append(f"LiteLLM PG table {tbl} row regression: target={tcnt} < baseline={bcnt}")
 
     # 15. External integrations: Basic Memory, arXiv, skill-everywhere, Bailian
     if require_external_parity:

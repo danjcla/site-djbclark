@@ -1,36 +1,39 @@
 #!/usr/bin/env python3
-"""Hermes event sink for S1 (Phase B).
+"""Hermes event sink for S1 (Phase B), with held read-only remote export/stream support.
 
 Hermes keeps every message and tool event in `~/.hermes/state.db`. That
 database stays authoritative and source-compatible — this adapter only reads
 it, copying each row into S1 as evidence so the record survives independently
 of Hermes's own retention, compaction, and pruning.
 
-The one design decision worth stating plainly: **a database row is not a file
-byte range**, so "the producer bytes" have to be defined. We serialise a fixed
-set of *content* columns as canonical JSON (sorted keys, no whitespace
-variance) and treat that as the raw payload. Mutable status columns —
-`observed`, `active`, `compacted`, and the display/routing metadata Hermes
-rewrites as conversations age — are deliberately excluded. Including them
-would mean a row's bytes change every time Hermes marks it compacted, and S1
-would correctly report that the source had mutated. Excluding them keeps
-re-ingestion idempotent while still preserving everything that carries
-meaning.
+Identity invariant (Hermes bigmac -> vps-hub migration):
+  Checkpoints and event uniqueness keys are `(producer, source_uri, source_locator)`,
+  and `event_id` is derived from `source_uri`. The authoritative bigmac S1 store
+  already holds the historical Hermes stream under `LEGACY_SOURCE_URI`
+  (`file:///Users/djbclark/.hermes/state.db`). When ingesting post-cutover rows from
+  `vps-hub` via the read-only remote export stream (`export` + `sink --remote-ssh`),
+  preserve `LEGACY_SOURCE_URI` as the stable logical identity so the stream resumes
+  cleanly from the existing checkpoint without creating a second checkpoint or
+  duplicating the Hermes corpus.
 
 Usage:
-    s1_hermes.py sink              # ingest new rows, resuming
+    s1_hermes.py sink                                  # local ingest, resuming
     s1_hermes.py sink --dry-run
     s1_hermes.py sink --limit 5000
+    s1_hermes.py export --after-id 296825              # read-only framed NDJSON export
+    s1_hermes.py sink --remote-ssh vps-hub             # ingest framed stream over SSH
 """
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import sqlite3
+import subprocess
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -39,6 +42,8 @@ from s1_evidence import EvidenceStore, SourceMutated, now_iso  # noqa: E402
 PRODUCER = "hermes"
 ADAPTER_VERSION = "hermes-sink-1"
 STATE_DB = Path.home() / ".hermes" / "state.db"
+LEGACY_SOURCE_URI = "file:///Users/djbclark/.hermes/state.db"
+DEFAULT_REMOTE_EXPORT_CMD = "/home/djbclark/ops/site-public-djbclark/bin/s1_hermes.py"
 
 # Content columns only. Anything Hermes rewrites in place is excluded — see the
 # module docstring for why that is a correctness requirement, not tidiness.
@@ -60,9 +65,18 @@ ROLE_MAP = {
 }
 
 
-def row_bytes(row: sqlite3.Row) -> bytes:
+class StreamProtocolError(RuntimeError):
+    """Raised when a remote export stream is failed, truncated, corrupted, or invalid."""
+
+
+def row_dict(row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
+    keys = row.keys()
+    return {k: row[k] for k in CONTENT_COLUMNS if k in keys}
+
+
+def row_bytes(row: sqlite3.Row | dict[str, Any]) -> bytes:
     """Canonical JSON for the content columns — the row's 'producer bytes'."""
-    payload = {k: row[k] for k in CONTENT_COLUMNS if k in row.keys()}
+    payload = row_dict(row)
     return json.dumps(payload, sort_keys=True, separators=(",", ":"),
                       ensure_ascii=False).encode("utf-8")
 
@@ -76,27 +90,240 @@ def to_utc(ts: Any) -> tuple[str, str]:
         return now_iso(), "ingest"
 
 
+def _last_checkpoint_id(store: EvidenceStore, uri: str) -> int:
+    checkpoint = store.checkpoint(PRODUCER, uri)
+    if checkpoint is not None and checkpoint["committed_locator"]:
+        try:
+            return int(str(checkpoint["committed_locator"]).split(":", 1)[1])
+        except (IndexError, ValueError):
+            return 0
+    return 0
+
+
+def export_rows(
+    state_db: Path = STATE_DB,
+    *,
+    after_id: int = 0,
+    include_boundary: bool = False,
+    limit: int | None = None,
+) -> list[str]:
+    """Read local Hermes state.db strictly read-only and emit framed NDJSON lines + integrity trailer."""
+    if not state_db.is_file():
+        raise FileNotFoundError(f"Hermes state.db not found: {state_db}")
+    con = sqlite3.connect(f"file:{state_db}?mode=ro", uri=True, timeout=10.0)
+    con.row_factory = sqlite3.Row
+    op = ">=" if include_boundary else ">"
+    query = f"SELECT * FROM messages WHERE id {op} ? ORDER BY id"
+    if limit is not None:
+        query += f" LIMIT {int(limit)}"
+
+    lines: list[str] = []
+    digest = hashlib.sha256()
+    count = 0
+    max_id = after_id
+    try:
+        for row in con.execute(query, (int(after_id),)):
+            payload = row_dict(row)
+            raw = row_bytes(payload)
+            digest.update(raw)
+            digest.update(b"\n")
+            rid = int(payload["id"])
+            max_id = max(max_id, rid)
+            count += 1
+            lines.append(json.dumps({"type": "row", "id": rid, "payload": payload},
+                                    sort_keys=True, separators=(",", ":"), ensure_ascii=False))
+    finally:
+        con.close()
+
+    lines.append(json.dumps({
+        "type": "end",
+        "count": count,
+        "after_id": int(after_id),
+        "max_id": max_id,
+        "sha256": digest.hexdigest(),
+    }, sort_keys=True, separators=(",", ":")))
+    return lines
+
+
+def _ingest_one_row(
+    store: EvidenceStore,
+    uri: str,
+    batch: str,
+    row: sqlite3.Row | dict[str, Any],
+    *,
+    dry_run: bool,
+) -> tuple[int, bool, bool]:
+    """Ingest one canonical row. Returns (row_id, created, skipped)."""
+    raw = row_bytes(row)
+    rid = int(row["id"])
+    role, origin = ROLE_MAP.get(str(row.get("role") if isinstance(row, dict) else row["role"]), ("unknown", "system"))
+    ts_val = row.get("timestamp") if isinstance(row, dict) else row["timestamp"]
+    ts_utc, ts_source = to_utc(ts_val)
+    if dry_run:
+        return rid, False, False
+    try:
+        event_id, was_created = store.put_event(
+            producer=PRODUCER,
+            source_uri=uri,
+            source_locator=f"messages:{rid}",
+            raw=raw,
+            ts_utc=ts_utc,
+            ts_source=ts_source,
+            role=role,
+            origin=origin,
+            event_type=f"message.{row['role']}",
+            tool_name=row["tool_name"],
+            tool_call_id=row["tool_call_id"],
+            producer_session_id=row["session_id"],
+            source_seq=rid,
+            scope="hermes",
+            ingest_batch=batch,
+            media_type="application/json",
+        )
+    except SourceMutated:
+        store.record_gap(PRODUCER, uri, "content columns changed for a committed row",
+                         from_locator=f"messages:{rid}")
+        return rid, False, True
+    if row["session_id"]:
+        store.assign_conversation(event_id, f"{PRODUCER}:{row['session_id']}",
+                                  assigned_by=ADAPTER_VERSION, confidence=1.0)
+    return rid, bool(was_created), False
+
+
+def sink_stream(
+    store: EvidenceStore,
+    lines: Iterable[str],
+    *,
+    source_uri: str = LEGACY_SOURCE_URI,
+    batch: str | None = None,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Validate an entire framed export stream BEFORE ingesting/advancing the checkpoint.
+
+    Fails closed (raises StreamProtocolError, leaves checkpoint & store unchanged) on any
+    truncated, corrupted, out-of-order, or invalid remote stream.
+    """
+    parsed_rows: list[dict[str, Any]] = []
+    digest = hashlib.sha256()
+    trailer: dict[str, Any] | None = None
+    prev_id: int | None = None
+
+    for raw_line in lines:
+        line = raw_line.strip()
+        if not line:
+            continue
+        if trailer is not None:
+            raise StreamProtocolError("unexpected trailing data after stream end frame")
+        try:
+            frame = json.loads(line)
+        except ValueError as exc:
+            raise StreamProtocolError(f"invalid JSON frame: {exc}") from exc
+        if not isinstance(frame, dict) or "type" not in frame:
+            raise StreamProtocolError("malformed frame missing type")
+        ftype = frame["type"]
+        if ftype == "row":
+            payload = frame.get("payload")
+            if not isinstance(payload, dict) or "id" not in payload:
+                raise StreamProtocolError("row frame missing payload/id")
+            rid = int(payload["id"])
+            if prev_id is not None and rid <= prev_id:
+                raise StreamProtocolError(f"non-monotonic row id {rid} after {prev_id}")
+            prev_id = rid
+            digest.update(row_bytes(payload))
+            digest.update(b"\n")
+            parsed_rows.append(payload)
+        elif ftype == "end":
+            trailer = frame
+        else:
+            raise StreamProtocolError(f"unknown frame type: {ftype!r}")
+
+    if trailer is None:
+        raise StreamProtocolError("truncated stream: missing end frame")
+    if int(trailer.get("count", -1)) != len(parsed_rows):
+        raise StreamProtocolError(
+            f"stream row count mismatch: trailer={trailer.get('count')} actual={len(parsed_rows)}"
+        )
+    if str(trailer.get("sha256", "")) != digest.hexdigest():
+        raise StreamProtocolError("stream sha256 digest mismatch")
+
+    last_id = _last_checkpoint_id(store, source_uri)
+    batch = batch or f"hermes-sink-remote:{now_iso()}"
+    created = skipped = 0
+    max_id = last_id
+
+    for payload in parsed_rows:
+        rid, was_created, was_skipped = _ingest_one_row(store, source_uri, batch, payload, dry_run=dry_run)
+        if was_created:
+            created += 1
+        if was_skipped:
+            skipped += 1
+        max_id = max(max_id, rid)
+
+    if not dry_run and parsed_rows and max_id >= last_id:
+        store.set_checkpoint(
+            PRODUCER, source_uri,
+            source_fingerprint=f"messages:max={max_id}",
+            committed_locator=f"messages:{max_id}",
+            adapter_version=ADAPTER_VERSION,
+        )
+    return {
+        "read": len(parsed_rows),
+        "created": created,
+        "skipped": skipped,
+        "from_id": last_id,
+        "to_id": max_id,
+        "source_uri": source_uri,
+    }
+
+
+def sink_remote_ssh(
+    store: EvidenceStore,
+    ssh_host: str,
+    *,
+    source_uri: str = LEGACY_SOURCE_URI,
+    remote_cmd: str = DEFAULT_REMOTE_EXPORT_CMD,
+    remote_state_db: str | None = None,
+    batch: str | None = None,
+    dry_run: bool = False,
+    limit: int | None = None,
+    include_boundary: bool = False,
+    timeout_s: float = 120.0,
+) -> dict[str, Any]:
+    """Fetch a read-only framed NDJSON export over SSH and ingest into the local S1 store."""
+    last_id = _last_checkpoint_id(store, source_uri)
+    remote_argv = [remote_cmd, "export", "--after-id", str(last_id)]
+    if include_boundary:
+        remote_argv.append("--include-boundary")
+    if limit is not None:
+        remote_argv.extend(["--limit", str(int(limit))])
+    if remote_state_db:
+        remote_argv.extend(["--state-db", remote_state_db])
+
+    cmd = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", "--", ssh_host, *remote_argv]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_s, check=False)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise StreamProtocolError(f"remote SSH export failed: {exc}") from exc
+    if proc.returncode != 0:
+        raise StreamProtocolError(f"remote SSH export exited {proc.returncode}")
+    return sink_stream(store, proc.stdout.splitlines(), source_uri=source_uri, batch=batch, dry_run=dry_run)
+
+
 def sink(
     store: EvidenceStore,
     state_db: Path = STATE_DB,
     *,
+    source_uri: str | None = None,
     batch: str | None = None,
     dry_run: bool = False,
     limit: int | None = None,
 ) -> dict[str, Any]:
     if not state_db.exists():
-        # Hermes runs on one Mac only (site_hermes_host); elsewhere there is no live DB.
         return {"read": 0, "created": 0, "skipped": 0, "from_id": 0, "to_id": 0,
                 "state_db_missing": True}
-    uri = state_db.resolve().as_uri()
+    uri = source_uri or state_db.resolve().as_uri()
     batch = batch or f"hermes-sink:{now_iso()}"
-    checkpoint = store.checkpoint(PRODUCER, uri)
-    last_id = 0
-    if checkpoint is not None and checkpoint["committed_locator"]:
-        try:
-            last_id = int(str(checkpoint["committed_locator"]).split(":", 1)[1])
-        except (IndexError, ValueError):
-            last_id = 0
+    last_id = _last_checkpoint_id(store, uri)
 
     # Read-only: never hold a write lock on Hermes's live database.
     con = sqlite3.connect(f"file:{state_db}?mode=ro", uri=True)
@@ -110,44 +337,12 @@ def sink(
     try:
         for row in con.execute(query, (last_id,)):
             seen += 1
-            raw = row_bytes(row)
-            role, origin = ROLE_MAP.get(str(row["role"]), ("unknown", "system"))
-            ts_utc, ts_source = to_utc(row["timestamp"])
-            if dry_run:
-                max_id = max(max_id, int(row["id"]))
-                continue
-            try:
-                event_id, was_created = store.put_event(
-                    producer=PRODUCER,
-                    source_uri=uri,
-                    source_locator=f"messages:{row['id']}",
-                    raw=raw,
-                    ts_utc=ts_utc,
-                    ts_source=ts_source,
-                    role=role,
-                    origin=origin,
-                    event_type=f"message.{row['role']}",
-                    tool_name=row["tool_name"],
-                    tool_call_id=row["tool_call_id"],
-                    producer_session_id=row["session_id"],
-                    source_seq=int(row["id"]),
-                    scope="hermes",
-                    ingest_batch=batch,
-                    media_type="application/json",
-                )
-            except SourceMutated:
-                # A committed row's content columns changed. Record it rather
-                # than overwrite — the whole point of S1 is that evidence is
-                # not silently rewritten.
-                store.record_gap(PRODUCER, uri, "content columns changed for a committed row",
-                                 from_locator=f"messages:{row['id']}")
+            rid, was_created, was_skipped = _ingest_one_row(store, uri, batch, row, dry_run=dry_run)
+            if was_created:
+                created += 1
+            if was_skipped:
                 skipped += 1
-                continue
-            created += was_created
-            if row["session_id"]:
-                store.assign_conversation(event_id, f"{PRODUCER}:{row['session_id']}",
-                                          assigned_by=ADAPTER_VERSION, confidence=1.0)
-            max_id = max(max_id, int(row["id"]))
+            max_id = max(max_id, rid)
     finally:
         con.close()
 
@@ -159,35 +354,70 @@ def sink(
             adapter_version=ADAPTER_VERSION,
         )
     return {"read": seen, "created": created, "skipped": skipped,
-            "from_id": last_id, "to_id": max_id}
+            "from_id": last_id, "to_id": max_id, "source_uri": uri}
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Ingest Hermes events into S1")
+    parser = argparse.ArgumentParser(description="Ingest or export Hermes events for S1")
     parser.add_argument("--db", default=None, help="S1 database")
     parser.add_argument("--cas", default=None)
     parser.add_argument("--state-db", default=str(STATE_DB))
     sub = parser.add_subparsers(dest="command", required=True)
+
     s = sub.add_parser("sink", help="ingest new Hermes messages, resuming")
     s.add_argument("--dry-run", action="store_true")
     s.add_argument("--limit", type=int, default=None)
+    s.add_argument("--source-uri", default=None, help="Logical source_uri (defaults to LEGACY_SOURCE_URI with --remote-ssh)")
+    s.add_argument("--remote-ssh", default=None, help="Read-only SSH host running `s1_hermes.py export` (e.g. vps-hub)")
+    s.add_argument("--remote-cmd", default=DEFAULT_REMOTE_EXPORT_CMD)
+    s.add_argument("--remote-state-db", default=None)
+    s.add_argument("--include-boundary", action="store_true")
+
+    e = sub.add_parser("export", help="read-only framed NDJSON export for remote S1 ingest")
+    e.add_argument("--after-id", type=int, default=0)
+    e.add_argument("--include-boundary", action="store_true")
+    e.add_argument("--limit", type=int, default=None)
 
     args = parser.parse_args(argv)
     state_db = Path(args.state_db).expanduser()
-    if not state_db.exists():
-        print(f"s1_hermes: no state.db at {state_db} (Hermes runs on one Mac only): skipped")
+
+    if args.command == "export":
+        for line in export_rows(state_db, after_id=args.after_id,
+                                include_boundary=args.include_boundary, limit=args.limit):
+            print(line)
         return 0
+
     kwargs: dict[str, Any] = {}
     if args.db:
         kwargs["db_path"] = args.db
     if args.cas:
         kwargs["cas_root"] = args.cas
     store = EvidenceStore(**kwargs)
-    result = sink(store, state_db,
-                  dry_run=args.dry_run, limit=args.limit)
-    print(json.dumps({"dry_run": args.dry_run, **result}, indent=2))
-    store.close()
-    return 0
+    try:
+        if args.remote_ssh:
+            result = sink_remote_ssh(
+                store,
+                args.remote_ssh,
+                source_uri=args.source_uri or LEGACY_SOURCE_URI,
+                remote_cmd=args.remote_cmd,
+                remote_state_db=args.remote_state_db,
+                dry_run=args.dry_run,
+                limit=args.limit,
+                include_boundary=args.include_boundary,
+            )
+        else:
+            if not state_db.exists():
+                print(f"s1_hermes: no state.db at {state_db}: skipped")
+                return 0
+            result = sink(store, state_db, source_uri=args.source_uri,
+                          dry_run=args.dry_run, limit=args.limit)
+        print(json.dumps({"dry_run": args.dry_run, **result}, indent=2))
+        return 0
+    except StreamProtocolError as exc:
+        print(f"s1_hermes: stream error (checkpoint preserved): {exc}", file=sys.stderr)
+        return 2
+    finally:
+        store.close()
 
 
 if __name__ == "__main__":

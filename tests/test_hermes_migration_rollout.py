@@ -507,6 +507,73 @@ def test_full_parity_blocks_every_adversary_candidate(tmp_path: Path):
     assert parity_mod.check_parity(src_snap, tgt_snap, manifest_keys, transforms, s1_post_checkpoint_id=296825)["ok"] is False
     assert parity_mod.check_parity(src_snap, tgt_snap, manifest_keys, transforms, s1_post_checkpoint_id=296826)["ok"] is True
 
+    # site383-journal: duplicate memory-journal cron 1ccb235e9d50 enabled alongside timer MUST fail!
+    dup_j_src = json.loads(json.dumps(src_snap))
+    dup_j_tgt = json.loads(json.dumps(tgt_snap))
+    dup_j_src["cron"]["jobs"]["1ccb235e9d50"] = {"id": "1ccb235e9d50", "enabled": True, "schedule": "every 5m", "canonical_payload_sha256": "x", "script_deps": {}}
+    dup_j_tgt["cron"]["jobs"]["1ccb235e9d50"] = {"id": "1ccb235e9d50", "enabled": True, "schedule": "every 5m", "canonical_payload_sha256": "x", "script_deps": {}}
+    r_dup = parity_mod.check_parity(dup_j_src, dup_j_tgt, manifest_keys, transforms)
+    assert r_dup["ok"] is False and any("1ccb235e9d50" in g for g in r_dup["gaps"])
+
+    # 491116dd: staged PG row count requires EXACT match to exported dump snapshot (not lower-bound only!)
+    pg_diff = json.loads(json.dumps(tgt_snap))
+    pg_diff["litellm_pg"]["selected_row_counts"]["LiteLLM_VerificationToken"] = 13
+    r_pg = parity_mod.check_parity(src_snap, pg_diff, manifest_keys, transforms, stage="staged")
+    assert r_pg["ok"] is False and any("exact snapshot mismatch" in g for g in r_pg["gaps"])
+
+    # 491116dd: post-cutover Shortwave omitted deliveries MUST fail closed!
+    post_tgt = json.loads(json.dumps(tgt_snap))
+    post_tgt["listeners_meta"]["ports"]["14011"] = ["127.0.0.1"]
+    post_tgt["listeners_meta"]["ports"]["14012"] = ["100.82.208.87"]
+    post_tgt["listeners_meta"]["ports"]["18765"] = ["127.0.0.1"]
+    post_tgt["services"]["signal-cli-hermes.service"]["running"] = True
+    r_sw_omit = parity_mod.check_parity(src_snap, post_tgt, manifest_keys, transforms, stage="post-cutover")
+    assert r_sw_omit["ok"] is False and any("Shortwave" in g for g in r_sw_omit["gaps"])
+    assert parity_mod.check_parity(src_snap, post_tgt, manifest_keys, transforms, stage="post-cutover", shortwave_deliveries=2)["ok"] is True
+
+
+def test_final_cutover_and_rollback_drain_and_funnel_probe(tmp_path: Path):
+    drain_mod = _load_script("hermes-migrate-drain")
+    # 6b2ac615: final-cutover mode MUST NOT ignore gateway/xai/signal/s1 daemons!
+    assert drain_mod._is_final_writer_cmd("/home/djbclark/.local/bin/hermes gateway run") is True
+    assert drain_mod._is_final_writer_cmd("python3 /opt/xai_oauth_bridge.py") is True
+    assert drain_mod._is_final_writer_cmd("python3 /home/djbclark/ops/site-public-djbclark/bin/s1_hermes.py sink") is True
+    assert drain_mod._is_final_writer_cmd("hermes --run-module cron.scripts.memory_journal_consumer") is True
+
+    h = tmp_path / ".hermes"
+    h.mkdir()
+    paseo_cfg = tmp_path / "paseo.json"
+    paseo_cfg.write_text(json.dumps({"agents": {"providers": {}}}))
+    # Final cutover rejects Paseo Hermes provider lacking explicit enabled=false!
+    with mock.patch.object(drain_mod, "check_launchd_final_stopped", return_value=([], None)), \
+         mock.patch.object(drain_mod, "check_ports_closed", return_value=([], None)):
+        rc = drain_mod.main([
+            "--mode", "final-cutover", "--hermes-home", str(h), "--paseo-config", str(paseo_cfg), "--skip-process-check",
+        ])
+        assert rc == 1
+
+    # Probe error in final-cutover returns exit 2 (hold)!
+    paseo_cfg.write_text(json.dumps({"agents": {"providers": {"hermes": {"enabled": False}}}}))
+    with mock.patch.object(drain_mod, "check_launchd_final_stopped", return_value=([], "launchctl failed")):
+        rc = drain_mod.main([
+            "--mode", "final-cutover", "--hermes-home", str(h), "--paseo-config", str(paseo_cfg), "--skip-process-check",
+        ])
+        assert rc == 2
+
+    # site383-funnel: bin/funnel_probe.sh fails closed (exit 2) on unknown label or missing inventory host!
+    funnel = BIN_DIR / "funnel_probe.sh"
+    assert funnel.is_file() and os.access(funnel, os.X_OK)
+    r_unk = subprocess.run([str(funnel), "no-such-label"], capture_output=True, text=True, timeout=10, check=False)
+    assert r_unk.returncode == 2
+    env = dict(os.environ, FUNNEL_INVENTORY_FILE=str(tmp_path / "missing.yml"), FUNNEL_PROBE_SKIP_INTERNET_CHECK="1")
+    env.pop("HERMES_MCP_HOST", None)
+    r_miss = subprocess.run([str(funnel), "hermes-mcp"], env=env, capture_output=True, text=True, timeout=10, check=False)
+    assert r_miss.returncode == 2
+    # Verify watchdogd funnel.toml.j2 uses watchdogd_is_mac_funnel_host (independent of site_hermes_host!)
+    tmpl = (REPO_ROOT / "roles" / "watchdogd" / "templates" / "watchdogd.d" / "funnel.toml.j2").read_text(encoding="utf-8")
+    assert "watchdogd_is_mac_funnel_host" in tmpl
+    assert '"saner-mcp", "claude-mcp"' in tmpl
+
 
 def test_baseline_compare_only_non_vacuous():
     mod = _load_script("hermes-migrate-baseline")

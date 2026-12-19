@@ -1,0 +1,163 @@
+"""Boundary, identity, and fail-closed stream tests for S1 Hermes remote export/ingest."""
+from __future__ import annotations
+
+import json
+import sqlite3
+import sys
+from pathlib import Path
+
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO_ROOT / "bin"))
+
+import s1_evidence  # noqa: E402
+import s1_hermes  # noqa: E402
+
+
+def _make_hermes_state_db(path: Path, rows: list[tuple[int, str, str, str, float]]) -> None:
+    con = sqlite3.connect(path)
+    cols = ", ".join(
+        [
+            "id INTEGER PRIMARY KEY",
+            "session_id TEXT",
+            "role TEXT",
+            "content TEXT",
+            "tool_call_id TEXT",
+            "tool_calls TEXT",
+            "tool_name TEXT",
+            "timestamp REAL",
+            "token_count INTEGER",
+            "finish_reason TEXT",
+            "reasoning TEXT",
+            "reasoning_content TEXT",
+            "reasoning_details TEXT",
+            "codex_reasoning_items TEXT",
+            "codex_message_items TEXT",
+            "platform_message_id TEXT",
+            "api_content TEXT",
+            "observed INTEGER DEFAULT 0",
+            "active INTEGER DEFAULT 1",
+        ]
+    )
+    con.execute(f"CREATE TABLE messages ({cols})")
+    for rid, sid, role, content, ts in rows:
+        con.execute(
+            "INSERT INTO messages (id, session_id, role, content, timestamp) VALUES (?, ?, ?, ?, ?)",
+            (rid, sid, role, content, ts),
+        )
+    con.commit()
+    con.close()
+
+
+def test_s1_remote_preserves_legacy_uri_replays_boundary_and_ingests_once(tmp_path: Path):
+    """site383-s1-identity items 1-5:
+    - Preserves literal logical source_uri file:///Users/djbclark/.hermes/state.db
+    - Resumes from committed locator messages:296825
+    - Replay of ID 296825 -> created=False, exact same raw hash (no SourceMutated)
+    - Ingests post-cutover ID 296826 exactly once and advances the SAME checkpoint
+    - Zero second producer='hermes' checkpoint/source_uri and zero duplicate corpus.
+    """
+    bigmac_db = tmp_path / "bigmac-state.db"
+    vps_db = tmp_path / "vps-state.db"
+    _make_hermes_state_db(
+        bigmac_db,
+        [
+            (296824, "sess-1", "user", "before cutover", 1766000000.0),
+            (296825, "sess-1", "assistant", "exact cutover boundary", 1766000010.0),
+        ],
+    )
+    _make_hermes_state_db(
+        vps_db,
+        [
+            (296824, "sess-1", "user", "before cutover", 1766000000.0),
+            (296825, "sess-1", "assistant", "exact cutover boundary", 1766000010.0),
+            (296826, "sess-2", "user", "first post-cutover vps message", 1766000100.0),
+        ],
+    )
+
+    store = s1_evidence.EvidenceStore(db_path=tmp_path / "s1.sqlite3", cas_root=tmp_path / "cas")
+    try:
+        # 1. Seed initial bigmac ingest under literal LEGACY_SOURCE_URI
+        r0 = s1_hermes.sink(store, bigmac_db, source_uri=s1_hermes.LEGACY_SOURCE_URI)
+        assert r0["created"] == 2 and r0["to_id"] == 296825
+        cp0 = store.checkpoint(s1_hermes.PRODUCER, s1_hermes.LEGACY_SOURCE_URI)
+        assert cp0 is not None and cp0["committed_locator"] == "messages:296825"
+
+        # Record canonical hash of boundary row 296825
+        row_before = store.db.execute(
+            "SELECT raw_sha256 FROM event WHERE producer=? AND source_uri=? AND source_locator=?",
+            (s1_hermes.PRODUCER, s1_hermes.LEGACY_SOURCE_URI, "messages:296825"),
+        ).fetchone()
+        assert row_before is not None
+
+        # 2. Export from vps_db INCLUDING boundary 296825 and post-cutover 296826
+        stream = s1_hermes.export_rows(vps_db, after_id=296825, include_boundary=True)
+        r1 = s1_hermes.sink_stream(store, stream, source_uri=s1_hermes.LEGACY_SOURCE_URI)
+        assert r1["read"] == 2
+        # Boundary 296825 replayed with created=False; 296826 created=True!
+        assert r1["created"] == 1
+        assert r1["skipped"] == 0
+        assert r1["from_id"] == 296825 and r1["to_id"] == 296826
+
+        # Same raw hash on 296825
+        row_after = store.db.execute(
+            "SELECT raw_sha256 FROM event WHERE producer=? AND source_uri=? AND source_locator=?",
+            (s1_hermes.PRODUCER, s1_hermes.LEGACY_SOURCE_URI, "messages:296825"),
+        ).fetchone()
+        assert row_after["raw_sha256"] == row_before["raw_sha256"]
+
+        # Exact-once: only ONE producer='hermes' checkpoint & URI, and exactly 3 total events (no duplicates!)
+        cps = store.db.execute("SELECT source_uri, committed_locator FROM ingest_checkpoint WHERE producer=?", (s1_hermes.PRODUCER,)).fetchall()
+        assert len(cps) == 1
+        assert cps[0]["source_uri"] == s1_hermes.LEGACY_SOURCE_URI
+        assert cps[0]["committed_locator"] == "messages:296826"
+
+        uris = store.db.execute("SELECT DISTINCT source_uri FROM event WHERE producer=?", (s1_hermes.PRODUCER,)).fetchall()
+        assert [u["source_uri"] for u in uris] == [s1_hermes.LEGACY_SOURCE_URI]
+        total = store.db.execute("SELECT COUNT(*) FROM event WHERE producer=?", (s1_hermes.PRODUCER,)).fetchone()[0]
+        assert total == 3
+    finally:
+        store.close()
+
+
+def test_s1_remote_fails_closed_on_truncated_or_corrupted_stream(tmp_path: Path):
+    """site383-s1-identity item 6: failed/truncated/invalid stream preserves checkpoint unchanged."""
+    vps_db = tmp_path / "vps-state.db"
+    _make_hermes_state_db(
+        vps_db,
+        [
+            (296825, "sess-1", "assistant", "boundary", 1766000010.0),
+            (296826, "sess-2", "user", "new row", 1766000100.0),
+        ],
+    )
+    store = s1_evidence.EvidenceStore(db_path=tmp_path / "s1.sqlite3", cas_root=tmp_path / "cas")
+    try:
+        # Seed checkpoint at 296825
+        stream0 = s1_hermes.export_rows(vps_db, after_id=0, limit=1)
+        s1_hermes.sink_stream(store, stream0, source_uri=s1_hermes.LEGACY_SOURCE_URI)
+        assert store.checkpoint(s1_hermes.PRODUCER, s1_hermes.LEGACY_SOURCE_URI)["committed_locator"] == "messages:296825"
+
+        full_stream = s1_hermes.export_rows(vps_db, after_id=296825)
+        # 1. Truncated stream (missing end trailer) -> raises & leaves checkpoint at 296825
+        with pytest.raises(s1_hermes.StreamProtocolError, match="truncated"):
+            s1_hermes.sink_stream(store, full_stream[:-1], source_uri=s1_hermes.LEGACY_SOURCE_URI)
+        assert store.checkpoint(s1_hermes.PRODUCER, s1_hermes.LEGACY_SOURCE_URI)["committed_locator"] == "messages:296825"
+
+        # 2. Tampered digest -> raises & leaves checkpoint at 296825
+        bad_trailer = json.loads(full_stream[-1])
+        bad_trailer["sha256"] = "0" * 64
+        with pytest.raises(s1_hermes.StreamProtocolError, match="sha256"):
+            s1_hermes.sink_stream(store, [*full_stream[:-1], json.dumps(bad_trailer)], source_uri=s1_hermes.LEGACY_SOURCE_URI)
+        assert store.checkpoint(s1_hermes.PRODUCER, s1_hermes.LEGACY_SOURCE_URI)["committed_locator"] == "messages:296825"
+
+        # 3. Invalid JSON -> raises & leaves checkpoint at 296825
+        with pytest.raises(s1_hermes.StreamProtocolError, match="invalid JSON"):
+            s1_hermes.sink_stream(store, ["{not-json"], source_uri=s1_hermes.LEGACY_SOURCE_URI)
+        assert store.checkpoint(s1_hermes.PRODUCER, s1_hermes.LEGACY_SOURCE_URI)["committed_locator"] == "messages:296825"
+
+        # Zero post-cutover events committed by any failed stream!
+        total = store.db.execute("SELECT COUNT(*) FROM event WHERE producer=?", (s1_hermes.PRODUCER,)).fetchone()[0]
+        assert total == 1
+    finally:
+        store.close()
