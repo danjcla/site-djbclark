@@ -7,6 +7,9 @@ name: moved-tests
 on:
   push:
     paths:
+      - "tests/test_bg_fleet_offload.py"
+      - "bin/bg-fleet-offload"
+      - "bin/bgrun"
       - "tests/test_barnowl_skill.py"
       - "tests/test_bigteam_prune.py"
       - "tests/test_change_hermes_*.py"
@@ -66,3 +69,15 @@ jobs:
         run: >-
           PYTHONPATH=. uv run --python 3.14 --with pytest --with pyyaml --with jinja2
           pytest -q tests/test_hermes_m6_schedules.py
+      - name: Check out the ADE fleet test dependency
+        uses: actions/checkout@v7
+        with:
+          repository: frdminc/djbclark-ade
+          ref: 2fcd0bee1a9e0f585a20caaa29f0692dcef58aa6
+          path: .ci-ade
+          persist-credentials: false
+      - name: Verify fleet offload placement
+        env:
+          ADE_FLEET_ADE_BIN: ${{ github.workspace }}/.ci-ade/bin
+        run: >-
+          PYTHONPATH=. uv run --python 3.14 --with pytest pytest -q tests/test_bg_fleet_offload.py

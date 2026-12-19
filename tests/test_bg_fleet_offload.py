@@ -14,7 +14,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 BIN_DIR = REPO_ROOT / "bin"
 BG_FLEET_OFFLOAD = BIN_DIR / "bg-fleet-offload"
 BGRUN = BIN_DIR / "bgrun"
-ADE_BIN = Path.home() / "src" / "djbclark-ade" / "bin"
+ADE_BIN = Path(os.environ.get("ADE_FLEET_ADE_BIN", Path.home() / "src" / "djbclark-ade" / "bin"))
 ADE_FLEET_EXEC = ADE_BIN / "ade-fleet-exec"
 
 
@@ -52,7 +52,12 @@ def _write_fleet_fixture(
     vps_admit: bool = True,
     local_admit: bool = True,
     build_os: str = "same",
+    bigmac_memory_preferred: bool | None = None,
+    bigmac_admit: bool | None = None,
 ) -> dict[str, str]:
+    memory_preference = (
+        "" if bigmac_memory_preferred is None else f"memory_preferred = {str(bigmac_memory_preferred).lower()}"
+    )
     overlay = tmp_path / "fleet.toml"
     overlay.write_text(
         f"""schema_version = 1
@@ -64,6 +69,7 @@ default_build_os = "{build_os}"
 
 [[fleet.host]]
 name = "bigmac"
+{memory_preference}
 server_id = "srv_bigmac"
 ssh_alias = "bigmac"
 os = "macos"
@@ -121,12 +127,13 @@ capabilities = ["linux", "gradle"]
                 "host": "bigmac",
                 "ts_epoch": now,
                 "profile": "interactive" if interactive_host == "bigmac" else "headless",
-                "admit_builds_ok": local_admit,
+                "admit_builds_ok": local_admit if bigmac_admit is None else bigmac_admit,
                 "on_ac_power": True,
                 "battery_pct": 100,
                 "cores": 10,
                 "load1": 2.0,
                 "mem_free_mb": 32000,
+                "mem_avail_mb": 32000,
                 "mem_total_mb": 65536,
             },
             "mac": {
@@ -139,6 +146,7 @@ capabilities = ["linux", "gradle"]
                 "cores": 10,
                 "load1": 1.0,
                 "mem_free_mb": 8000,
+                "mem_avail_mb": 8000,
                 "mem_total_mb": 16384,
             },
             "vps-hub": {
@@ -149,6 +157,7 @@ capabilities = ["linux", "gradle"]
                 "cores": 8,
                 "load1": 0.5,
                 "mem_free_mb": 20000,
+                "mem_avail_mb": 20000,
                 "mem_total_mb": 32768,
             },
         }
@@ -268,6 +277,92 @@ def test_non_interactive_cool_host_stays_local(tmp_path: Path) -> None:
     r = subprocess.run([str(BG_FLEET_OFFLOAD), "--", "pytest", "-q"], cwd=repo, env=env, capture_output=True, text=True, check=False)
     assert r.returncode == 69
     assert not log.exists()
+
+
+@pytest.mark.parametrize(
+    ("command", "repo_config", "expected_host"),
+    [
+        (["gradle", "assemble"], None, "bigmac"),
+        (["ruff", "check"], 'heavy_commands = ["ruff check"]', "bigmac"),
+        (["ruff", "check"], 'memory_class = "heavy"', "bigmac"),
+        (["ruff", "check"], None, None),
+        (["tart", "run", "fixture"], None, None),
+    ],
+)
+def test_memory_routing_from_cool_headless_host(tmp_path, command, repo_config, expected_host) -> None:
+    repo = _init_repo(tmp_path / "repo")
+    if repo_config is not None:
+        (repo / ".ade").mkdir()
+        (repo / ".ade/fleet.toml").write_text(f"schema = 1\n{repo_config}\n", encoding="utf-8")
+    env = _write_fleet_fixture(tmp_path, local_host="vps-hub", build_os="any", bigmac_memory_preferred=True)
+    ssh, log = _write_fake_ssh(tmp_path)
+    env["BG_FLEET_SSH_CMD"] = str(ssh)
+
+    r = subprocess.run([str(BG_FLEET_OFFLOAD), "--", *command], cwd=repo, env=env, capture_output=True, text=True)
+
+    if expected_host is None:
+        assert r.returncode == 69, r.stderr
+        assert not log.exists()
+    else:
+        assert r.returncode == 0, r.stderr
+        assert json.loads(log.read_text())["host"] == expected_host
+
+
+@pytest.mark.parametrize(
+    ("preferred", "admitted", "stale", "expected_host"),
+    [
+        (True, True, False, "bigmac"),
+        (False, True, False, "mac"),
+        (True, False, False, "mac"),
+        (True, True, True, "mac"),
+    ],
+)
+def test_heavy_build_ranks_only_admitted_fresh_hosts(tmp_path, preferred, admitted, stale, expected_host) -> None:
+    repo = _init_repo(tmp_path / "repo")
+    env = _write_fleet_fixture(tmp_path, local_host="vps-hub", vps_admit=False,
+                               bigmac_memory_preferred=preferred, bigmac_admit=admitted)
+    coord = json.loads(Path(env["ADE_COORD_CONFIG"]).read_text())
+    beacons_path = Path(coord["state_dir"]) / "fleet_beacons.json"
+    beacons = json.loads(beacons_path.read_text())
+    bigmac = beacons["beacons"]["bigmac"]
+    bigmac.update(slice_mem_max_mb=4096, slice_non_reclaimable_mb=3072)
+    if stale:
+        bigmac["ts_epoch"] = 0
+    beacons_path.write_text(json.dumps(beacons), encoding="utf-8")
+    ssh, log = _write_fake_ssh(tmp_path)
+    env["BG_FLEET_SSH_CMD"] = str(ssh)
+
+    r = subprocess.run([str(BG_FLEET_OFFLOAD), "--", "gradle", "assemble"], cwd=repo, env=env,
+                       capture_output=True, text=True)
+
+    assert r.returncode == 0, r.stderr
+    assert json.loads(log.read_text())["host"] == expected_host
+
+
+def test_heavy_build_stays_on_preferred_local_host(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path / "repo")
+    env = _write_fleet_fixture(tmp_path, bigmac_memory_preferred=True)
+    ssh, log = _write_fake_ssh(tmp_path)
+    env["BG_FLEET_SSH_CMD"] = str(ssh)
+
+    r = subprocess.run([str(BG_FLEET_OFFLOAD), "--", "gradle", "assemble"], cwd=repo, env=env,
+                       capture_output=True, text=True)
+
+    assert r.returncode == 69, r.stderr
+    assert not log.exists()
+
+
+def test_heavy_build_tries_preferred_remote_then_ranked_local(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path / "repo")
+    env = _write_fleet_fixture(tmp_path, local_host="vps-hub", bigmac_memory_preferred=True)
+    ssh, log = _write_fake_ssh(tmp_path, exit_code=75)
+    env["BG_FLEET_SSH_CMD"] = str(ssh)
+
+    r = subprocess.run([str(BG_FLEET_OFFLOAD), "--", "gradle", "assemble"], cwd=repo, env=env,
+                       capture_output=True, text=True)
+
+    assert r.returncode == 69, r.stderr
+    assert json.loads(log.read_text())["host"] == "bigmac"
 
 
 def test_secret_and_escaping_symlink_refused_before_ssh(tmp_path: Path) -> None:

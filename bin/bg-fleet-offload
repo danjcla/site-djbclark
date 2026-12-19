@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""bg-fleet-offload — offload eligible local builds/tests away from the interactive Mac.
+"""bg-fleet-offload — route eligible builds and tests across the fleet.
 
 Implements docs/fleet-load-distribution.md §VI.A–C (Phase 1B-4):
 - Exit 69: do not offload; caller (bgrun) falls through seamlessly to local execution.
@@ -19,6 +19,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -362,17 +363,20 @@ def _select_candidate_hosts(
     required_caps: set[str],
     pinned_host: str | None,
     now: float,
+    memory_sort_key: Callable[[dict[str, Any], dict[str, Any]], tuple[bool, float]] | None = None,
 ) -> tuple[list[Any], dict[str, str]]:
     interactive_host = str(snap.get("interactive_host") or "")
     beacons = snap.get("beacons") or {}
     stale_s = float(cfg.beacon_stale_seconds)
     skew_s = float(cfg.beacon_future_skew_seconds)
 
-    candidates: list[tuple[float, Any]] = []
+    candidates: list[Any] = []
     rejected: dict[str, str] = {}
+    avoid_interactive = not pinned_host and memory_sort_key is None
 
     for h in cfg.hosts:
-        if h.name == local_host:
+        is_local = h.name == local_host
+        if is_local and (memory_sort_key is None or pinned_host):
             rejected[h.name] = "local_host"
             continue
         if pinned_host and h.name != pinned_host:
@@ -380,13 +384,13 @@ def _select_candidate_hosts(
         if not h.eligible_builds:
             rejected[h.name] = "not_eligible_builds"
             continue
-        if not h.ssh_alias:
+        if not is_local and not h.ssh_alias:
             rejected[h.name] = "missing_ssh_alias"
             continue
-        if not h.allow_private_repos:
+        if not is_local and not h.allow_private_repos:
             rejected[h.name] = "private_repo_disallowed"
             continue
-        if not pinned_host and h.name == interactive_host:
+        if avoid_interactive and h.name == interactive_host:
             rejected[h.name] = "interactive_host"
             continue
         if required_os in ("macos", "linux") and h.os != required_os:
@@ -402,7 +406,7 @@ def _select_candidate_hosts(
             rejected[h.name] = "stale_or_missing_beacon"
             continue
         assert isinstance(b, dict)
-        if not pinned_host and b.get("profile") == "interactive":
+        if avoid_interactive and b.get("profile") == "interactive":
             rejected[h.name] = "beacon_profile_interactive"
             continue
         if b.get("admit_builds_ok") is not True:
@@ -418,10 +422,13 @@ def _select_candidate_hosts(
                     rejected[h.name] = f"low_battery({bpct}%)"
                     continue
 
-        candidates.append((_host_build_score(h, b, local_os), h))
+        candidates.append(h)
 
-    candidates.sort(key=lambda pair: (-pair[0], pair[1].name))
-    return [h for _, h in candidates], rejected
+    if memory_sort_key is None:
+        candidates.sort(key=lambda h: (-_host_build_score(h, beacons[h.name], local_os), h.name))
+    else:
+        candidates.sort(key=lambda h: (*memory_sort_key(h.to_dict(), beacons[h.name]), h.name))
+    return candidates, rejected
 
 
 def _should_trigger_offload(
@@ -747,9 +754,6 @@ def run_offload(argv: list[str], *, cwd: Path | None = None) -> int:
         or (os.environ.get("LW_HOST_NAME") or "").strip()
         or cfg.detect_local_host()
     )
-    if not _should_trigger_offload(local_host, snap, pinned_host):
-        return EX_NO_OFFLOAD
-
     work_cwd = (cwd or Path.cwd()).resolve()
     top_r = _git(work_cwd, ["rev-parse", "--show-toplevel"])
     if top_r.returncode != 0 or not top_r.stdout.strip():
@@ -777,6 +781,16 @@ def run_offload(argv: list[str], *, cwd: Path | None = None) -> int:
         if local_only_pats and any(_matches_any_glob(p, local_only_pats) for p in ref_paths):
             return EX_NO_OFFLOAD
 
+    # Installations with an older ADE keep using the normal offload policy.
+    classify_memory = getattr(ade_fleet_exec, "classify_command_memory", None)
+    heavy_sort_key = getattr(ade_fleet_router, "heavy_host_sort_key", None)
+    memory_sort_key = None
+    if callable(classify_memory) and callable(heavy_sort_key):
+        if classify_memory(argv, repo_cfg or {}, cfg.heavy_commands) == "heavy":
+            memory_sort_key = heavy_sort_key
+    if memory_sort_key is None and not _should_trigger_offload(local_host, snap, pinned_host):
+        return EX_NO_OFFLOAD
+
     local_os = _local_os_name()
     required_os = _determine_required_os(argv, repo_cfg, cfg.default_build_os, local_os, ref_paths)
     required_caps = set((repo_cfg or {}).get("required_capabilities") or ())
@@ -791,10 +805,13 @@ def run_offload(argv: list[str], *, cwd: Path | None = None) -> int:
         required_caps=required_caps,
         pinned_host=pinned_host,
         now=now,
+        memory_sort_key=memory_sort_key,
     )
     if not candidates:
         if pinned_host:
             _note(f"pinned host {pinned_host!r} ineligible ({rejected.get(pinned_host, 'not_found')}); running locally")
+        return EX_NO_OFFLOAD
+    if candidates[0].name == local_host:
         return EX_NO_OFFLOAD
 
     max_file_bytes = ade_fleet_exec.DEFAULT_MAX_FILE_BYTES
@@ -826,6 +843,8 @@ def run_offload(argv: list[str], *, cwd: Path | None = None) -> int:
     queue = list(candidates)
     while queue:
         target = queue.pop(0)
+        if target.name == local_host:
+            return EX_NO_OFFLOAD
         if target.name in tried:
             continue
         tried.add(target.name)
