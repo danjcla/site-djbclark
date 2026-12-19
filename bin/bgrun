@@ -1835,7 +1835,12 @@ bg_launch_watch() {
       BGRUN_REEXEC=1 BGRUN_WATCH_INTERNAL=1 \
         setsid -- sh -c 'trap "" PIPE; printf "ok\n" >&3 2>/dev/null || :; exec 3>&- 2>/dev/null || :; trap - PIPE; exec "$@"' _ "${wcmd[@]}" &
     ) || rc=$?
-    if [ "$ok" = ok ] || [ "$rc" -gt 128 ] || { [ "$rc" -eq 1 ] && [ $((SECONDS - t_read)) -ge 2 ]; }; then
+    if [ "$ok" = ok ]; then
+      return 0
+    elif [ "$rc" -gt 128 ] || { [ "${BASH_VERSINFO[0]:-4}" -lt 4 ] && [ "$rc" -eq 1 ] && [ $((SECONDS - t_read)) -ge 2 ]; }; then
+      if [ "$bg_dl_on" = 1 ]; then
+        printf '%s bg: watcher: setsid handshake timed out after 2s for pid %s; continuing without a second watcher\n' "$(gdate -Is)" "$pid" >> "$HOME/.local/state/bg/deadline.log" 2>/dev/null || true
+      fi
       return 0
     fi
   fi
@@ -1851,7 +1856,12 @@ bg_launch_watch() {
         perl -MPOSIX -e '$SIG{PIPE} = "IGNORE"; my $s = POSIX::setsid(); if (!defined($s) || $s < 0) { my $p = fork(); defined($p) or exit 1; exit 0 if $p; $s = POSIX::setsid(); (defined($s) && $s >= 0) or exit 1; } if (open(my $ack, ">&=", 3)) { print $ack "ok\n"; close $ack; } $SIG{PIPE} = "DEFAULT"; exec { $ARGV[0] } @ARGV or exit 1;' -- \
         "${wcmd[@]}" &
     ) || rc=$?
-    if [ "$ok" = ok ] || [ "$rc" -gt 128 ] || { [ "$rc" -eq 1 ] && [ $((SECONDS - t_read)) -ge 2 ]; }; then
+    if [ "$ok" = ok ]; then
+      return 0
+    elif [ "$rc" -gt 128 ] || { [ "${BASH_VERSINFO[0]:-4}" -lt 4 ] && [ "$rc" -eq 1 ] && [ $((SECONDS - t_read)) -ge 2 ]; }; then
+      if [ "$bg_dl_on" = 1 ]; then
+        printf '%s bg: watcher: perl handshake timed out after 2s for pid %s; continuing without a second watcher\n' "$(gdate -Is)" "$pid" >> "$HOME/.local/state/bg/deadline.log" 2>/dev/null || true
+      fi
       return 0
     fi
   fi

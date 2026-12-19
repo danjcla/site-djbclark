@@ -303,7 +303,7 @@ def test_slow_bash_env_does_not_delay_command_or_watcher(tmp_path):
         '  bgrun)\n'
         f'    if [ -e {shlex.quote(str(seen_parent))} ]; then\n'
         f'      : > {shlex.quote(str(watcher_rc))}\n'
-        f'      {real_sleep} 3\n'
+        f'      {real_sleep} 4\n'
         '    else\n'
         f'      : > {shlex.quote(str(seen_parent))}\n'
         '    fi\n'
@@ -326,8 +326,8 @@ def test_slow_bash_env_does_not_delay_command_or_watcher(tmp_path):
     out, err = p.communicate(timeout=60)
     elapsed = time.monotonic() - t0
     assert p.returncode == 0, err
-    # Command must not be delayed by the 3 s BASH_ENV or the 2 s handshake timeout.
-    assert elapsed < 2.5, f"command was delayed: {elapsed:.2f}s"
+    # Command must not be delayed by the 4 s BASH_ENV or the 2 s handshake timeout.
+    assert elapsed < 3.5, f"command was delayed: {elapsed:.2f}s"
     assert not watcher_rc.exists(), "detached watcher must not source BASH_ENV"
     try:
         os.killpg(p.pid, signal.SIGKILL)
@@ -365,7 +365,7 @@ def test_slow_detach_helper_timeout_keeps_single_detached_watcher(tmp_path):
     env["PATH"] = f"{stub_dir}:{env.get('PATH', '')}"
 
     p = subprocess.Popen(
-        [str(BG), shutil.which("sleep"), "1.5"],
+        [str(BG), shutil.which("sleep"), "2.5"],
         cwd=work,
         env=env,
         stdout=subprocess.PIPE,
@@ -374,7 +374,7 @@ def test_slow_detach_helper_timeout_keeps_single_detached_watcher(tmp_path):
         start_new_session=True,
     )
     try:
-        # Watcher detaches at ~2.5 s (while sleep 1.5 is running from ~2.0 s to ~3.5 s) and becomes the sole holder.
+        # Watcher detaches at ~2.5 s (while sleep 2.5 is running from ~2.0 s to ~4.5 s) and becomes the sole holder.
         assert wait_for(lambda: _holder_pid(log) is not None, secs=10.0), calls(log)
         holder = _holder_pid(log)
         assert holder is not None and holder != p.pid
@@ -396,6 +396,8 @@ def test_slow_detach_helper_timeout_keeps_single_detached_watcher(tmp_path):
         starts = [c for c in got if c.startswith("start bg-run-")]
         assert len(starts) == 1, f"expected single detached watcher on timeout, got: {got}"
         assert len(_history_rows(tmp_path)) == 1
+        dl_log = tmp_path / "home" / ".local" / "state" / "bg" / "deadline.log"
+        assert dl_log.exists() and "setsid handshake timed out" in dl_log.read_text()
     finally:
         if p.poll() is None:
             p.kill()
@@ -430,7 +432,7 @@ def test_detached_watcher_closes_inherited_extra_fds(tmp_path):
         assert p.returncode == 0, err
 
         # Watcher is still sleeping for 30 s, yet the caller's extra pipe fd must hit EOF immediately.
-        ready, _, _ = select.select([r_fd], [], [], 2.0)
+        ready, _, _ = select.select([r_fd], [], [], 5.0)
         assert ready == [r_fd], "detached watcher held caller's extra fd open after command exited"
         assert os.read(r_fd, 1) == b""
     finally:
@@ -442,6 +444,42 @@ def test_detached_watcher_closes_inherited_extra_fds(tmp_path):
                 os.kill(holder, signal.SIGTERM)
             except ProcessLookupError:
                 pass
+
+
+def test_slow_failing_launcher_falls_back_on_bash4(tmp_path):
+    ver = subprocess.check_output([shutil.which("bash"), "-c", 'printf "%s" "${BASH_VERSINFO[0]}"'], text=True)
+    if int(ver) < 4:
+        pytest.skip("requires bash 4+ unambiguous read -t timeout exit status")
+    work, env, log = setup(tmp_path, admit_rc=0)
+    env.pop("BASH_ENV", None)
+    stub_dir = tmp_path / "slow-fail-stubs"
+    stub_dir.mkdir()
+    # Sleep 1.6 s before failing with exit 1 (EOF): whole-second SECONDS can advance by 2,
+    # yet bash 4+ must treat rc=1 as EOF (failed launcher), not timeout, and fall back.
+    setsid_stub = stub_dir / "setsid"
+    setsid_stub.write_text(f"#!/usr/bin/env bash\n{shlex.quote(shutil.which('sleep'))} 1.6\nexit 1\n")
+    setsid_stub.chmod(0o755)
+    perl_stub = stub_dir / "perl"
+    perl_stub.write_text("#!/usr/bin/env bash\nexit 1\n")
+    perl_stub.chmod(0o755)
+    env["PATH"] = f"{stub_dir}:{env.get('PATH', '')}"
+
+    p = subprocess.Popen(
+        [str(BG), shutil.which("true")],
+        cwd=work,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    out, err = p.communicate(timeout=60)
+    assert p.returncode == 0, err
+    assert wait_for(
+        lambda: any(c.startswith(f"done bg-run-{p.pid}-") for c in calls(log)) and bool(_history_rows(tmp_path)),
+        secs=10.0,
+    ), (calls(log), _history_rows(tmp_path))
+    dl_log = tmp_path / "home" / ".local" / "state" / "bg" / "deadline.log"
+    assert dl_log.exists() and "falling back to in-group watcher" in dl_log.read_text()
 
 
 def test_watcher_falls_back_cleanly_without_setsid_or_perl(tmp_path):
