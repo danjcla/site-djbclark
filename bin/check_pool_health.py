@@ -1,45 +1,30 @@
 #!/usr/bin/env python3
-"""Pool health: alert when a ClinePass or OpenCode account stops working.
+"""Report pool setup and quota visibility gaps on a Paseo host.
 
-A fleet-watch checks.d drop-in (djbclark, 2026-12-01: "alert me if any of the clinepass or opencode
-accounts stops working; I think I need to / will need to update debit cards on some of them"; widened the
-same day to every provider aiuse reports, since any of them can be a lapsed card). No model, stdlib only,
-~1 s (aiuse serves a cache).
+Run as a fleet-watch checks.d drop-in. Compare the local Paseo provider catalog
+and cached aiuse routing report. Expected and previously measured pools remain
+visible when they disappear. Alert once per incident, including on the first run,
+and re-arm on recovery. A published quota reset and a low advisory floor are
+normal consumption states. Catalog readiness alone does not prove account login.
 
-WHY IT IS STATEFUL. `aiuse` reports "exhausted" for two very different things: a quota you have spent
-and will get back (it carries `available_at`), and an account that has stopped working (it carries no
-reset time at all) — the second is what a lapsed card looks like. Alerting on every broken pool would
-therefore page forever about the one account that is already known-broken, which is how a check trains
-its reader to ignore it. So this script keeps the last-seen verdict per pool and reports a pool **only
-when it transitions into a card-shaped failure**, once, then stays quiet until it recovers.
+Use --expect-provider ID and --expect-pool PROVIDER[/ACCOUNT[/POOL_ID]] for
+required providers or accounts that might never have appeared. Options repeat.
+Use --check-only to read and report without writing state or sending alerts.
 
-Card-shaped means any of:
-  * a pool that is not usable and has NO `available_at` (no reset time: not a spent quota);
-  * an unavailable pool whose reason mentions auth/payment/credit/billing;
-  * a pool that was seen working last run and is now absent from the report entirely;
-  * every account of a watched provider falling broken at once (its whole subscription went).
-
-HOW IT ALERTS. It cannot use fleet-watch's own "failed N times in a row" rule: a degradation is a
-*transition*, so the check would fail once and be healthy afterwards, never reaching the default
-three-consecutive threshold. So it sends its own `hermes-ping` on a transition and exits 0. The one
-thing it does hand to the runner is a persistent inability to read aiuse: that exits 2 every pass and
-therefore does alert through the normal path after three passes, which is the right shape for "the tool
-we depend on is broken".
-
-Usage:
-  check_pool_health.py [--state FILE] [--json] [--reset-state]
-
-Exit codes: 0 healthy, a transition already reported, or nothing watched changed; 2 could not read
-aiuse at all.
+Exit 0 means the sources were read and any notification was sent. Exit 2 lets
+fleet-watch report repeated source failures or retry failed alerts.
 """
+
 from __future__ import annotations
 
 import argparse
 import json
 import os
+import socket
 import subprocess
 import sys
 import time
+from pathlib import Path
 
 # Every provider aiuse reports is watched (widened 2026-12-01 at djbclark's word). Pools whose account
 # is not a card at all are still watched — a vanished pool is worth knowing about either way.
@@ -47,8 +32,19 @@ IGNORE_PROVIDERS: tuple[str, ...] = ()
 AIUSE_TIMEOUT = 45
 STATE_DEFAULT = os.path.expanduser("~/.local/state/fleet-watch/pool-health.json")
 
-AUTH_HINTS = ("auth", "unauthor", "forbidden", "payment", "credit", "billing", "card", "subscription",
-              "invalid", "revoked", "expired")
+AUTH_HINTS = (
+    "auth",
+    "unauthor",
+    "forbidden",
+    "payment",
+    "credit",
+    "billing",
+    "card",
+    "subscription",
+    "invalid",
+    "revoked",
+    "expired",
+)
 
 
 def read_aiuse() -> dict:
@@ -56,37 +52,87 @@ def read_aiuse() -> dict:
     try:
         proc = subprocess.run(
             ["aiuse", "--available", "--json"],
-            capture_output=True, text=True, timeout=AIUSE_TIMEOUT, check=False,
+            capture_output=True,
+            text=True,
+            timeout=AIUSE_TIMEOUT,
+            check=False,
         )
     except FileNotFoundError:
         raise RuntimeError("aiuse not on PATH")
     except subprocess.TimeoutExpired:
         raise RuntimeError(f"aiuse timed out after {AIUSE_TIMEOUT}s")
-    if proc.returncode != 0:
-        first = (proc.stderr or proc.stdout or "").strip().splitlines()
-        raise RuntimeError(f"aiuse exit {proc.returncode}" + (f": {first[0][:120]}" if first else ""))
+    if proc.returncode not in (0, 3):
+        raise RuntimeError(f"aiuse exit {proc.returncode}")
     try:
-        return json.loads(proc.stdout)
+        report = json.loads(proc.stdout)
     except ValueError:
-        raise RuntimeError("aiuse output is not JSON")
+        raise RuntimeError("aiuse output is not JSON") from None
+    if not isinstance(report, dict) or not all(
+        isinstance(report.get(k), list) for k in ("available", "unavailable")
+    ):
+        raise RuntimeError("aiuse output has no routing lists")
+    return report
+
+
+def read_paseo() -> list[dict]:
+    try:
+        proc = subprocess.run(
+            ["paseo", "provider", "ls", "--json"],
+            capture_output=True,
+            text=True,
+            timeout=12,
+            check=True,
+        )
+        catalog = json.loads(proc.stdout)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        raise RuntimeError("cannot read the local Paseo provider catalog") from None
+    if not isinstance(catalog, list) or not all(
+        isinstance(row, dict) and isinstance(row.get("provider"), str)
+        for row in catalog
+    ):
+        raise RuntimeError("invalid Paseo provider catalog")
+    return catalog
+
+
+def provider_gaps(catalog: list[dict], expected: set[str]) -> dict[str, str]:
+    """Report required or enabled providers whose catalogs are not ready."""
+    by_id = {row["provider"]: row for row in catalog}
+    enabled = {
+        key for key, row in by_id.items() if row.get("enabled") in ("Enabled", True)
+    }
+    gaps = {}
+    for key in sorted(expected | enabled):
+        if key not in by_id:
+            gaps[key] = "missing from Paseo"
+        elif key not in enabled:
+            gaps[key] = "disabled in Paseo"
+        elif by_id[key].get("status") not in ("available", "ready"):
+            status = by_id[key].get("status")
+            gaps[key] = "Paseo reports " + {
+                "error": "an error",
+                "unavailable": "unavailable",
+                "loading": "loading",
+            }.get(status, "unknown status")
+    return gaps
 
 
 def pool_key(pool: dict) -> str:
     return f"{pool.get('provider')}/{pool.get('account')}/{pool.get('pool_id')}"
 
 
-def verdict(pool: dict) -> str:
-    """'usable', 'quota' (waiting on a published reset), or 'broken' (card-shaped).
-
-    A pool below its floor but WITH an `available_at` is a waiting state, not a payment
-    problem: codex's weekly quota sits at 3% against a 5% floor until 2026-12-06, and calling
-    that "broken" sends a human to hunt a card that is fine (Dann 12, 2026-12-02).
-    """
+def verdict(pool: dict, section: str) -> str:
     headroom = pool.get("headroom_percent")
     floor = pool.get("floor_percent")
-    above_floor = headroom is None or floor is None or headroom > floor
-    if pool.get("usable_now", True) and (headroom or 0) > 0 and above_floor:
-        return "usable"
+    if section == "excluded":
+        return "excluded"
+    if section == "available":
+        if pool.get("fresh") is False:
+            return "unknown"
+        return (
+            "low"
+            if headroom is not None and floor is not None and headroom <= floor
+            else "usable"
+        )
     # aiuse 5.9.0 / schema 1.9 publishes the publisher's own recovery class, which is better
     # than anything we can infer: reset = a published reset, top_up = money, operator = a
     # human decision, unknown = the collector could not tell. Prefer it when present.
@@ -102,14 +148,12 @@ def verdict(pool: dict) -> str:
         return "broken"
     if pool.get("available_at"):
         return "quota"
-    if not above_floor and pool.get("available_at") is None:
-        return "broken"
-    return "quota" if pool.get("available_at") else "broken"
+    return "quota" if pool.get("available_at") else "unknown"
 
 
 def survey(report: dict) -> dict[str, dict]:
     out: dict[str, dict] = {}
-    for section in ("available", "unavailable"):
+    for section in ("available", "unavailable", "excluded"):
         for pool in report.get(section) or []:
             if not isinstance(pool, dict):
                 continue
@@ -117,7 +161,7 @@ def survey(report: dict) -> dict[str, dict]:
                 "pool_id": pool.get("pool_id"),
                 "provider": pool.get("provider"),
                 "account": pool.get("account"),
-                "usable": verdict(pool),
+                "usable": verdict(pool, section),
                 "reason": pool.get("reason"),
                 "available_at": pool.get("available_at"),
                 "recovery": pool.get("recovery"),
@@ -127,8 +171,39 @@ def survey(report: dict) -> dict[str, dict]:
     return out
 
 
+def retain_missing(current: dict, previous: dict, expected: list[str]) -> None:
+    for key, row in previous.items():
+        if (
+            key not in current
+            and row["usable"] != "excluded"
+            and not row.get("expected_only")
+        ):
+            current[key] = {
+                **row,
+                "usable": "missing",
+                "headroom": None,
+                "available_at": None,
+                "reason": None,
+            }
+    for identity in expected:
+        parts = identity.split("/", 2)
+        if any(key.split("/", 2)[: len(parts)] == parts for key in current):
+            continue
+        provider, account, pool_id = (parts + [None] * 3)[:3]
+        current[identity] = {
+            "provider": provider,
+            "account": account,
+            "pool_id": pool_id,
+            "usable": "missing",
+            "headroom": None,
+            "available_at": None,
+            "reason": None,
+            "expected_only": True,
+        }
+
+
 def degradations(current: dict, previous: dict) -> list[tuple[str, str]]:
-    """Only transitions and whole-provider losses. 'quota' is never a degradation."""
+    """Alert on unhealthy transitions, including the first observation."""
     found: list[tuple[str, str]] = []
     watched = providers(current)
     for key, now in current.items():
@@ -140,24 +215,32 @@ def degradations(current: dict, previous: dict) -> list[tuple[str, str]]:
             if not now["available_at"]:
                 detail += ", no reset time"
             found.append((key, f"stopped working ({detail})"))
-    for provider in providers(current):
-        now_pools = [v for v in current.values() if v["provider"] == provider]
-        was_pools = [v for v in previous.values() if v.get("provider") == provider]
-        if was_pools and not now_pools:
-            found.append((provider, "vanished from the aiuse report entirely"))
+        elif now["usable"] == "missing" and was != "missing":
+            found.append((key, "missing from the aiuse report"))
+        elif now["usable"] == "unknown" and was != "unknown":
+            found.append((key, "no verified quota reading"))
     return found
 
 
 def providers(current: dict) -> list[str]:
     """Every provider in the report, minus the ignore list, sorted for stable output."""
-    return sorted({v["provider"] for v in current.values() if v["provider"]} - set(IGNORE_PROVIDERS))
+    return sorted(
+        {v["provider"] for v in current.values() if v["provider"]}
+        - set(IGNORE_PROVIDERS)
+    )
 
 
 def summary(current: dict) -> str:
     """One line: overall counts, the lowest usable headroom, then only the pools that are broken."""
-    every = [v for v in current.values() if v["provider"] in providers(current)]
+    every = [
+        v
+        for v in current.values()
+        if v["provider"] in providers(current) and v["usable"] != "excluded"
+    ]
     usable = [p for p in every if p["usable"] == "usable"]
-    lowest = min((p["headroom"] for p in usable if p["headroom"] is not None), default=None)
+    lowest = min(
+        (p["headroom"] for p in usable if p["headroom"] is not None), default=None
+    )
     line = f"{len(usable)}/{len(every)} pools usable"
     if lowest is not None:
         line += f" (lowest {lowest:.0f}%)"
@@ -168,16 +251,19 @@ def summary(current: dict) -> str:
         f"{p['provider']}/{p['account']}:{(p.get('pool_id') or '?').split(':')[-1]}"
         f"({p.get('reason') or 'no reason'}"
         f"{', ' + str(p['recovery']) if p.get('recovery') else ('' if p.get('available_at') else ', no reset')})"
-        for p in every if p["usable"] == "broken"
+        for p in every
+        if p["usable"] == "broken"
     )
     unknown = sorted(
         f"{p['provider']}/{p['account']}:{(p.get('pool_id') or '?').split(':')[-1]}"
-        for p in every if p["usable"] == "unknown"
+        for p in every
+        if p["usable"] in ("unknown", "missing")
     )
     waiting = sorted(
         f"{p['provider']}/{p['account']}:{(p.get('pool_id') or '?').split(':')[-1]}"
         f"(resets {str(p.get('available_at'))[:10]})"
-        for p in every if p["usable"] == "quota"
+        for p in every
+        if p["usable"] == "quota"
     )
     if waiting:
         line += "; waiting on a reset: " + ", ".join(waiting[:4])
@@ -199,7 +285,9 @@ def summary_by_provider(current: dict) -> str:
             parts.append(f"{provider}: none reported")
             continue
         usable = [p for p in pools if p["usable"] == "usable"]
-        lowest = min((p["headroom"] for p in usable if p["headroom"] is not None), default=None)
+        lowest = min(
+            (p["headroom"] for p in usable if p["headroom"] is not None), default=None
+        )
         note = f"{provider} {len(usable)}/{len(pools)} usable"
         if lowest is not None:
             note += f" (lowest {lowest:.0f}%)"
@@ -214,75 +302,129 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(add_help=True, description=__doc__.splitlines()[0])
     ap.add_argument("--state", default=STATE_DEFAULT)
     ap.add_argument("--json", action="store_true")
-    ap.add_argument("--reset-state", action="store_true", help="forget what was seen before")
+    ap.add_argument("--check-only", action="store_true")
+    ap.add_argument("--expect-provider", action="append", default=[], metavar="ID")
+    ap.add_argument(
+        "--expect-pool",
+        action="append",
+        default=[],
+        metavar="PROVIDER[/ACCOUNT[/POOL_ID]]",
+    )
+    ap.add_argument(
+        "--reset-state", action="store_true", help="forget what was seen before"
+    )
     args = ap.parse_args(argv)
 
-    previous: dict = {}
+    state: dict = {}
     if not args.reset_state:
         try:
             with open(args.state, encoding="utf-8") as fh:
-                previous = (json.load(fh) or {}).get("pools") or {}
+                loaded = json.load(fh)
+                state = loaded if isinstance(loaded, dict) else {}
         except (OSError, ValueError):
-            previous = {}
+            pass
 
+    previous = state.get("pools") or {}
+    prior_provider_gaps = state.get("provider_gaps") or {}
+    seen_providers = set(state.get("seen_providers") or [])
+    errors = []
+    current = previous
+    report = {}
+    found = []
+    gaps = prior_provider_gaps
     try:
         report = read_aiuse()
+        current = survey(report)
+        retain_missing(current, previous, args.expect_pool)
+        found = degradations(current, previous)
     except RuntimeError as exc:
-        print(f"pool-health: cannot read aiuse: {exc}")
-        return 2
-
-    current = survey(report)
-    baseline = not previous
-    found = [] if baseline else degradations(current, previous)
+        errors.append(str(exc))
+    try:
+        catalog = read_paseo()
+        seen_providers.update(
+            row["provider"]
+            for row in catalog
+            if row.get("enabled") in ("Enabled", True)
+        )
+        gaps = provider_gaps(catalog, seen_providers | set(args.expect_provider))
+        found.extend(
+            (f"paseo/{key}", why)
+            for key, why in gaps.items()
+            if prior_provider_gaps.get(key) != why
+        )
+    except RuntimeError as exc:
+        errors.append(str(exc))
     line = summary(current)
 
     payload = {
         "checked_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "aiuse_age_seconds": report.get("age_seconds"),
         "summary": line,
+        "pool_gaps": {
+            key: row["usable"]
+            for key, row in current.items()
+            if row["usable"] in ("broken", "missing", "unknown")
+        },
+        "provider_gaps": gaps,
+        "errors": errors,
         "degradations": [{"pool": k, "why": w} for k, w in found],
     }
-    if baseline:
-        payload["baseline"] = True
-        already_broken = sorted(
-            f"{v['provider']}/{v['account']}" for v in current.values() if v["usable"] == "broken"
-        )
-        payload["already_broken"] = already_broken
     if args.json:
         print(json.dumps(payload, indent=1))
     else:
         print(f"pool-health: {line}")
-        if baseline and payload.get("already_broken"):
-            print("pool-health: BASELINE — recording these as already broken, not alerting: "
-                  + ", ".join(payload["already_broken"][:8]))
         for key, why in found:
             print(f"pool-health: DEGRADED {key}: {why}")
+        for error in errors:
+            print(f"pool-health: {error}", file=sys.stderr)
+
+    if args.check_only:
+        return 2 if errors else 0
 
     # A degradation is a transition, so it is reported exactly once, here: fleet-watch's own
     # "failed N times in a row" rule would never fire for something that fails a single pass.
     # Re-arm by recovering and breaking again, which is the semantics wanted for "has this
     # account stopped working".
-    if found:
-        line_one = "; ".join(f"{k}: {w}" for k, w in found)[:400]
-        try:
-            subprocess.run(["hermes-ping", f"pool-health: {line_one}"],
-                           capture_output=True, text=True, timeout=30, check=False)
-        except (FileNotFoundError, subprocess.TimeoutExpired):
-            print("pool-health: cannot reach hermes-ping; degradation printed only", file=sys.stderr)
+    try:
+        for offset in range(0, len(found), 10):
+            line_one = "; ".join(
+                f"{key}: {why}" for key, why in found[offset : offset + 10]
+            )
+            subprocess.run(
+                ["hermes-ping", f"pool-health on {socket.gethostname()}: {line_one}"],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=True,
+            )
+    except (OSError, subprocess.SubprocessError):
+        print("pool-health: notification failed and will be retried", file=sys.stderr)
+        return 2
 
     try:
-        os.makedirs(os.path.dirname(args.state), exist_ok=True)
+        Path(args.state).parent.mkdir(parents=True, exist_ok=True)
         tmp = args.state + ".tmp"
         with open(tmp, "w", encoding="utf-8") as fh:
-            json.dump({"updated_at": payload["checked_at"], "pools": current}, fh, indent=1)
+            json.dump(
+                {
+                    "updated_at": payload["checked_at"],
+                    "pools": current,
+                    "provider_gaps": gaps,
+                    "seen_providers": sorted(seen_providers),
+                },
+                fh,
+                indent=1,
+            )
         os.replace(tmp, args.state)
     except OSError as exc:
-        print(f"pool-health: cannot write state {args.state}: {exc.strerror}", file=sys.stderr)
+        print(
+            f"pool-health: cannot write state {args.state}: {exc.strerror}",
+            file=sys.stderr,
+        )
+        return 2
 
-    # Exit 0 even after a ping: the alert has been sent, and failing here would also make
-    # fleet-watch report "failed Nx" for something already reported. Exit 2 is reserved for a
-    # persistent inability to read aiuse, which SHOULD accumulate and alert through the runner.
-    return 0
+    # Source failures still need the runner's persistent-failure notification.
+    return 2 if errors else 0
 
 
 if __name__ == "__main__":
