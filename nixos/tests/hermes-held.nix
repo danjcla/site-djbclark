@@ -94,7 +94,8 @@ pkgs.testers.runNixOSTest {
       dates = "*-01-01 03:00:00";
       persistent = false;
     };
-    system.nixos.label = lib.mkForce "26.05.hermes-ci";
+    # Override the harness's mkForce "test" label to exercise the production path check.
+    system.nixos.label = lib.mkOverride 40 "26.05.hermes-ci";
     system.configurationRevision = revision;
     specialisation.without-hermes.configuration = {
       services.hermesMigration.enable = lib.mkForce false;
