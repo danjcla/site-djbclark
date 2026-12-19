@@ -26,6 +26,7 @@ test -f "$wheel"
 RELEASE_WHEEL_COMMIT_SHA="$revision" \
     python3 "$source_dir/.github/scripts/verify_linux_native_wheel.py" "$wheel"
 python3 "$source_dir/tests/unit/rust_bridge/native_route_wheel_test.py" "$wheel"
+rm -rf -- "$artifact_dir/wheels/native"
 
 scratch=$(mktemp -d)
 trap 'rm -rf -- "$scratch"' EXIT
@@ -54,7 +55,8 @@ assert engines and all(Path(engine).is_file() and Path(engine).resolve().is_rela
 tar -czf "$artifact_dir/prisma-cache.tar.gz" -C "$scratch/prisma" .
 
 printf 'model_list: []\ngeneral_settings:\n  disable_spend_logs: true\n' > "$scratch/fixture.yaml"
-env -i HOME="$scratch/home" PATH="$scratch/venv/bin:$PATH" \
+fixture_key="sk-$(openssl rand -hex 32)"
+env -i HOME="$scratch/home" PATH="$scratch/venv/bin:$PATH" LITELLM_MASTER_KEY="$fixture_key" \
     "$scratch/venv/bin/litellm" --config "$scratch/fixture.yaml" --host 127.0.0.1 --port 4000 \
     > "$scratch/litellm.log" 2>&1 &
 pid=$!
@@ -67,6 +69,12 @@ until curl -fsS --max-time 2 http://127.0.0.1:4000/health/liveliness > "$artifac
     fi
     sleep 1
 done
+models_url=http://127.0.0.1:4000/v1/models
+missing_key=$(curl -sS --max-time 5 -o /dev/null -w '%{http_code}' "$models_url")
+valid_key=$(printf 'header = "Authorization: Bearer %s"\n' "$fixture_key" \
+    | curl --config - -sS --max-time 5 -o /dev/null -w '%{http_code}' "$models_url")
+[[ "$missing_key" == 401 && "$valid_key" == 200 ]]
+printf '{"missing_key":%s,"authorized":%s}\n' "$missing_key" "$valid_key" > "$artifact_dir/auth.json"
 [[ -z $(git -C "$source_dir" status --porcelain) ]]
 
 python3 - "$source_dir" "$artifact_dir" "$revision" <<'PY'
@@ -90,13 +98,16 @@ def sha256(path):
         return file_digest(stream, "sha256").hexdigest()
 
 inputs = ("pyproject.toml", "uv.lock", "rust-toolchain.toml", "litellm-rust/Cargo.lock", "schema.prisma")
-files = [*wheels, *(output / name for name in ("dependencies.lock", "schema.prisma", "prisma-cache.tar.gz", "liveliness.txt"))]
+files = [
+    *wheels,
+    *(output / name for name in ("dependencies.lock", "schema.prisma", "prisma-cache.tar.gz", "liveliness.txt", "auth.json")),
+]
 receipt = {
     "revision": sys.argv[3],
     "target": "linux-x86_64",
     "input_sha256": {name: sha256(source / name) for name in inputs},
     "output_sha256": {str(path.relative_to(output)): sha256(path) for path in files},
-    "smoke": "loopback_liveliness_and_prisma_generate",
+    "smoke": "loopback_liveliness_authenticated_models_and_prisma_generate",
 }
 (output / "wheel-receipt.json").write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n")
 PY
