@@ -12,6 +12,7 @@ import sys
 import types
 from pathlib import Path
 
+import jinja2
 import pytest
 import yaml
 
@@ -57,13 +58,19 @@ def test_staging_only_default_off():
     assert defaults["site_agents_hermes_m6_stage"] is False
     assert entry["when"] == "site_agents_hermes_m6_stage | bool"
     assert entry["tags"] == ["never", "hermes-m6-stage"]
-    modules = {
-        key for task in TASK["block"] for key in task if key.startswith("ansible.builtin.")
-    }
-    assert modules == {"ansible.builtin.assert", "ansible.builtin.file", "ansible.builtin.template"}
+    modules = {"ansible.builtin.assert", "ansible.builtin.file", "ansible.builtin.template"}
+    meta = {"name", "loop", "loop_control"}
     for task in TASK["block"]:
+        assert set(task) <= modules | meta
+        assert len(set(task) & modules) == 1
         if "ansible.builtin.template" in task:
-            assert task["ansible.builtin.template"]["dest"].startswith("{{ m6_root }}/staged/")
+            template = task["ansible.builtin.template"]
+            assert template["dest"].startswith("{{ m6_root }}/staged/")
+            if template["src"] == "hermes-m6-schedule.plist.j2":
+                assert template["dest"].endswith(".plist.disabled")
+        if "ansible.builtin.file" in task:
+            assert task["ansible.builtin.file"]["mode"] == "0700"
+            assert "{{ m6_root }}/launcher" in task["loop"]
 
 
 def test_frozen_host_and_exact_cadence():
@@ -79,13 +86,14 @@ def test_frozen_host_and_exact_cadence():
             for job in JOBS if host in job["hosts"]
         }
         assert found == expected
+    daemon_check = next(job for job in JOBS if job["id"] == "55e1cc2744a4")
+    assert daemon_check["argv"][-1] == "--check"
 
 
 @pytest.fixture
 def render(tmp_path):
-    jinja = pytest.importorskip("jinja2")
-    env = jinja.Environment(
-        loader=jinja.FileSystemLoader(ROLE / "templates"), undefined=jinja.StrictUndefined,
+    env = jinja2.Environment(
+        loader=jinja2.FileSystemLoader(ROLE / "templates"), undefined=jinja2.StrictUndefined,
     )
     env.filters["to_json"] = json.dumps
 
@@ -116,9 +124,14 @@ def test_plists(render, host):
         data = plistlib.loads(render("hermes-m6-schedule.plist.j2", host=host, item=job).encode())
         assert data["Label"] == f"com.djbclark.hermes-m6.{job['id']}"
         assert data["ProgramArguments"][-2:] == ["--job", job["id"]]
+        assert all(Path(arg).is_absolute() for arg in data["ProgramArguments"][:2])
         assert data["ProgramArguments"][1].endswith("/lib/runner.py")
         assert not data["RunAtLoad"] and not data["KeepAlive"]
-        assert data["EnvironmentVariables"]["TZ"] == "America/New_York"
+        env = data["EnvironmentVariables"]
+        assert set(env) == {"HOME", "PATH", "TZ"}
+        assert env["TZ"] == "America/New_York"
+        assert Path(data["StandardOutPath"]).parent == Path(env["HOME"]) / "state/launcher"
+        assert Path(data["StandardErrorPath"]).parent == Path(env["HOME"]) / "state/launcher"
         if "interval" in job:
             assert data["StartInterval"] == job["interval"]
             assert "StartCalendarInterval" not in data
@@ -199,19 +212,194 @@ def test_signal_is_recorded_separately(runner):
     assert record["signal"] == signal.SIGTERM and record["exit_code"] is None
 
 
-def test_missing_activation_refuses_main(runner, monkeypatch):
-    def refuse():
-        raise FileNotFoundError
+def test_interrupt_after_child_start_is_not_a_preflight_failure(runner, monkeypatch):
+    job = "7815f71831f5"
+    activation = fixture_job(runner, job, "print('fixture')")
+    killed = []
 
-    monkeypatch.setattr(runner, "approved_activation", refuse)
-    monkeypatch.setattr(sys, "argv", ["runner.py", "--job", "9d3c911fc0c5"])
+    class Child:
+        pid = 42
+        returncode = None
+
+        def __init__(self, _argv, *, stdout, **_kwargs):
+            stdout.write(b"started\n")
+
+        def wait(self, timeout=None):
+            if timeout is not None:
+                raise InterruptedError
+            self.returncode = -signal.SIGKILL
+            return self.returncode
+
+    monkeypatch.setattr(runner.subprocess, "Popen", Child)
+    monkeypatch.setattr(runner.os, "killpg", lambda pid, sig: killed.append((pid, sig)))
+    assert runner.execute(job, activation) == 125
+    directory, record = last_record(runner, job)
+    assert killed == [(42, signal.SIGKILL)]
+    assert record["execution_status"] == "interrupted"
+    assert record["exit_code"] is None and record["signal"] == signal.SIGKILL
+    assert (directory / "stdout").read_bytes() == b"started\n"
+
+
+def test_alert_transport_error_is_recorded_with_native_status(runner, monkeypatch):
+    job = "d57379d219a6"
+    activation = fixture_job(runner, job, "print('alert output')", "ops")
+
+    def unreachable(*_args):
+        raise OSError("fixture transport failure")
+
+    monkeypatch.setattr(runner, "send_alert", unreachable)
+    assert runner.execute(job, activation) == 0
+    directory, record = last_record(runner, job)
+    assert record["exit_code"] == 0
+    assert record["alert_status"] == "failed" and record["transport_error"] is True
+    assert not (directory / "telegram-response.json").exists()
+
+
+def run_main(runner, job, monkeypatch):
+    monkeypatch.setattr(sys, "argv", ["runner.py", "--job", job])
     previous = signal.getsignal(signal.SIGTERM)
     mask = os.umask(0o077)
     try:
-        assert runner.main() == 125
+        return runner.main()
     finally:
         os.umask(mask)
         signal.signal(signal.SIGTERM, previous)
+
+
+@pytest.fixture
+def approval(runner, monkeypatch, tmp_path):
+    job = "686a1823ce6d"
+    record = fixture_job(runner, job, "print('scheduled fixture output'); raise SystemExit(10)")
+    runtime = {
+        "host": runner.HOST,
+        "boot_session": "fixture-boot-session",
+        "uid": runner.UID,
+        "euid": runner.UID,
+        "owner_uid": runner.UID,
+        "timezone": "America/New_York",
+    }
+    record.update(
+        host=runner.HOST,
+        uid=runner.UID,
+        boot_session=runtime["boot_session"],
+        drained_jobs=sorted(runner.JOBS),
+        activated_at_utc="2000-01-01T00:00:00Z",
+    )
+    runner_path = Path(runner.__file__)
+    record["asset_sha256"][str(runner_path)] = hashlib.sha256(runner_path.read_bytes()).hexdigest()
+    path = runner.ROOT / "activation.json"
+    path.touch(mode=0o600)
+
+    def host_facts(argv, **_kwargs):
+        commands = {
+            ("/usr/sbin/scutil", "--get", "LocalHostName"): "host",
+            ("/usr/sbin/sysctl", "-n", "kern.bootsessionuuid"): "boot_session",
+        }
+        return runtime[commands[tuple(argv)]] + "\n"
+
+    def owner_readback(fd):
+        info = os.fstat(fd)
+        return types.SimpleNamespace(st_mode=info.st_mode, st_uid=runtime["owner_uid"])
+
+    # Isolate the OS facts to this rendered module. The gate and artifact
+    # read, permission check, runner digest and child invocation are real.
+    runtime_os = types.SimpleNamespace(**vars(os))
+    runtime_os.getuid = lambda: runtime["uid"]
+    runtime_os.geteuid = lambda: runtime["euid"]
+    runtime_os.fstat = owner_readback
+    monkeypatch.setattr(runner, "os", runtime_os)
+    monkeypatch.setattr(runner.subprocess, "check_output", host_facts)
+    monkeypatch.setattr(
+        runner, "Path",
+        lambda value: tmp_path / "zoneinfo" / runtime["timezone"] if value == "/etc/localtime" else Path(value),
+    )
+    return job, record, path, runtime
+
+
+def test_approved_activation_runs_job(runner, monkeypatch, approval):
+    job, record, path, _ = approval
+    path.write_text(json.dumps(record))
+    assert runner.approved_activation() == record
+    assert run_main(runner, job, monkeypatch) == 10
+    directory, actual = last_record(runner, job)
+    assert actual["execution_status"] == "completed"
+    assert actual["run_id"] == record["run_id"]
+    assert (directory / "stdout").read_bytes() == b"scheduled fixture output\n"
+
+
+@pytest.mark.parametrize(("field", "value"), [
+    ("host", "dann"),
+    ("boot_session", ""),
+    ("timezone", "Etc/UTC"),
+    ("uid", -1),
+    ("euid", -1),
+    ("owner_uid", -1),
+])
+def test_activation_rejects_wrong_runtime_facts(runner, monkeypatch, approval, field, value):
+    job, record, path, runtime = approval
+    runtime[field] = value
+    path.write_text(json.dumps(record))
+    assert run_main(runner, job, monkeypatch) == 125
+    assert not (runner.ROOT / "runs").exists()
+
+
+@pytest.mark.parametrize(("field", "value"), [
+    ("host", "mac"),
+    ("uid", -1),
+    ("boot_session", "previous-boot-session"),
+    ("run_id", " "),
+    ("activated_at_utc", "2000-01-01T00:00:00"),
+    ("activated_at_utc", "2000-01-01T00:00:00-05:00"),
+    ("activated_at_utc", "9999-01-01T00:00:00Z"),
+    ("drained_jobs", []),
+    ("drained_jobs", "extra"),
+    ("asset_sha256", {}),
+    ("asset_sha256", []),
+])
+def test_activation_rejects_invalid_record(runner, monkeypatch, approval, field, value):
+    job, record, path, _ = approval
+    record[field] = [*record[field], "unrelated-job"] if field == "drained_jobs" and value == "extra" else value
+    path.write_text(json.dumps(record))
+    assert run_main(runner, job, monkeypatch) == 125
+    assert not (runner.ROOT / "runs").exists()
+
+
+def test_activation_requires_an_integer_uid(runner, monkeypatch, approval):
+    job, record, path, _ = approval
+    record["uid"] = float(record["uid"])
+    path.write_text(json.dumps(record))
+    assert run_main(runner, job, monkeypatch) == 125
+    assert not (runner.ROOT / "runs").exists()
+
+
+@pytest.mark.parametrize("field", [
+    "host", "uid", "boot_session", "run_id", "activated_at_utc", "drained_jobs", "asset_sha256",
+])
+def test_activation_requires_each_record_field(runner, monkeypatch, approval, field):
+    job, record, path, _ = approval
+    del record[field]
+    path.write_text(json.dumps(record))
+    assert run_main(runner, job, monkeypatch) == 125
+    assert not (runner.ROOT / "runs").exists()
+
+
+@pytest.mark.parametrize("artifact", ["missing", "public_mode", "symlink", "malformed", "changed_runner"])
+def test_activation_rejects_untrusted_artifact(runner, monkeypatch, approval, artifact):
+    job, record, path, _ = approval
+    path.write_text(json.dumps(record))
+    if artifact == "missing":
+        path.unlink()
+    elif artifact == "public_mode":
+        path.chmod(0o644)
+    elif artifact == "symlink":
+        target = path.rename(path.with_suffix(".fixture"))
+        path.symlink_to(target)
+    elif artifact == "malformed":
+        path.write_text("{")
+    elif artifact == "changed_runner":
+        with Path(runner.__file__).open("a") as script:
+            script.write("\n# unapproved change\n")
+    assert run_main(runner, job, monkeypatch) == 125
     assert not (runner.ROOT / "runs").exists()
 
 

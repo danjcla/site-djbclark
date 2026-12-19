@@ -90,6 +90,7 @@
       loop:
         - "{{ m6_root }}"
         - "{{ m6_root }}/staged"
+        - "{{ m6_root }}/launcher"
 
     - name: Render the M6 runner and notifier into staging
       ansible.builtin.template:

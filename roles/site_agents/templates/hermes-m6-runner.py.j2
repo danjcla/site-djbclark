@@ -10,6 +10,7 @@ and (for Telegram) the notify script, route file and an executable stdin-to-
 stdout redact-output helper. Staging does not install those private inputs.
 These records still require independent scheduled-invocation and readiness
 evidence before use with the rollout's cron receipt sealer.
+The boot binding requires a fresh approved handoff after reboot.
 """
 
 import argparse
@@ -79,7 +80,9 @@ def approved_activation():
     if host != HOST or not boot or not Path("/etc/localtime").resolve().as_posix().endswith("/America/New_York"):
         raise ValueError("host, boot or timezone mismatch")
     activation = private_json(ROOT / "activation.json")
-    if (activation["host"], activation["uid"], activation["boot_session"]) != (HOST, UID, boot):
+    if type(activation["uid"]) is not int or (
+        activation["host"], activation["uid"], activation["boot_session"]
+    ) != (HOST, UID, boot):
         raise ValueError("activation does not belong to this host boot")
     run_id = activation["run_id"]
     if not isinstance(run_id, str) or not run_id.strip():
@@ -90,13 +93,13 @@ def approved_activation():
     drained = activation["drained_jobs"]
     if not isinstance(drained, list) or sorted(drained) != sorted(JOBS):
         raise ValueError("activation missing approved source drain")
-    if sha256(Path(__file__)) != activation["asset_sha256"].get(str(Path(__file__))):
-        raise ValueError("runner differs from the approved bytes")
+    verify_asset(Path(__file__), activation)
     return activation
 
 
 def verify_asset(path, activation):
-    if sha256(path) != activation["asset_sha256"].get(str(path)):
+    assets = activation["asset_sha256"]
+    if not isinstance(assets, dict) or sha256(path) != assets.get(str(path)):
         raise ValueError("asset differs from the approved bytes")
 
 
@@ -148,6 +151,9 @@ def capture_child(argv, out, err):
         except subprocess.TimeoutExpired:
             stop_group(process)
             return process.returncode, "timeout"
+        except InterruptedError:
+            stop_group(process)
+            return process.returncode, "interrupted"
         except BaseException:
             stop_group(process)
             raise
@@ -293,6 +299,8 @@ def record_execution(job, activation, run_dir):
         stream.flush()
         os.fsync(stream.fileno())
     pending.replace(run_dir / "execution-record.json")
+    # launchd sees the native child status. Delivery consumers must also
+    # inspect transport_error in the same invocation's execution record.
     return exit_code if status == "completed" and exit_code >= 0 else 125
 
 
