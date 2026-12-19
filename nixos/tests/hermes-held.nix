@@ -121,8 +121,8 @@ pkgs.testers.runNixOSTest {
             machine.succeed(f"install -m 0644 /dev/null {migration}/{name}")
 
     def expects_refusal(command, result, reason):
-        status, output = machine.execute(command)
-        assert status == result, output
+        status, output = machine.execute(command + " 2>&1")
+        assert status == result, f"expected exit {result}, got {status}: {output}"
         assert reason in output, output
 
     hold("gateway.hold", "xai-refresher.hold", "upgrade.hold")
