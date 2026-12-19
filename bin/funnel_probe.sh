@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # funnel_probe.sh: per-route public Tailscale Funnel reachability probe (watchdogd / cutover).
 #
-# Hardened against site383-funnel (per-endpoint host mapping, NEVER aggregate-any masking):
+# Hardened for per-endpoint host mapping (never aggregate-any masking):
 #   - Each endpoint resolves to its own Funnel hostname:
 #       * hermes-mcp:  $HERMES_MCP_HOST (else site_hermes_host from inventory + .greyhound-sidemirror.ts.net)
 #       * saner-mcp:   $SANER_MCP_HOST  (default bigmac.greyhound-sidemirror.ts.net)
@@ -40,9 +40,10 @@ resolve_hermes_host() {
   fi
 }
 
-SANER_HOST="${SANER_MCP_HOST:-${FUNNEL_HOST:-bigmac.${TAILNET_SUFFIX}}}"
-CLAUDE_HOST="${CLAUDE_MCP_HOST:-${FUNNEL_HOST:-bigmac.${TAILNET_SUFFIX}}}"
-BEEPER_RESOLVED_HOST="${BEEPER_HOST:-${FUNNEL_HOST:-bigmac.${TAILNET_SUFFIX}}}"
+# Dedicated per-endpoint Mac Funnel hosts: NEVER let global FUNNEL_HOST override saner/claude/beeper.
+SANER_HOST="${SANER_MCP_HOST:-bigmac.${TAILNET_SUFFIX}}"
+CLAUDE_HOST="${CLAUDE_MCP_HOST:-bigmac.${TAILNET_SUFFIX}}"
+BEEPER_RESOLVED_HOST="${BEEPER_HOST:-bigmac.${TAILNET_SUFFIX}}"
 
 # label|port|path|expected-code-regex|mode
 ENDPOINTS=(

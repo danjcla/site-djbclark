@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Read-only THREE-HOST xAI OAuth single-refresher ownership gate (bigmac, mac, vps-hub).
 
-Hardened against B4, B15, C4, 63f7a6d9, 27b3f2fb, and eaa30673 (fail-closed scan/probe):
+Hardened for three-host ownership, staging isolation, and fail-closed scan/probe:
   - Requires ALL THREE hosts (`bigmac`, `mac`, `vps-hub`); any missing/unverifiable host -> exit 2.
   - `_scan_xai_capable()` returns structured `(scan_ok, processes, error)` — NEVER collapses `ps`
     failure/timeout/nonzero into `[]`! `launchctl`/`systemctl` probe errors likewise set
@@ -65,6 +65,12 @@ def _scan_xai_capable() -> tuple[bool, list[dict[str, Any]], str | None]:
             found.append({"pid": pid, "kind": "xai_oauth_bridge"})
         elif "hermes gateway" in cmd or "hermes_cli.gateway" in cmd:
             found.append({"pid": pid, "kind": "hermes_gateway"})
+        elif "hermes dashboard" in cmd:
+            found.append({"pid": pid, "kind": "hermes_dashboard"})
+        elif "hermes mcp" in cmd or "hermes_mcp_plus.py" in cmd:
+            found.append({"pid": pid, "kind": "hermes_mcp"})
+        elif "hermes chat" in cmd or "hermes run" in cmd or "hermes_cli" in cmd:
+            found.append({"pid": pid, "kind": "hermes_cli"})
         elif "com.nousresearch.hermes.runtime" in cmd:
             found.append({"pid": pid, "kind": "unmanaged_paseo_hermes_runtime"})
     return True, found, None
@@ -200,7 +206,7 @@ def evaluate_ownership(
 
     assert bigmac is not None and mac is not None and vps_hub is not None
 
-    # eaa30673: Require structured scan_ok and service_probe_ok true on ALL 3 hosts (never collapse failure to clean!)
+    # Require structured scan_ok and service_probe_ok true on ALL 3 hosts (never collapse failure to clean!)
     for hname, hinfo in hosts.items():
         if hinfo.get("scan_ok") is not True:
             return 2, {

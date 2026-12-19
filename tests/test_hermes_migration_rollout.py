@@ -7,6 +7,7 @@ import importlib.machinery
 import importlib.util
 import json
 import os
+import re
 import sqlite3
 import subprocess
 import threading
@@ -35,9 +36,9 @@ def test_rollout_toml_schema_three_hosts_no_internal_ids_and_validator():
     hook = REPO_ROOT / ".ade" / "rollout.toml"
     assert hook.is_file()
     raw = hook.read_text(encoding="utf-8")
-    # B16: no internal agent short IDs or Paseo srv_ IDs in public hook
-    for forbidden in ("18069c53", "62c08694", "bbc83c3f", "srv_N-kMZYxz7uv1", "srv_3QHQeiJniWBD", "srv_Tx7RCZhoP1fs"):
-        assert forbidden not in raw, f"internal id leaked in public .ade/rollout.toml: {forbidden}"
+    # L6/B16: pattern-based public hygiene check (never publish literal srv_/agent IDs in tests!)
+    assert not re.search(r"\bsrv_[A-Za-z0-9_-]{8,}\b", raw), "Paseo server ID leaked in public .ade/rollout.toml"
+    assert not re.search(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b", raw), "UUID leaked in public .ade/rollout.toml"
 
     data = tomllib.loads(raw)
     assert data["schema"] == 1
@@ -45,9 +46,15 @@ def test_rollout_toml_schema_three_hosts_no_internal_ids_and_validator():
     assert (REPO_ROOT / data["runbook"]).is_file()
     assert (REPO_ROOT / data["lessons"]).is_file()
 
+    # Executable ordering regression test:
+    # cutover-stop-source < final-drain < cutover-copy-start
+    # rollback-stop-vps < rollback-vps-drain < rollback-restart-bigmac
+    check_ids = [c["id"] for c in data["checks"]]
+    assert check_ids.index("cutover-stop-source") < check_ids.index("final-drain") < check_ids.index("cutover-copy-start")
+    assert check_ids.index("rollback-stop-vps") < check_ids.index("rollback-vps-drain") < check_ids.index("rollback-restart-bigmac")
+
     hosts = {h["name"]: h for h in data["hosts"]}
     assert list(hosts.keys()) == ["vps-hub", "bigmac", "mac"]
-    # C5: vps-hub apply readiness uses held-staged + xai hold + stopped units
     vps_run = hosts["vps-hub"]["readiness"]["run"]
     assert "--mode held-staged" in vps_run
     assert "--xai-hold-file" in vps_run
@@ -67,12 +74,13 @@ def test_rollout_toml_schema_three_hosts_no_internal_ids_and_validator():
         assert p.is_file() and os.access(p, os.X_OK), f"missing/non-exec {p}"
 
     validator = Path.home() / "src" / "djbclark-ade" / "bin" / "ade-rollout-check"
-    if validator.is_file() and os.access(validator, os.X_OK):
-        proc = subprocess.run([str(validator), "--repo", str(REPO_ROOT), "--json"], capture_output=True, text=True, timeout=30, check=False)
-        assert proc.returncode == 0, f"ade-rollout-check failed: {proc.stdout}\n{proc.stderr}"
-        parsed = json.loads(proc.stdout)
-        assert parsed["ok"] is True
-        assert parsed["order"] == ["vps-hub", "bigmac", "mac"]
+    if not (validator.is_file() and os.access(validator, os.X_OK)):
+        pytest.skip("ade-rollout-check validator not installed in this environment")
+    proc = subprocess.run([str(validator), "--repo", str(REPO_ROOT), "--json"], capture_output=True, text=True, timeout=30, check=False)
+    assert proc.returncode == 0, f"ade-rollout-check failed: {proc.stdout}\n{proc.stderr}"
+    parsed = json.loads(proc.stdout)
+    assert parsed["ok"] is True
+    assert parsed["order"] == ["vps-hub", "bigmac", "mac"]
 
 
 def test_drain_fails_closed_on_missing_home_wal_mtime_and_python_cli(tmp_path: Path):
@@ -173,7 +181,7 @@ def test_xai_three_host_mac_502_broken_vs_post_cutover_and_loadstate():
     rc, res = mod.evaluate_ownership(bm_ok, mac_502, vps_off_loaded, expect="bigmac", require_vps_units_loaded=True)
     assert rc == 0 and res["owner"] == "bigmac" and "mac" in res["broken_running_hosts"] and res["warnings"]
 
-    # eaa30673: failed ps scan OR failed service probe on any host MUST return exit 2 (never collapse to clean!)
+    # Failed ps scan OR failed service probe on any host MUST return exit 2 (never collapse to clean!)
     assert mod.evaluate_ownership(bm_off, {**mac_off, "scan_ok": False, "scan_error": "ps timeout"}, vps_ok, expect="vps-hub")[0] == 2
     assert mod.evaluate_ownership({**bm_off, "service_probe_ok": False, "service_probe_error": "launchctl err"}, mac_off, vps_ok, expect="vps-hub")[0] == 2
     with mock.patch.object(mod.subprocess, "run", side_effect=OSError("ps failed")):
@@ -190,7 +198,7 @@ def test_xai_three_host_mac_502_broken_vs_post_cutover_and_loadstate():
     rc, _ = mod.evaluate_ownership(bm_ok, None, vps_off_loaded, expect="bigmac")
     assert rc == 2
 
-    # 27b3f2fb: active vps hermes_gateway process during staging -> exit 1!
+    # Active vps hermes_gateway process during staging -> exit 1!
     vps_gw = {**vps_off_loaded, "xai_capable_processes": [{"pid": 555, "kind": "hermes_gateway"}]}
     rc, _ = mod.evaluate_ownership(bm_ok, mac_502, vps_gw, expect="bigmac")
     assert rc == 1
@@ -261,7 +269,7 @@ def _make_full_hermes_fixture(
         {"id": "27f41da1b93a", "name": "Weekly mo", "enabled": not vps_mode, "schedule": "Sat 03:14", "cmd": "mo cleanup"},
         {"id": "9d3c911fc0c5", "name": "Shortwave Todos", "enabled": not vps_mode, "schedule": "every 30m", "cmd": "shortwave.py"},
         {"id": "ac5b83ee2df8", "name": "Gateway Fork Invariants", "enabled": not vps_mode, "schedule": "every 360m", "cmd": "check-gateway-fork-invariants.sh"},
-        {"id": "062d7913eeb1", "name": "Plocate Reindex", "enabled": not vps_mode, "schedule": "every 360m", "cmd": "plocate foo"},
+        {"id": "062d7913eeb1", "name": "Plocate Reindex", "enabled": True, "schedule": "every 360m", "cmd": "plocate foo"},
     ]
     (root / "cron" / "jobs.json").write_text(json.dumps({"jobs": jobs}), encoding="utf-8")
     os.chmod(root / "cron" / "jobs.json", 0o600)
@@ -336,9 +344,16 @@ def test_full_parity_blocks_every_adversary_candidate(tmp_path: Path):
     _make_full_hermes_fixture(tgt_h, canary, "/home/djbclark", permissive=False, vps_mode=True, bailian_dir=tgt_bl)
 
     src_git = {
-        "is_git_repo": True, "head_sha": "6017ae00", "branch": "master",
+        "is_git_repo": True, "head_sha": "0000000100000001000000010000000100000001", "branch": "master",
         "remote_url_sha256": "rem1", "refs_sha256": "refs1", "index_sha256": "idx1",
         "count_objects": {"count": "10", "in-pack": "100"}, "bundle_sha256": "bun1", "fsck_ok": True,
+        "git_snapshot_tar_sha256": "tarsha1",
+        "git_internal_manifest": {
+            "meta_files": {"HEAD": {"type": "file", "size": 23, "sha256": "h1"}, "index": {"type": "file", "size": 128, "sha256": "idx1"}, "config": {"type": "file", "size": 64, "sha256": "cfg1"}},
+            "refs_files": {"refs/heads/master": {"type": "file", "size": 41, "sha256": "ref1"}},
+            "objects": {"objects/ab/cdef0123456789": {"type": "file", "size": 55, "sha256": "unreach1"}},
+            "reflogs": {"logs/HEAD": {"type": "file", "size": 90, "sha256": "log1"}},
+        },
         "porcelain_entries": [{"status": " M", "path": "config.yaml"}], "porcelain_total": 1,
         "porcelain_digests": {"config.yaml": {"type": "file", "sha256": "a", "canonical_sha256": "c"}},
     }
@@ -379,12 +394,13 @@ def test_full_parity_blocks_every_adversary_candidate(tmp_path: Path):
     good_vps_svcs = {
         u: {
             "probe_ok": True, "load_state": "loaded", "user": "djbclark",
-            "running": u not in ("hermes-gateway.service", "xai-oauth-bridge.service", "xai-oauth-auth.service", "signal-cli-hermes.service"),
+            "running": u not in parity_mod.STAGED_HELD_NIXOS_UNITS,
             "tz": "America/New_York", "tz_source": "proc_environ",
         }
         for u in parity_mod.REQUIRED_LOADED_NIXOS_UNITS
     }
 
+    run_id = "test-run-001"
     with mock.patch.object(base_mod, "inspect_services", return_value=({}, {"active": True, "functional": True})), \
          mock.patch.object(base_mod, "inspect_hermes_git", return_value=src_git), \
          mock.patch.object(base_mod, "inspect_litellm_pg", return_value=good_pg), \
@@ -392,9 +408,11 @@ def test_full_parity_blocks_every_adversary_candidate(tmp_path: Path):
          mock.patch.object(base_mod.shutil, "which", return_value="/usr/bin/bl"):
         src_snap = base_mod.collect_baseline(
             "macos", src_h, REPO_ROOT, tmp_path, signal_dir=src_sig, bm_dir=src_bm, kb_md_dir=src_kb,
-            hermes_mem_dir=src_hm, arxiv_dir=src_ax, ext_skills_dir=src_sk, bailian_dir=src_bl, paseo_config=src_pc, skip_broker=True,
+            hermes_mem_dir=src_hm, arxiv_dir=src_ax, ext_skills_dir=src_sk, bailian_dir=src_bl, paseo_config=src_pc,
+            run_id=run_id, skip_broker=True,
         )
     src_snap["hostname"] = "bigmac"
+    src_snap["host_timezone"] = "America/New_York"
     assert canary not in json.dumps(src_snap)
 
     with mock.patch.object(base_mod, "inspect_services", return_value=(good_vps_svcs, {"active": False, "functional": False})), \
@@ -409,181 +427,295 @@ def test_full_parity_blocks_every_adversary_candidate(tmp_path: Path):
         tgt_snap = base_mod.collect_baseline(
             "nixos", tgt_h, REPO_ROOT, tmp_path, signal_dir=tgt_sig, bm_dir=tgt_bm, kb_md_dir=tgt_kb,
             hermes_mem_dir=tgt_hm, arxiv_dir=tgt_ax, ext_skills_dir=tgt_sk, bailian_dir=tgt_bl, paseo_config=tgt_pc,
+            run_id=run_id,
         )
     tgt_snap["hostname"] = "vps-hub"
+    tgt_snap["host_timezone"] = "UTC"
     assert canary not in json.dumps(tgt_snap)
+
+    good_ext = {
+        "schema_version": 2,
+        "run_id": run_id,
+        "collected_at_utc": tgt_snap["collected_at_utc"],
+        "receipt_sha256": "a" * 64,
+        "hosts": {
+            "bigmac": {"commands": {}, "hermes_absolute_mac_symlinks": []},
+            "mac": {"commands": {}, "hermes_absolute_mac_symlinks": []},
+            "vps-hub": {"commands": {}, "hermes_absolute_mac_symlinks": []},
+        },
+    }
+
+    def _cp(b, t, tf=None, **kw):
+        kw.setdefault("external_inventory", good_ext)
+        kw.setdefault("post_external_inventory", good_ext)
+        return parity_mod.check_parity(b, t, manifest_keys, transforms if tf is None else tf, **kw)
 
     manifest_keys = set(good_broker["present"].keys())
     transforms = {k: dict(v) for k, v in parity_mod.DEFAULT_PLATFORM_TRANSFORMS.items()}
     # Without cron/scripts/portable.sh in platform_transforms, changing its shebang MUST fail closed!
-    unlisted_res = parity_mod.check_parity(src_snap, tgt_snap, manifest_keys, transforms, stage="staged", expect_cron_count=6, require_bot_screen=True)
+    unlisted_res = _cp(src_snap, tgt_snap, stage="staged", expect_cron_count=6, require_bot_screen=True)
     assert unlisted_res["ok"] is False and any("portable.sh" in g for g in unlisted_res["gaps"])
     # Path-only entry without before/after sha256 MUST STILL fail closed (repro #2)!
     transforms["cron/scripts/portable.sh"] = {"kind": "script_linux_port"}
-    assert parity_mod.check_parity(src_snap, tgt_snap, manifest_keys, transforms, stage="staged", expect_cron_count=6, require_bot_screen=True)["ok"] is False
+    assert _cp(src_snap, tgt_snap, stage="staged", expect_cron_count=6, require_bot_screen=True)["ok"] is False
     # Verified before_sha256 + after_sha256 transform receipt passes!
     transforms["cron/scripts/portable.sh"] = {
         "kind": "script_linux_port",
         "before_sha256": src_snap["tree_manifest"]["cron/scripts/portable.sh"]["sha256"],
         "after_sha256": tgt_snap["tree_manifest"]["cron/scripts/portable.sh"]["sha256"],
     }
-    ok_res = parity_mod.check_parity(src_snap, tgt_snap, manifest_keys, transforms, stage="staged", expect_cron_count=6, require_bot_screen=True)
+    ok_res = _cp(src_snap, tgt_snap, stage="staged", expect_cron_count=6, require_bot_screen=True)
     assert ok_res["ok"] is True, ok_res
     assert len(ok_res["cron_classifications"]) == 6
+
+    # Omitting external-state v2 inventory during staged MUST fail closed!
+    assert parity_mod.check_parity(src_snap, tgt_snap, manifest_keys, transforms, stage="staged")["ok"] is False
+
+    # Omitting run_id on BOTH snapshots MUST fail closed (unverifiable)!
+    no_run_src = json.loads(json.dumps(src_snap))
+    no_run_tgt = json.loads(json.dumps(tgt_snap))
+    no_run_src.pop("run_id", None)
+    no_run_tgt.pop("run_id", None)
+    assert _cp(no_run_src, no_run_tgt)["unverifiable"]
+
+    # Target host_timezone != UTC MUST fail closed!
+    bad_htz = json.loads(json.dumps(tgt_snap))
+    bad_htz["host_timezone"] = "America/New_York"
+    assert _cp(src_snap, bad_htz)["ok"] is False
+
+    # Staged dual-run service-state regressions: gateway OR memory-journal running during staged MUST fail!
+    staged_gw = json.loads(json.dumps(tgt_snap))
+    staged_gw["services"]["hermes-gateway.service"]["running"] = True
+    assert _cp(src_snap, staged_gw, stage="staged")["ok"] is False
+    staged_mj = json.loads(json.dumps(tgt_snap))
+    staged_mj["services"]["hermes-memory-journal.timer"]["running"] = True
+    assert _cp(src_snap, staged_mj, stage="staged")["ok"] is False
+
+    # Recursive .git preservation regressions: corrupt index, removed unreachable object, missing reflog!
+    corrupt_idx = json.loads(json.dumps(tgt_snap))
+    corrupt_idx["git_worktree"]["git_internal_manifest"]["meta_files"]["index"]["sha256"] = "corrupt"
+    assert _cp(src_snap, corrupt_idx)["ok"] is False
+    lost_obj = json.loads(json.dumps(tgt_snap))
+    lost_obj["git_worktree"]["git_internal_manifest"]["objects"].clear()
+    assert _cp(src_snap, lost_obj)["ok"] is False
+    lost_log = json.loads(json.dumps(tgt_snap))
+    lost_log["git_worktree"]["git_internal_manifest"]["reflogs"].clear()
+    assert _cp(src_snap, lost_log)["ok"] is False
 
     # Adversary A1 test: missing unenumerated file MUST fail!
     miss_file = json.loads(json.dumps(tgt_snap))
     del miss_file["tree_manifest"]["extra_unenumerated_file.txt"]
-    r = parity_mod.check_parity(src_snap, miss_file, manifest_keys, transforms)
+    r = _cp(src_snap, miss_file)
     assert r["ok"] is False and any("extra_unenumerated_file.txt" in g for g in r["gaps"])
 
     # Adversary G1 test: identical files with NO .git MUST fail!
     no_git = json.loads(json.dumps(tgt_snap))
     no_git["git_worktree"] = {"is_git_repo": False}
-    r = parity_mod.check_parity(src_snap, no_git, manifest_keys, transforms)
+    r = _cp(src_snap, no_git)
     assert r["ok"] is False and any("Git worktree" in g for g in r["gaps"])
 
     # Adversary G1 two-layer test: unexpected new porcelain ' M' NOT in platform_transforms MUST fail!
     bad_porc = json.loads(json.dumps(tgt_snap))
     bad_porc["git_worktree"]["porcelain_entries"].append({"status": " M", "path": "SOUL.md"})
-    r = parity_mod.check_parity(src_snap, bad_porc, manifest_keys, transforms)
+    r = _cp(src_snap, bad_porc)
     assert r["ok"] is False and any("SOUL.md" in g for g in r["gaps"])
 
     # Adversary C1 test: empty listeners MUST fail; ss failure -> unverifiable; non-nixos target MUST NOT skip gates!
     empty_l = json.loads(json.dumps(tgt_snap))
     empty_l["listeners_meta"]["ports"] = {}
-    assert parity_mod.check_parity(src_snap, empty_l, manifest_keys, transforms)["ok"] is False
+    assert _cp(src_snap, empty_l)["ok"] is False
     ss_fail = json.loads(json.dumps(tgt_snap))
     ss_fail["listeners_probe_ok"] = False
-    assert parity_mod.check_parity(src_snap, ss_fail, manifest_keys, transforms)["unverifiable"]
+    assert _cp(src_snap, ss_fail)["unverifiable"]
     macos_tgt = json.loads(json.dumps(tgt_snap))
     macos_tgt["platform"] = "macos"
-    assert parity_mod.check_parity(src_snap, macos_tgt, manifest_keys, transforms)["ok"] is False
+    assert _cp(src_snap, macos_tgt)["ok"] is False
 
     # Adversary B5 test: key in manifest but NOT seeded in live broker MUST fail!
     unseeded = json.loads(json.dumps(tgt_snap))
     unseeded["broker_keys"]["present"]["HERMES_MCP_TOKEN"] = False
-    r = parity_mod.check_parity(src_snap, unseeded, manifest_keys, transforms)
+    r = _cp(src_snap, unseeded)
     assert r["ok"] is False and any("NOT seeded" in g for g in r["gaps"])
 
     # Auth credential_pool loss MUST fail!
     lost_pool = json.loads(json.dumps(tgt_snap))
     lost_pool["auth"]["credential_pool"] = {}
-    r = parity_mod.check_parity(src_snap, lost_pool, manifest_keys, transforms)
+    r = _cp(src_snap, lost_pool)
     assert r["ok"] is False and any("credential_pool" in g for g in r["gaps"])
 
     # Signal 18765 running during staging MUST fail; Signal stopped post-cutover MUST fail!
     sig_staged = json.loads(json.dumps(tgt_snap))
     sig_staged["listeners_meta"]["ports"]["18765"] = ["127.0.0.1"]
-    assert parity_mod.check_parity(src_snap, sig_staged, manifest_keys, transforms, stage="staged")["ok"] is False
-    assert parity_mod.check_parity(src_snap, tgt_snap, manifest_keys, transforms, stage="post-cutover")["ok"] is False
+    assert _cp(src_snap, sig_staged, stage="staged")["ok"] is False
+    assert _cp(src_snap, tgt_snap, stage="post-cutover")["ok"] is False
 
     # Paseo Hermes provider not explicitly enabled=false during staging MUST fail!
     bad_paseo = json.loads(json.dumps(tgt_snap))
     bad_paseo["paseo_hermes_provider"]["explicit_enabled"] = None
-    assert parity_mod.check_parity(src_snap, bad_paseo, manifest_keys, transforms, stage="staged")["ok"] is False
+    assert _cp(src_snap, bad_paseo, stage="staged")["ok"] is False
 
     # Missing source-valid external skill MUST fail!
     miss_sk = json.loads(json.dumps(tgt_snap))
     miss_sk["external_skills"]["resolving"] = {}
-    r = parity_mod.check_parity(src_snap, miss_sk, manifest_keys, transforms)
+    r = _cp(src_snap, miss_sk)
     assert r["ok"] is False and any("external skill" in g for g in r["gaps"])
 
     # Basic Memory permissive 0644 memory.db on target MUST fail!
     perm_bm = json.loads(json.dumps(tgt_snap))
     perm_bm["sensitive_file_modes"]["basic-memory/memory.db"]["mode"] = "0644"
-    r = parity_mod.check_parity(src_snap, perm_bm, manifest_keys, transforms)
+    r = _cp(src_snap, perm_bm)
     assert r["ok"] is False and any("basic-memory/memory.db" in g for g in r["gaps"])
 
-    # B14: baseline with auth parse_error -> unverifiable!
-    bad_base = json.loads(json.dumps(src_snap))
-    bad_base["auth"]["parse_error"] = "broken json"
-    assert parity_mod.check_parity(bad_base, tgt_snap, manifest_keys, transforms)["unverifiable"]
+    # R2 H1: empty tree_manifest OR vacuous all-absent source surfaces MUST return unverifiable!
+    empty_tree = json.loads(json.dumps(src_snap))
+    empty_tree["tree_manifest"] = {}
+    assert _cp(empty_tree, tgt_snap)["unverifiable"]
 
-    # site383-inventory: missing source-required binary fails closed; arbitrary --retire-command MUST fail!
+    vacuous_src = json.loads(json.dumps(src_snap))
+    vacuous_src["signal_state"] = {"present": False}
+    vacuous_src["litellm_pg"] = {"reachable": False}
+    vacuous_src["basic_memory"] = {"present": False}
+    vacuous_src["arxiv_papers"] = {"present": False}
+    vacuous_src["external_skills"] = {"present": False}
+    vacuous_src["bailian"] = {"present": False}
+    assert _cp(vacuous_src, tgt_snap)["unverifiable"]
+
+    # R2 M2: allowlist config sanitizer redacts X-Api-Key, PASSPHRASE, args, URL queries; content scan drops free text!
+    secret_cfg = tmp_path / "secret_cfg.yaml"
+    secret_cfg.write_text(
+        "model:\n  default: grok-4\n  X-Api-Key: LIVE_HDR_SECRET\n  PASSPHRASE: LIVE_PASS_SECRET\n"
+        "mcp_servers:\n  s1:\n    url: https://user:pw@example.test/mcp?api_key=LIVE_QRY_SECRET\n"
+        "    args: ['--token', 'LIVE_ARG_SECRET']\n",
+        encoding="utf-8",
+    )
+    san = base_mod.parse_config_yaml(secret_cfg)
+    san_dump = json.dumps(san)
+    for leak in ("LIVE_HDR_SECRET", "LIVE_PASS_SECRET", "LIVE_QRY_SECRET", "LIVE_ARG_SECRET", "user:pw"):
+        assert leak not in san_dump, f"config sanitizer leaked {leak}"
+    freetext = tmp_path / "notes.txt"
+    freetext.write_text("my password is hunter2-LIVE: note\nAPI_KEY=real\n", encoding="utf-8")
+    keys_found = base_mod._scan_content_secret_keys(freetext)
+    assert keys_found == ["API_KEY"]
+
+    # R2 M3: top-level anchored exclusions keep skills/foo/tools/helper.py and skills/foo/uv.lock!
+    sk_sub = tmp_path / "m3_hermes"
+    (sk_sub / "tools").mkdir(parents=True)
+    (sk_sub / "tools" / "top_bin").write_text("skip")
+    (sk_sub / "skills" / "my-skill" / "tools").mkdir(parents=True)
+    (sk_sub / "skills" / "my-skill" / "tools" / "helper.py").write_text("keep")
+    (sk_sub / "skills" / "my-skill" / "uv.lock").write_text("keep")
+    m3_manifest, _, _ = base_mod.inspect_whole_tree_manifest(sk_sub)
+    assert "tools/top_bin" not in m3_manifest
+    assert "skills/my-skill/tools/helper.py" in m3_manifest
+    assert "skills/my-skill/uv.lock" in m3_manifest
+
+    # 36/36 cron classification coverage (all 4 axes, boolean vps_enabled, baseline_health/cadence, exit-10 vs transport)!
+    assert len(parity_mod.CRON_JOB_CLASSIFICATIONS) == 36
+    for jid, spec in parity_mod.CRON_JOB_CLASSIFICATIONS.items():
+        assert {"execution_hosts", "external_state_paths", "commands", "delivery_route"} <= set(spec), jid
+        assert isinstance(spec.get("vps_enabled"), bool), jid
+        assert spec.get("baseline_health") and spec.get("cadence"), jid
+    assert parity_mod.classify_cron_run_outcome("a5a1d18b8389", 10) == "baseline_alert_preserved"
+    assert parity_mod.classify_cron_run_outcome("686a1823ce6d", 10) == "baseline_alert_preserved"
+    assert parity_mod.classify_cron_run_outcome("a5a1d18b8389", 127) == "gating_transport_or_interpreter_failure"
+    assert parity_mod.classify_cron_run_outcome("39d3abfde579", 255) == "gating_transport_or_interpreter_failure"
+
+    # R2 H1 / M3: exclusion_allowlist mismatch fails!
+    bad_excl = json.loads(json.dumps(tgt_snap))
+    bad_excl["exclusion_allowlist"] = {"/custom": "unapproved"}
+    assert _cp(src_snap, bad_excl)["ok"] is False
+
+    # Missing source-required binary fails closed; arbitrary --retire-command MUST fail!
     miss_bin = json.loads(json.dumps(tgt_snap))
     miss_bin["required_commands"]["psql"] = False
     src_with_psql = json.loads(json.dumps(src_snap))
     src_with_psql["required_commands"]["psql"] = True
-    r_bin = parity_mod.check_parity(src_with_psql, miss_bin, manifest_keys, transforms)
+    r_bin = _cp(src_with_psql, miss_bin)
     assert r_bin["ok"] is False and any("psql" in g for g in r_bin["gaps"])
-    assert parity_mod.check_parity(src_with_psql, miss_bin, manifest_keys, transforms, retired_commands={"psql"})["ok"] is False
+    assert _cp(src_with_psql, miss_bin, retired_commands={"psql"})["ok"] is False
 
     # Repro #1, #3, #4, #5 + G1 index + evidence-binding host/freshness checks
     extra_tgt = json.loads(json.dumps(tgt_snap))
     extra_tgt["tree_manifest"]["unknown-extra.bin"] = {"type": "file", "sha256": "x", "mode": "0600", "owner_class": "self"}
-    assert parity_mod.check_parity(src_snap, extra_tgt, manifest_keys, transforms)["ok"] is False
+    assert _cp(src_snap, extra_tgt)["ok"] is False
 
     extra_rows = json.loads(json.dumps(tgt_snap))
     extra_rows["sqlite_dbs"]["state.db"]["tables"]["items"] = 2
-    assert parity_mod.check_parity(src_snap, extra_rows, manifest_keys, transforms, stage="staged")["ok"] is False
+    assert _cp(src_snap, extra_rows, stage="staged")["ok"] is False
 
     zero_bm = json.loads(json.dumps(tgt_snap))
     zero_bm["basic_memory"]["memory_db"]["tables"]["notes"] = 0
-    assert parity_mod.check_parity(src_snap, zero_bm, manifest_keys, transforms, stage="staged")["ok"] is False
+    assert _cp(src_snap, zero_bm, stage="staged")["ok"] is False
 
     bad_idx = json.loads(json.dumps(tgt_snap))
     bad_idx["git_worktree"]["index_sha256"] = "different-index"
-    assert parity_mod.check_parity(src_snap, bad_idx, manifest_keys, transforms)["ok"] is False
+    assert _cp(src_snap, bad_idx)["ok"] is False
 
     wrong_host = json.loads(json.dumps(tgt_snap))
     wrong_host["hostname"] = "wrong-box"
-    assert parity_mod.check_parity(src_snap, wrong_host, manifest_keys, transforms)["unverifiable"]
+    assert _cp(src_snap, wrong_host)["unverifiable"]
 
     stale_src = json.loads(json.dumps(src_snap))
     stale_src["collected_at_utc"] = "2020-01-01T00:00:00Z"
-    assert parity_mod.check_parity(stale_src, tgt_snap, manifest_keys, transforms, enforce_freshness=True)["unverifiable"]
+    assert _cp(stale_src, tgt_snap, enforce_freshness=True)["unverifiable"]
 
-    # site383-inventory: leftover /Users/ absolute symlink on target MUST fail
+    # Leftover /Users/ absolute symlink on target MUST fail
     mac_lnk = json.loads(json.dumps(tgt_snap))
     mac_lnk["hermes_absolute_mac_symlinks"] = ["skills/bailian-docs-llm-wiki"]
-    assert parity_mod.check_parity(src_snap, mac_lnk, manifest_keys, transforms)["ok"] is False
+    assert _cp(src_snap, mac_lnk)["ok"] is False
 
-    # site383-cron-hosts: 4620fcd9c175 external alerted.json missing on target MUST fail
+    # 4620fcd9c175 external alerted.json missing on target MUST fail
     src_cw = json.loads(json.dumps(src_snap))
     src_cw["cron_adjacent_state"]["hermes_context_watch"] = {"present": True, "sha256": "abc"}
-    assert parity_mod.check_parity(src_cw, tgt_snap, manifest_keys, transforms)["ok"] is False
+    assert _cp(src_cw, tgt_snap)["ok"] is False
 
-    # site383-cron-hosts: Orca/agent-stats/session-watch enabled on vps-hub MUST fail
+    # Orca/agent-stats/session-watch enabled on vps-hub MUST fail
     for mac_jid in ("a5a1d18b8389", "aba7fec8f5f8", "686a1823ce6d", "9af9aeff6a7f", "7815f71831f5"):
         assert mac_jid in parity_mod.MAC_ONLY_DISABLED_CRONS
         assert set(parity_mod.CRON_JOB_CLASSIFICATIONS[mac_jid].keys()) >= {"execution_hosts", "external_state_paths", "commands", "delivery_route"}
 
-    # site383-s1-change: split-brain S1 scheduler on vps-hub OR non-advancing checkpoint MUST fail
+    # Split-brain S1 scheduler on vps-hub OR non-advancing checkpoint MUST fail
     s1_split = json.loads(json.dumps(tgt_snap))
     s1_split["s1_evidence"]["scheduler_loaded"] = True
-    assert parity_mod.check_parity(src_snap, s1_split, manifest_keys, transforms)["ok"] is False
-    assert parity_mod.check_parity(src_snap, tgt_snap, manifest_keys, transforms, s1_post_checkpoint_id=296825)["ok"] is False
-    assert parity_mod.check_parity(src_snap, tgt_snap, manifest_keys, transforms, s1_post_checkpoint_id=296826)["ok"] is True
+    assert _cp(src_snap, s1_split)["ok"] is False
+    assert _cp(src_snap, tgt_snap, s1_post_checkpoint_id=296825)["ok"] is False
+    assert _cp(src_snap, tgt_snap, s1_post_checkpoint_id=296826)["ok"] is True
 
-    # site383-journal: duplicate memory-journal cron 1ccb235e9d50 enabled alongside timer MUST fail!
+    # Duplicate memory-journal cron 1ccb235e9d50 enabled alongside timer MUST fail!
     dup_j_src = json.loads(json.dumps(src_snap))
     dup_j_tgt = json.loads(json.dumps(tgt_snap))
     dup_j_src["cron"]["jobs"]["1ccb235e9d50"] = {"id": "1ccb235e9d50", "enabled": True, "schedule": "every 5m", "canonical_payload_sha256": "x", "script_deps": {}}
     dup_j_tgt["cron"]["jobs"]["1ccb235e9d50"] = {"id": "1ccb235e9d50", "enabled": True, "schedule": "every 5m", "canonical_payload_sha256": "x", "script_deps": {}}
-    r_dup = parity_mod.check_parity(dup_j_src, dup_j_tgt, manifest_keys, transforms)
+    r_dup = _cp(dup_j_src, dup_j_tgt)
     assert r_dup["ok"] is False and any("1ccb235e9d50" in g for g in r_dup["gaps"])
 
-    # 491116dd: staged PG row count requires EXACT match to exported dump snapshot (not lower-bound only!)
+    # Staged PG row count requires EXACT match to exported dump snapshot (not lower-bound only!)
     pg_diff = json.loads(json.dumps(tgt_snap))
     pg_diff["litellm_pg"]["selected_row_counts"]["LiteLLM_VerificationToken"] = 13
-    r_pg = parity_mod.check_parity(src_snap, pg_diff, manifest_keys, transforms, stage="staged")
+    r_pg = _cp(src_snap, pg_diff, stage="staged")
     assert r_pg["ok"] is False and any("exact snapshot mismatch" in g for g in r_pg["gaps"])
 
-    # 491116dd + repro #6: post-cutover requires provider=True, doctor, MCP, Shortwave>=2, post external-state v2, S1 receipt!
+    # Post-cutover requires active gateway + active timers (oneshot services may be idle), provider DISABLED,
+    # doctor, MCP, Shortwave>=2, bound external-state v2, and bound S1 receipt!
     post_tgt = json.loads(json.dumps(tgt_snap))
     post_tgt["listeners_meta"]["ports"]["14011"] = ["127.0.0.1"]
     post_tgt["listeners_meta"]["ports"]["14012"] = ["100.82.208.87"]
     post_tgt["listeners_meta"]["ports"]["18765"] = ["127.0.0.1"]
-    post_tgt["services"]["signal-cli-hermes.service"]["running"] = True
+    for u in parity_mod.POST_CUTOVER_ACTIVE_NIXOS_UNITS:
+        post_tgt["services"][u]["running"] = True
+    # Oneshot services may be idle between timer ticks while timers are active!
+    post_tgt["services"]["hermes-memory-journal.service"]["running"] = False
+    post_tgt["services"]["hermes-gateway-fork-invariants.service"]["running"] = False
     r_post_missing = parity_mod.check_parity(src_snap, post_tgt, manifest_keys, transforms, stage="post-cutover")
-    assert r_post_missing["ok"] is False and len(r_post_missing["gaps"]) >= 6
+    assert r_post_missing["ok"] is False and len(r_post_missing["gaps"]) >= 5
 
-    post_tgt["paseo_hermes_provider"]["explicit_enabled"] = True
     full_doc = {p: True for p in parity_mod.BASELINE_GREEN_PROVIDERS}
     full_mcp = dict(parity_mod.DEFAULT_MIN_MCP_TOOLS)
-    full_post_inv = {"schema_version": 2, "hosts": {"vps-hub": {"commands": {}, "hermes_absolute_mac_symlinks": []}}}
     full_s1 = {
+        "run_id": run_id,
+        "host": "bigmac",
+        "collected_at_utc": tgt_snap["collected_at_utc"],
+        "receipt_sha256": "b" * 64,
         "source_uri": parity_mod.EXPECTED_S1_LEGACY_URI,
         "replay_created": False,
         "replay_hash_match": True,
@@ -591,17 +723,32 @@ def test_full_parity_blocks_every_adversary_candidate(tmp_path: Path):
         "bad_stream_preserved": True,
         "post_checkpoint_id": 296826,
     }
-    r_post_ok = parity_mod.check_parity(
-        src_snap, post_tgt, manifest_keys, transforms, stage="post-cutover",
+    r_post_ok = _cp(
+        src_snap, post_tgt, stage="post-cutover",
         doctor_green_map=full_doc, mcp_tool_counts=full_mcp, shortwave_deliveries=2,
-        post_external_inventory=full_post_inv, s1_boundary_receipt=full_s1,
+        s1_boundary_receipt=full_s1,
     )
     assert r_post_ok["ok"] is True, r_post_ok
+
+    # Post-cutover corruptions MUST fail: gateway stopped, journal timer stopped, fork-invariants timer stopped,
+    # Paseo provider enabled (duplicate owner risk), minimal unbound receipts!
+    for stopped_u in ("hermes-gateway.service", "hermes-memory-journal.timer", "hermes-gateway-fork-invariants.timer"):
+        bad_p = json.loads(json.dumps(post_tgt))
+        bad_p["services"][stopped_u]["running"] = False
+        assert _cp(src_snap, bad_p, stage="post-cutover", doctor_green_map=full_doc, mcp_tool_counts=full_mcp, shortwave_deliveries=2, s1_boundary_receipt=full_s1)["ok"] is False
+
+    dup_owner = json.loads(json.dumps(post_tgt))
+    dup_owner["paseo_hermes_provider"]["explicit_enabled"] = True
+    assert _cp(src_snap, dup_owner, stage="post-cutover", doctor_green_map=full_doc, mcp_tool_counts=full_mcp, shortwave_deliveries=2, s1_boundary_receipt=full_s1)["ok"] is False
+
+    unbound_s1 = dict(full_s1)
+    unbound_s1.pop("run_id")
+    assert _cp(src_snap, post_tgt, stage="post-cutover", doctor_green_map=full_doc, mcp_tool_counts=full_mcp, shortwave_deliveries=2, s1_boundary_receipt=unbound_s1)["ok"] is False
 
 
 def test_final_cutover_and_rollback_drain_and_funnel_probe(tmp_path: Path):
     drain_mod = _load_script("hermes-migrate-drain")
-    # 6b2ac615: final-cutover mode MUST NOT ignore gateway/xai/signal/s1 daemons!
+    # final-cutover mode MUST NOT ignore gateway/xai/signal/s1 daemons!
     assert drain_mod._is_final_writer_cmd("/home/djbclark/.local/bin/hermes gateway run") is True
     assert drain_mod._is_final_writer_cmd("python3 /opt/xai_oauth_bridge.py") is True
     assert drain_mod._is_final_writer_cmd("python3 /home/djbclark/ops/site-public-djbclark/bin/s1_hermes.py sink") is True
@@ -611,23 +758,32 @@ def test_final_cutover_and_rollback_drain_and_funnel_probe(tmp_path: Path):
     h.mkdir()
     paseo_cfg = tmp_path / "paseo.json"
     paseo_cfg.write_text(json.dumps({"agents": {"providers": {}}}))
-    # Final cutover rejects Paseo Hermes provider lacking explicit enabled=false!
-    with mock.patch.object(drain_mod, "check_launchd_final_stopped", return_value=([], None)), \
+    # Final modes MUST reject --skip-*-check and --allow-absent with exit 2!
+    assert drain_mod.main(["--mode", "final-cutover", "--hermes-home", str(h), "--skip-process-check"]) == 2
+    assert drain_mod.main(["--mode", "rollback-vps", "--hermes-home", str(h), "--allow-absent"]) == 2
+
+    # Final cutover rejects Paseo Hermes provider lacking explicit enabled=false (using mocks, no --skip flags!)
+    with mock.patch.object(drain_mod, "check_processes", return_value=([], None)), \
+         mock.patch.object(drain_mod, "check_launchd_final_stopped", return_value=([], None)), \
          mock.patch.object(drain_mod, "check_ports_closed", return_value=([], None)):
-        rc = drain_mod.main([
-            "--mode", "final-cutover", "--hermes-home", str(h), "--paseo-config", str(paseo_cfg), "--skip-process-check",
-        ])
+        rc = drain_mod.main(["--mode", "final-cutover", "--hermes-home", str(h), "--paseo-config", str(paseo_cfg)])
         assert rc == 1
+
+    # Loaded-idle launchd job (e.g. com.djbclark.s1-ingest waiting) MUST FAIL final-cutover!
+    idle_proc = subprocess.CompletedProcess(["launchctl"], 0, stdout="state = waiting\n", stderr="")
+    list_proc = subprocess.CompletedProcess(["launchctl"], 0, stdout="", stderr="")
+    with mock.patch.object(drain_mod, "_run_argv", side_effect=[idle_proc] * len(drain_mod.BIGMAC_FINAL_STOP_LABELS) + [list_proc]):
+        blk, err = drain_mod.check_launchd_final_stopped()
+        assert err is None and any("still loaded" in b for b in blk)
 
     # Probe error in final-cutover returns exit 2 (hold)!
     paseo_cfg.write_text(json.dumps({"agents": {"providers": {"hermes": {"enabled": False}}}}))
-    with mock.patch.object(drain_mod, "check_launchd_final_stopped", return_value=([], "launchctl failed")):
-        rc = drain_mod.main([
-            "--mode", "final-cutover", "--hermes-home", str(h), "--paseo-config", str(paseo_cfg), "--skip-process-check",
-        ])
+    with mock.patch.object(drain_mod, "check_processes", return_value=([], None)), \
+         mock.patch.object(drain_mod, "check_launchd_final_stopped", return_value=([], "launchctl failed")):
+        rc = drain_mod.main(["--mode", "final-cutover", "--hermes-home", str(h), "--paseo-config", str(paseo_cfg)])
         assert rc == 2
 
-    # site383-funnel: bin/funnel_probe.sh fails closed (exit 2) on unknown label or missing inventory host!
+    # bin/funnel_probe.sh fails closed (exit 2) on unknown label or missing inventory host!
     funnel = BIN_DIR / "funnel_probe.sh"
     assert funnel.is_file() and os.access(funnel, os.X_OK)
     r_unk = subprocess.run([str(funnel), "no-such-label"], capture_output=True, text=True, timeout=10, check=False)
@@ -641,7 +797,7 @@ def test_final_cutover_and_rollback_drain_and_funnel_probe(tmp_path: Path):
     assert "watchdogd_is_mac_funnel_host" in tmpl
     assert '"saner-mcp", "claude-mcp"' in tmpl
 
-    # ba721810: healthy saner/claude + dead hermes MUST fail (no aggregate-any masking!)
+    # Healthy saner/claude + dead hermes MUST fail (no aggregate-any masking!)
     fake_bin = tmp_path / "fakebin"
     fake_bin.mkdir()
     fake_curl = fake_bin / "curl"
@@ -669,15 +825,21 @@ def test_final_cutover_and_rollback_drain_and_funnel_probe(tmp_path: Path):
     assert r_masked.returncode == 1, f"dead hermes masked by healthy saner/claude! stdout={r_masked.stdout}"
     r_macs_only = subprocess.run([str(funnel), "saner-mcp", "claude-mcp"], env=fenv, capture_output=True, text=True, timeout=15, check=False)
     assert r_macs_only.returncode == 0, f"healthy saner/claude should pass: {r_macs_only.stdout}"
+    # Global FUNNEL_HOST=vps.example.test MUST NOT override saner-mcp/claude-mcp host!
+    fenv_global = dict(fenv, FUNNEL_HOST="vps-override.example.test")
+    fenv_global.pop("SANER_MCP_HOST", None)
+    r_saner_global = subprocess.run([str(funnel), "saner-mcp"], env=fenv_global, capture_output=True, text=True, timeout=15, check=False)
+    assert "bigmac.greyhound-sidemirror.ts.net" in r_saner_global.stdout and "vps-override.example.test" not in r_saner_global.stdout
 
-    # site383-supp B2: exact OAuth redirect_uri parser rejects suffix hosts, userinfo, and fragments (example host)
+    # Exact OAuth redirect_uri parser rejects suffix hosts, userinfo/@, fragments, unapproved paths, and multiple values
     ep_mod = _load_script("hermes-migrate-endpoints")
     exp = "http://192.0.2.10:9119"
     assert ep_mod._exact_redirect_uri_matches("http://192.0.2.10:9119/api/auth/oauth/callback", exp) is True
     assert ep_mod._exact_redirect_uri_matches("http://192.0.2.10:9119.evil/api/auth/oauth/callback", exp) is False
+    assert ep_mod._exact_redirect_uri_matches("http://192.0.2.10:9119@evil.example/not-the-approved-callback", exp) is False
     assert ep_mod._exact_redirect_uri_matches("http://attacker@192.0.2.10:9119/api/auth/oauth/callback", exp) is False
     assert ep_mod._exact_redirect_uri_matches("http://192.0.2.10:9119/api/auth/oauth/callback#frag", exp) is False
-    assert ep_mod._exact_redirect_uri_matches("http://192.0.2.10:9119/unapproved", exp) is False
+    assert ep_mod._exact_redirect_uri_matches("http://192.0.2.10:9119/not-the-approved-callback", exp) is False
 
 
 def test_baseline_compare_only_non_vacuous():
@@ -726,7 +888,7 @@ def test_endpoints_dashboard_signing_secret_status_and_litellm_gate(tmp_path: Pa
                 self.end_headers()
             elif self.path == "/api/auth/oauth/login":
                 self.send_response(302)
-                self.send_header("Location", f"https://portal.nousresearch.com/auth?redirect_uri=http://127.0.0.1:{port}/cb")
+                self.send_header("Location", f"https://portal.nousresearch.com/auth?redirect_uri=http://127.0.0.1:{port}/api/auth/oauth/callback")
                 self.end_headers()
             elif self.path == "/v1/models":
                 if self.headers.get("Authorization") != f"Bearer {gate_tok}":

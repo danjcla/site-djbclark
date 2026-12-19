@@ -11,16 +11,16 @@ Produces a secret-free JSON snapshot on macOS (bigmac/mac) or NixOS (vps-hub):
   - Nested ~/.hermes/hermes-agent repo commit & status separately.
   - Deep sanitized auth.json structure across active_provider, suppressed_sources, providers,
     AND credential_pool (provider buckets, entry counts, non-secret identity/status fields,
-    and recursive token-presence leaves; never secret values) (C2 / 09f10d10).
+    and recursive token-presence leaves; never secret values).
   - Full sanitized config.yaml tree (providers, endpoints, fallback order, plugins, platform
     settings, MCP servers, Signal enabled flag, dashboard.basic_auth.username + SHA-256 of
-    scrypt password_hash without exposing the hash) (C2 / eda4f64c).
+    scrypt password_hash without exposing the hash).
   - Full 36-job cron/jobs.json inventory (id, name, enabled, schedule, raw & canonical payload
     digests, script path, shebang/interpreter existence, and referenced tool dependencies) (C2).
   - Recursive sensitive-file mode scan by filename AND content key names (never values) across
     ~/.hermes (google_*, mcp-tokens/, auth/config/.env backups, Gmail OAuth), ~/.basic-memory
     (active & backup memory.db/WAL/SHM), ~/.bailian (config.json), and ~/.local/share/signal-cli
-    (dir 0700) (G2 / 0a377c95 / bc778d14).
+    (dir 0700).
   - ALL authoritative SQLite DBs under ~/.hermes (state.db, projects.db, usage.db,
     gmail_index_v2.db, profile DBs): PRAGMA quick_check + per-table row counts.
   - Live sudo-secretspec broker key presence booleans (never values) (B5).
@@ -31,7 +31,7 @@ Produces a secret-free JSON snapshot on macOS (bigmac/mac) or NixOS (vps-hub):
   - Paseo Hermes provider enabled state (~/.paseo/config.json) + unmanaged
     com.nousresearch.hermes.runtime.* jobs on all three hosts.
   - xAI OAuth refresher state (process_active, auth_json_present, loopback /v1/models HTTP
-    status 200 vs 502, functional, broken_running, and all xAI-capable processes) (C4/63f7a6d9).
+    status 200 vs 502, functional, broken_running, and all xAI-capable processes).
   - External integration state: LiteLLM PostgreSQL :5433 (reachability, public tables,
     selected non-secret row counts), Basic Memory (~/.basic-memory, ~/kb/md, ~/hermes-memory),
     arXiv (~/.local/share/arxiv-papers), skill-everywhere (~/.local/share/skill-everywhere/skills),
@@ -68,28 +68,45 @@ except ImportError:
 
 SCHEMA = 4
 
-# Closed exclusion allowlist for the ~/.hermes whole-tree manifest (A1).
-# Every exclusion MUST have a documented reason; parity fails closed on unknown exclusions.
-CLOSED_EXCLUSION_ALLOWLIST: dict[str, str] = {
-    ".git": "Tracked separately with full HEAD/remote/porcelain/index/refs/fsck manifest in git_worktree (G1)",
-    "hermes-agent": "Nested clean upstream/fork repo tracked separately by commit SHA in hermes_agent_repo",
+# Closed exclusion allowlist for the ~/.hermes whole-tree manifest (A1 / M3).
+# Top-level exclusions are anchored strictly to ~/.hermes/<name> (NEVER matched inside skills/plugins!).
+TOP_LEVEL_EXCLUSION_ALLOWLIST: dict[str, str] = {
+    ".git": "Tracked separately with full HEAD/remote/porcelain/index/refs/fsck manifest in git_worktree",
+    "hermes-agent": "Nested clean repo tracked separately by commit/clean/remote in hermes_agent_repo",
     "tools": "OS/architecture-specific downloaded binaries (Node/Python/FFmpeg); re-provisioned natively on Linux",
     "installs": "OS/architecture-specific Hermes-managed binary/runtime installs; re-provisioned natively on Linux",
     "cache": "Regenerable runtime caches (uv, browser-use, scratch, model/tool discovery caches)",
     "image_cache": "Regenerable media cache",
     "audio_cache": "Regenerable media cache",
+    "logs": "Volatile runtime log files",
     "models_dev_cache.json": "Regenerable model metadata cache",
     "models_dev_cache.etag": "Regenerable model metadata cache ETag",
     "provider_models_cache.json": "Regenerable provider model list cache",
     "context_length_cache.yaml": "Regenerable model context-length cache",
+}
+ANY_DEPTH_EXCLUSION_ALLOWLIST: dict[str, str] = {
     "node_modules": "Reproducible language runtime dependencies; re-installed natively on Linux",
     ".venv": "OS/architecture-specific Python virtualenv; re-provisioned natively on Linux",
     "venv": "OS/architecture-specific Python virtualenv; re-provisioned natively on Linux",
     "__pycache__": "Reproducible Python bytecode cache",
-    "logs": "Volatile runtime log files",
     ".DS_Store": "macOS Finder metadata file",
 }
-VOLATILE_FILE_SUFFIXES = (".log", ".pid", ".sock", ".lock", "-wal", "-shm", ".pyc")
+CLOSED_EXCLUSION_ALLOWLIST: dict[str, str] = {
+    **{f"/{k}": v for k, v in TOP_LEVEL_EXCLUSION_ALLOWLIST.items()},
+    **ANY_DEPTH_EXCLUSION_ALLOWLIST,
+}
+VOLATILE_FILE_SUFFIXES = (".log", ".pid", ".sock", "-wal", "-shm", ".pyc")
+
+# Allowlist of known-safe leaf keys in config.yaml (M2: deny-by-default sanitizer; never leak unknown keys/args/queries!)
+SAFE_CONFIG_LEAF_KEYS = {
+    "default", "provider", "model", "enabled", "disabled", "host", "bind", "port",
+    "public_url", "base_url", "url", "endpoint", "username", "name", "type",
+    "transport", "command", "timeout", "max_tokens", "context_length",
+    "reasoning_effort", "region", "workspace", "schedule", "every", "timezone",
+    "fallback_providers", "skill_dirs", "extra_skill_dirs",
+}
+URL_CONFIG_KEYS = {"public_url", "base_url", "url", "endpoint"}
+VALID_KEY_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]{1,63}$")
 
 # Named paths/prefixes where validated /Users/<user> -> /home/<user> canonicalization is allowed.
 CANONICAL_PATH_EXACT = {"config.yaml", "cron/jobs.json", ".env"}
@@ -342,12 +359,13 @@ def _scan_content_secret_keys(path: Path) -> list[str]:
         if not s or s.startswith("#"):
             continue
         m_env = ENV_LINE_RE.match(s)
-        if m_env and _is_sensitive_key(m_env.group(1)):
+        if m_env and VALID_KEY_IDENT_RE.match(m_env.group(1)) and _is_sensitive_key(m_env.group(1)):
             found.add(m_env.group(1))
             continue
         if ":" in s:
             k = s.split(":", 1)[0].strip().lstrip("- ").strip("'\"")
-            if k and len(k) < 80 and _is_sensitive_key(k):
+            # M2: emit ONLY fixed valid identifier key names, never free-text fragments!
+            if VALID_KEY_IDENT_RE.match(k) and _is_sensitive_key(k):
                 found.add(k)
     return sorted(found)
 
@@ -390,28 +408,98 @@ def redact_git_url(url: str) -> str:
     return url
 
 
-def inspect_hermes_git(hermes_home: Path) -> dict[str, Any]:
-    """Inspect top-level ~/.hermes Git worktree without printing any file contents (G1)."""
+def _scan_git_internal_manifest(git_dir: Path) -> dict[str, Any]:
+    """Build recursive type/size/sha256 manifest of .git internals (index, objects incl. unreachable, refs, logs/reflogs, redacted config)."""
+    objects: dict[str, dict[str, Any]] = {}
+    reflogs: dict[str, dict[str, Any]] = {}
+    refs_files: dict[str, dict[str, Any]] = {}
+    meta_files: dict[str, dict[str, Any]] = {}
+
+    def _entry(p: Path, *, redact_config: bool = False) -> dict[str, Any]:
+        try:
+            st = p.lstat()
+        except OSError:
+            return {"type": "missing", "size": 0, "sha256": None}
+        if p.is_symlink():
+            try:
+                tgt = os.readlink(p)
+            except OSError:
+                tgt = ""
+            return {"type": "symlink", "size": len(tgt), "sha256": _sha256_bytes(tgt.encode("utf-8"))}
+        if redact_config:
+            try:
+                raw = p.read_text(encoding="utf-8", errors="replace")
+                redacted = "\n".join(redact_git_url(ln) if "://" in ln else ln for ln in raw.splitlines())
+                return {"type": "file", "size": len(redacted.encode("utf-8")), "sha256": _sha256_bytes(redacted.encode("utf-8"))}
+            except OSError:
+                return {"type": "file", "size": st.st_size, "sha256": None}
+        return {"type": "file", "size": st.st_size, "sha256": _sha256_file(p)}
+
+    for name in ("HEAD", "index", "packed-refs"):
+        fp = git_dir / name
+        if fp.exists() or fp.is_symlink():
+            meta_files[name] = _entry(fp)
+    cfg_p = git_dir / "config"
+    if cfg_p.exists() or cfg_p.is_symlink():
+        meta_files["config"] = _entry(cfg_p, redact_config=True)
+
+    for sub, target_map in (("objects", objects), ("logs", reflogs), ("refs", refs_files)):
+        base = git_dir / sub
+        if not base.is_dir():
+            continue
+        for root_s, dirs, files in os.walk(base):
+            dirs.sort()
+            files.sort()
+            root_p = Path(root_s)
+            for fn in files:
+                fp = root_p / fn
+                rel = str(fp.relative_to(git_dir))
+                target_map[rel] = _entry(fp)
+
+    def _map_sha(m: dict[str, Any]) -> str:
+        return _sha256_bytes(json.dumps(m, sort_keys=True, separators=(",", ":")).encode("utf-8"))
+
+    manifest = {
+        "meta_files": meta_files,
+        "refs_files": refs_files,
+        "objects": objects,
+        "reflogs": reflogs,
+        "objects_file_count": len(objects),
+        "reflogs_file_count": len(reflogs),
+        "objects_manifest_sha256": _map_sha(objects),
+        "reflogs_manifest_sha256": _map_sha(reflogs),
+    }
+    manifest["internal_manifest_sha256"] = _map_sha({
+        "meta_files": meta_files,
+        "refs_files": refs_files,
+        "objects_manifest_sha256": manifest["objects_manifest_sha256"],
+        "reflogs_manifest_sha256": manifest["reflogs_manifest_sha256"],
+    })
+    return manifest
+
+
+def inspect_hermes_git(hermes_home: Path, *, git_snapshot_tar: Path | None = None) -> dict[str, Any]:
+    """Inspect top-level ~/.hermes Git worktree strictly read-only (--no-optional-locks, L1)."""
     git_entry = hermes_home / ".git"
     if not git_entry.exists():
         return {"is_git_repo": False}
-    head_p = _run_argv(["git", "-C", str(hermes_home), "rev-parse", "HEAD"])
+    head_p = _run_argv(["git", "--no-optional-locks", "-C", str(hermes_home), "rev-parse", "HEAD"])
     if not head_p or head_p.returncode != 0:
         return {"is_git_repo": True, "error": "git rev-parse HEAD failed"}
     head_sha = head_p.stdout.strip()
-    branch_p = _run_argv(["git", "-C", str(hermes_home), "rev-parse", "--abbrev-ref", "HEAD"])
+    branch_p = _run_argv(["git", "--no-optional-locks", "-C", str(hermes_home), "rev-parse", "--abbrev-ref", "HEAD"])
     branch = branch_p.stdout.strip() if branch_p and branch_p.returncode == 0 else None
 
-    rem_p = _run_argv(["git", "-C", str(hermes_home), "remote", "get-url", "origin"])
+    rem_p = _run_argv(["git", "--no-optional-locks", "-C", str(hermes_home), "remote", "get-url", "origin"])
     remote_name = "origin"
     remote_raw = rem_p.stdout.strip() if rem_p and rem_p.returncode == 0 else ""
     remote_redacted = redact_git_url(remote_raw)
     remote_sha256 = _sha256_bytes(remote_redacted.encode("utf-8")) if remote_redacted else None
 
-    # Use -z so filenames with spaces/escapes are parsed unambiguously
+    # Use --no-optional-locks -z so read-only baseline NEVER mutates .git/index (L1)!
     try:
         st_raw = subprocess.run(
-            ["git", "-C", str(hermes_home), "status", "--porcelain=v1", "-z"],
+            ["git", "--no-optional-locks", "-C", str(hermes_home), "status", "--porcelain=v1", "-z"],
             capture_output=True, timeout=30, check=False,
         )
     except (OSError, subprocess.SubprocessError) as exc:
@@ -431,7 +519,6 @@ def inspect_hermes_git(hermes_home: Path) -> dict[str, Any]:
         code = tok[:2].decode("utf-8", errors="replace")
         rel = tok[3:].decode("utf-8", errors="replace")
         if code[0] in ("R", "C") and i < len(tokens):
-            # Rename/copy has an extra NUL-separated orig path
             i += 1
         entries.append({"status": code, "path": rel})
         full = hermes_home / rel
@@ -457,19 +544,18 @@ def inspect_hermes_git(hermes_home: Path) -> dict[str, Any]:
             porcelain_digests[rel] = {"type": "deleted"}
     entries.sort(key=lambda e: (e["path"], e["status"]))
 
-    # .git/index digest, refs digest, count-objects, fsck --no-dangling
-    git_dir_p = _run_argv(["git", "-C", str(hermes_home), "rev-parse", "--git-dir"])
+    git_dir_p = _run_argv(["git", "--no-optional-locks", "-C", str(hermes_home), "rev-parse", "--git-dir"])
     git_dir = (hermes_home / git_dir_p.stdout.strip()) if git_dir_p and git_dir_p.returncode == 0 else git_entry
     index_sha256 = _sha256_file(git_dir / "index") if (git_dir / "index").is_file() else None
 
-    refs_p = _run_argv(["git", "-C", str(hermes_home), "show-ref"])
+    refs_p = _run_argv(["git", "--no-optional-locks", "-C", str(hermes_home), "show-ref"])
     refs_sha256 = (
         _sha256_bytes("\n".join(sorted(refs_p.stdout.splitlines())).encode("utf-8"))
         if refs_p and refs_p.returncode in (0, 1)
         else None
     )
 
-    co_p = _run_argv(["git", "-C", str(hermes_home), "count-objects", "-v"])
+    co_p = _run_argv(["git", "--no-optional-locks", "-C", str(hermes_home), "count-objects", "-v"])
     count_objects: dict[str, str] = {}
     if co_p and co_p.returncode == 0:
         for line in co_p.stdout.splitlines():
@@ -477,8 +563,18 @@ def inspect_hermes_git(hermes_home: Path) -> dict[str, Any]:
                 k, v = line.split(":", 1)
                 count_objects[k.strip()] = v.strip()
 
-    fsck_p = _run_argv(["git", "-C", str(hermes_home), "fsck", "--no-dangling"], timeout_s=60.0)
+    fsck_p = _run_argv(["git", "--no-optional-locks", "-C", str(hermes_home), "fsck", "--no-dangling"], timeout_s=60.0)
     fsck_ok = bool(fsck_p and fsck_p.returncode == 0)
+    internal_manifest = _scan_git_internal_manifest(git_dir) if git_dir.is_dir() else {}
+
+    tar_sha: str | None = None
+    tar_size: int | None = None
+    if git_snapshot_tar is not None and git_snapshot_tar.is_file():
+        tar_sha = _sha256_file(git_snapshot_tar)
+        try:
+            tar_size = git_snapshot_tar.stat().st_size
+        except OSError:
+            tar_size = None
 
     return {
         "is_git_repo": True,
@@ -494,6 +590,9 @@ def inspect_hermes_git(hermes_home: Path) -> dict[str, Any]:
         "refs_sha256": refs_sha256,
         "count_objects": count_objects,
         "fsck_ok": fsck_ok,
+        "git_internal_manifest": internal_manifest,
+        "git_snapshot_tar_sha256": tar_sha,
+        "git_snapshot_tar_size": tar_size,
     }
 
 
@@ -501,9 +600,9 @@ def inspect_hermes_agent_repo(hermes_home: Path) -> dict[str, Any]:
     agent_dir = hermes_home / "hermes-agent"
     if not agent_dir.is_dir():
         return {"present": False}
-    head_p = _run_argv(["git", "-C", str(agent_dir), "rev-parse", "HEAD"])
-    st_p = _run_argv(["git", "-C", str(agent_dir), "status", "--porcelain"])
-    rem_p = _run_argv(["git", "-C", str(agent_dir), "remote", "get-url", "origin"])
+    head_p = _run_argv(["git", "--no-optional-locks", "-C", str(agent_dir), "rev-parse", "HEAD"])
+    st_p = _run_argv(["git", "--no-optional-locks", "-C", str(agent_dir), "status", "--porcelain"])
+    rem_p = _run_argv(["git", "--no-optional-locks", "-C", str(agent_dir), "remote", "get-url", "origin"])
     rem_red = redact_git_url(rem_p.stdout.strip()) if rem_p and rem_p.returncode == 0 else None
     return {
         "present": True,
@@ -614,30 +713,74 @@ def inspect_auth_json(auth_path: Path) -> dict[str, Any]:
     }
 
 
-def _sanitize_config_node(node: Any, path_prefix: str = "") -> Any:
+def _sanitize_url_leaf(val: str) -> str:
+    """Strip userinfo, query string, and fragment from any URL leaf (M2)."""
+    canon = _canonicalize_text_paths(val)
+    if "://" in canon:
+        parsed = urllib.parse.urlsplit(canon)
+        host = parsed.hostname or ""
+        if parsed.port:
+            host = f"{host}:{parsed.port}"
+        return urllib.parse.urlunsplit((parsed.scheme, host, parsed.path, "", ""))
+    return canon
+
+
+def _sanitize_config_node(node: Any, path_prefix: str = "", key_name: str = "") -> Any:
+    """Allowlist-based config.yaml sanitizer (M2): keeps only known-safe scalar leaves;
+    masks args lists, headers/env blocks, URL queries/userinfo, and any unrecognized string keys."""
     if isinstance(node, dict):
         out: dict[str, Any] = {}
         for k in sorted(node.keys()):
             ks = str(k)
+            k_low = ks.lower()
             full_key = f"{path_prefix}.{ks}" if path_prefix else ks
             v = node[k]
             if ks == "password_hash" and isinstance(v, str):
-                # Prove exact scrypt hash preservation without exposing the hash string itself.
                 out["password_hash_sha256"] = _sha256_bytes(v.encode("utf-8"))
                 out["password_hash_scheme"] = v.split("$", 1)[0] if "$" in v else "present"
+            elif k_low in ("args", "headers", "env", "http_headers"):
+                # Mask entire args/headers/env values by count/keys only (never leak CLI tokens or X-Api-Key!)
+                if isinstance(v, list):
+                    out[ks] = {"redacted_list": True, "count": len(v)}
+                elif isinstance(v, dict):
+                    out[ks] = {"redacted_map": True, "keys": sorted(str(hk) for hk in v.keys())}
+                else:
+                    out[ks] = {"redacted": True, "present": bool(v)}
             elif _is_sensitive_key(ks) and not isinstance(v, (dict, list)):
                 if isinstance(v, str) and (v.startswith("${") or v.startswith("os.environ/")):
                     out[ks] = v
                 else:
-                    out[ks] = {"secret_present": bool(v)}
+                    out[ks] = {"redacted": True, "present": bool(v)}
+            elif isinstance(v, (dict, list)):
+                out[ks] = _sanitize_config_node(v, full_key, ks)
+            elif isinstance(v, (bool, int, float)) or v is None:
+                out[ks] = v
+            elif isinstance(v, str):
+                if k_low in URL_CONFIG_KEYS:
+                    out[ks] = _sanitize_url_leaf(v)
+                elif k_low in SAFE_CONFIG_LEAF_KEYS:
+                    out[ks] = _canonicalize_text_paths(v)
+                elif v.startswith("${") or v.startswith("os.environ/"):
+                    out[ks] = v
+                else:
+                    # Deny-by-default: unrecognized string leaf (e.g. X-Api-Key, PASSPHRASE) redacted!
+                    out[ks] = {"redacted": True, "present": bool(v.strip())}
             else:
-                out[ks] = _sanitize_config_node(v, full_key)
+                out[ks] = {"redacted": True, "present": True}
         return out
     if isinstance(node, list):
-        return [_sanitize_config_node(x, path_prefix) for x in node]
+        if key_name.lower() == "args":
+            return {"redacted_list": True, "count": len(node)}
+        return [_sanitize_config_node(x, path_prefix, key_name) for x in node]
+    if isinstance(node, (bool, int, float)) or node is None:
+        return node
     if isinstance(node, str):
-        return _canonicalize_text_paths(node)
-    return node
+        if key_name.lower() in URL_CONFIG_KEYS:
+            return _sanitize_url_leaf(node)
+        if key_name.lower() in SAFE_CONFIG_LEAF_KEYS:
+            return _canonicalize_text_paths(node)
+        return {"redacted": True, "present": bool(node.strip())}
+    return {"redacted": True, "present": True}
 
 
 def parse_config_yaml(cfg_path: Path) -> dict[str, Any]:
@@ -812,13 +955,14 @@ def inspect_whole_tree_manifest(hermes_home: Path) -> tuple[dict[str, Any], dict
     for root, dirs, files in os.walk(hermes_home, followlinks=False):
         root_p = Path(root)
         rel_root = root_p.relative_to(hermes_home)
+        is_top_level = str(rel_root) == "."
 
-        # Record non-excluded directories (including symlinks to directories!)
         kept_dirs: list[str] = []
         for d in sorted(dirs):
             dp = root_p / d
-            rel = str(rel_root / d) if str(rel_root) != "." else d
-            if d in CLOSED_EXCLUSION_ALLOWLIST:
+            rel = str(rel_root / d) if not is_top_level else d
+            # M3: Top-level exclusions apply ONLY at ~/.hermes/<name>, never inside skills/plugins!
+            if (is_top_level and d in TOP_LEVEL_EXCLUSION_ALLOWLIST) or d in ANY_DEPTH_EXCLUSION_ALLOWLIST:
                 continue
             if dp.is_symlink():
                 try:
@@ -849,10 +993,11 @@ def inspect_whole_tree_manifest(hermes_home: Path) -> tuple[dict[str, Any], dict
         dirs[:] = kept_dirs
 
         for fn in sorted(files):
-            if fn in CLOSED_EXCLUSION_ALLOWLIST or fn.endswith(VOLATILE_FILE_SUFFIXES):
+            rel = str(rel_root / fn) if not is_top_level else fn
+            is_runtime_lock = fn.endswith(".lock") and (is_top_level or str(rel_root) == "state")
+            if (is_top_level and fn in TOP_LEVEL_EXCLUSION_ALLOWLIST) or fn in ANY_DEPTH_EXCLUSION_ALLOWLIST or fn.endswith(VOLATILE_FILE_SUFFIXES) or is_runtime_lock:
                 continue
             fp = root_p / fn
-            rel = str(rel_root / fn) if str(rel_root) != "." else fn
             try:
                 st = fp.lstat()
             except OSError:
@@ -998,7 +1143,7 @@ def inspect_basic_memory(bm_dir: Path, kb_md_dir: Path, hermes_mem_dir: Path, se
     mem_db = bm_dir / "memory.db"
     if mem_db.is_file():
         res["memory_db"] = inspect_sqlite_db(mem_db)
-    # Audit active + historical backup memory.db* (including WAL/SHM & backup-* dirs) (0a377c95 / site383-supp A2)
+    # Audit active + historical backup memory.db* (including WAL/SHM & backup-* dirs)
     db_files: dict[str, str] = {}
     backup_dbs: dict[str, Any] = {}
     for p in sorted(bm_dir.rglob("memory.db*")):
@@ -1139,7 +1284,7 @@ def _read_proc_environ_last_tz(pid: int) -> str | None:
 def _inspect_systemd_unit(unit: str) -> dict[str, Any]:
     props = [
         "LoadState", "ActiveState", "SubState", "Result", "User",
-        "MainPID", "ExecMainStartTimestampMonotonic", "NRestarts", "Environment",
+        "MainPID", "ExecMainStatus", "ExecMainStartTimestampMonotonic", "NRestarts", "Environment",
     ]
     proc = _run_argv(["systemctl", "show", unit, *[f"--property={p}" for p in props]])
     if proc is None or proc.returncode != 0:
@@ -1152,8 +1297,11 @@ def _inspect_systemd_unit(unit: str) -> dict[str, Any]:
     pid = int(vals.get("MainPID", "0") or "0")
     active = vals.get("ActiveState", "")
     sub = vals.get("SubState", "")
-    running = active == "active" and sub == "running" and pid > 0
-    # B8: Prefer /proc/<MainPID>/environ (last TZ= wins); fallback to unit Environment (last TZ= wins)
+    if unit.endswith(".timer"):
+        running = active == "active" and sub in ("waiting", "running")
+    else:
+        running = active == "active" and sub == "running" and pid > 0
+    # Prefer /proc/<MainPID>/environ (last TZ= wins); fallback to unit Environment (last TZ= wins)
     tz: str | None = None
     tz_source: str | None = None
     if running and pid > 0:
@@ -1172,9 +1320,10 @@ def _inspect_systemd_unit(unit: str) -> dict[str, Any]:
         "active_state": active,
         "sub_state": sub,
         "result": vals.get("Result", ""),
+        "exec_main_status": int(vals.get("ExecMainStatus", "0") or "0"),
         "user": vals.get("User", "") or None,
         "running": running,
-        "pid": pid if running else None,
+        "pid": pid if running and pid > 0 else None,
         "restarts": int(vals.get("NRestarts", "0") or "0"),
         "tz": tz,
         "tz_source": tz_source,
@@ -1223,7 +1372,7 @@ def _probe_xai_models_http() -> int | None:
 
 
 def _scan_xai_capable_processes() -> tuple[bool, list[dict[str, Any]], str | None]:
-    """Audit ALL processes capable of direct xai-oauth refresh; returns (scan_ok, list, error) (eaa30673)."""
+    """Audit ALL processes capable of direct xai-oauth refresh; returns (scan_ok, list, error)."""
     proc = _run_argv(["ps", "-eo", "pid=,args="], timeout_s=10.0)
     if proc is None or proc.returncode != 0:
         return False, [], "ps scan failed or timed out"
@@ -1244,6 +1393,12 @@ def _scan_xai_capable_processes() -> tuple[bool, list[dict[str, Any]], str | Non
             kind = "xai_oauth_bridge"
         elif "hermes gateway" in cmd or "hermes_cli.gateway" in cmd or "gateway.run" in cmd:
             kind = "hermes_gateway"
+        elif "hermes dashboard" in cmd:
+            kind = "hermes_dashboard"
+        elif "hermes mcp" in cmd or "hermes_mcp_plus.py" in cmd:
+            kind = "hermes_mcp"
+        elif "hermes chat" in cmd or "hermes run" in cmd or "hermes_cli" in cmd:
+            kind = "hermes_cli"
         elif "com.nousresearch.hermes.runtime" in cmd:
             kind = "unmanaged_paseo_hermes_runtime"
         if kind:
@@ -1541,6 +1696,7 @@ def collect_baseline(
     s1_dir: Path | None = None,
     pg_dump_sha256: str | None = None,
     git_bundle_sha256: str | None = None,
+    git_snapshot_tar: Path | None = None,
     run_id: str | None = None,
     phase: str | None = None,
     skip_broker: bool = False,
@@ -1606,7 +1762,7 @@ def collect_baseline(
         if isinstance(st, dict) and "load_state" in st
     }
 
-    git_wt = inspect_hermes_git(hermes_home)
+    git_wt = inspect_hermes_git(hermes_home, git_snapshot_tar=git_snapshot_tar)
     if git_bundle_sha256:
         git_wt["bundle_sha256"] = git_bundle_sha256
 
@@ -1657,7 +1813,7 @@ def collect_baseline(
 
 
 def compare_baselines(baseline: dict[str, Any], current: dict[str, Any], only_groups: list[str] | None) -> tuple[int, dict[str, Any]]:
-    """Non-vacuous baseline comparator (B9): checks probe_ok, required labels exist, and running==True."""
+    """Non-vacuous baseline comparator comparing stable fields only (B9 / M5)."""
     diffs: list[str] = []
     unverifiable: list[str] = []
 
@@ -1677,12 +1833,19 @@ def compare_baselines(baseline: dict[str, Any], current: dict[str, Any], only_gr
                     continue
                 if not c_svc.get("running", False):
                     diffs.append(f"out-of-scope label {lbl} is NOT running (must never be stopped)")
-                if b_svc.get("pid") != c_svc.get("pid") or b_svc.get("running") != c_svc.get("running"):
-                    diffs.append(f"out-of-scope label {lbl} changed: baseline={b_svc} current={c_svc}")
+                if b_svc.get("loaded") != c_svc.get("loaded") or b_svc.get("running") != c_svc.get("running"):
+                    diffs.append(f"out-of-scope label {lbl} stability changed: baseline_running={b_svc.get('running')} current_running={c_svc.get('running')}")
     else:
-        for key in ("tree_manifest_sha256", "env_keys", "services", "xai_refresher", "paseo_hermes_provider"):
+        # Compare stable configuration/identity fields (never volatile live PIDs/runs/state.db churn)
+        for key in ("env_keys", "paseo_hermes_provider"):
             if baseline.get(key) != current.get(key):
-                diffs.append(f"baseline field '{key}' changed between captures")
+                diffs.append(f"baseline stable field '{key}' changed between captures")
+        if (baseline.get("config") or {}).get("sha256") != (current.get("config") or {}).get("sha256"):
+            diffs.append("config.yaml sha256 changed between captures")
+        if (baseline.get("cron") or {}).get("count") != (current.get("cron") or {}).get("count"):
+            diffs.append("cron job count changed between captures")
+        if (baseline.get("xai_refresher") or {}).get("functional") != (current.get("xai_refresher") or {}).get("functional"):
+            diffs.append("xai_refresher functional state changed between captures")
 
     if unverifiable:
         return 2, {"ok": False, "unverifiable": unverifiable, "diffs": diffs}
@@ -1699,6 +1862,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--compare", type=Path, default=None, help="Compare current snapshot against a saved baseline JSON")
     parser.add_argument("--pg-dump-sha256", default=None, help="Optional SHA-256 of exported LiteLLM custom-format pg_dump")
     parser.add_argument("--git-bundle-sha256", default=None, help="Optional SHA-256 of Layer-1 immutable git bundle/snapshot")
+    parser.add_argument("--git-snapshot-tar", type=Path, default=None, help="Optional Layer-1 immutable .git snapshot tar to digest-bind")
     parser.add_argument("--run-id", default=None, help="Rollout run identifier binding baseline/target captures")
     parser.add_argument("--phase", default=None, help="Rollout phase label (baseline, staged, pre-release, post-cutover)")
     parser.add_argument("--skip-broker", action="store_true", help="Skip live sudo-secretspec check (offline fixture tests only)")
@@ -1720,6 +1884,7 @@ def main(argv: list[str] | None = None) -> int:
         only_groups=only_groups,
         pg_dump_sha256=args.pg_dump_sha256,
         git_bundle_sha256=args.git_bundle_sha256,
+        git_snapshot_tar=args.git_snapshot_tar,
         run_id=args.run_id,
         phase=args.phase,
         skip_broker=args.skip_broker,

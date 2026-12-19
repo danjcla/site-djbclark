@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Read-only Mac (bigmac AND mac) LiteLLM -> vps-hub xAI gate verification helper.
 
-Hardened against C4 & 5a095136 (both Macs use ~/.litellm/config.yaml):
+Hardened for dual-Mac LiteLLM routing (both Macs use ~/.litellm/config.yaml):
   - Structurally parses LiteLLM YAML `model_list` (no substring matching); requires
     `grok-sub` `api_base == http://100.82.208.87:14012/v1` and ZERO `127.0.0.1:14011` routes.
   - Uses a no-redirect HTTP handler so Bearer XAI_OAUTH_BRIDGE_TOKEN is never leaked across redirects.

@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Read-only endpoint verification helper for Hermes migration (.ade/rollout.toml).
 
-Hardened against C3, B12, 3301817a (dashboard signing-secret semantics), 15a98e8c (/api/status
-auth_providers/auth_flows), and 27b3f2fb (pre-cutover MCP proof is initialize + tools/list ONLY):
+Hardened for dashboard signing-secret semantics, /api/status auth_providers/auth_flows,
+and pre-cutover MCP safety (initialize + tools/list ONLY):
   1. Hermes MCP Funnel route (https://vps-hub.greyhound-sidemirror.ts.net:8443/hermes-mcp/mcp):
      - No-redirect HTTP handler (never leaks Bearer token across redirects, B12).
      - Unauthenticated POST MUST return 401/403.
@@ -173,11 +173,11 @@ def _check_signing_secret_quality(secret: str | None) -> tuple[bool, int | None,
     return True, len(decoded), None
 
 
-APPROVED_OAUTH_CALLBACK_PREFIXES = ("/api/auth/oauth/callback", "/auth/callback", "/callback", "/cb")
+APPROVED_OAUTH_CALLBACK_PATHS = ("/api/auth/oauth/callback", "/auth/callback", "/callback")
 
 
 def _exact_redirect_uri_matches(redirect_uri: str, expected_public_url: str) -> bool:
-    """Exact parsed scheme/host/port/callback-path check; rejects userinfo, suffix hosts & fragments (site383-supp B2)."""
+    """Exact parsed scheme/host/port/callback-path check; rejects userinfo, suffix hosts & fragments."""
     try:
         u = urllib.parse.urlsplit(redirect_uri)
         e = urllib.parse.urlsplit(expected_public_url)
@@ -199,7 +199,7 @@ def _exact_redirect_uri_matches(redirect_uri: str, expected_public_url: str) -> 
     if u_port != e_port:
         return False
     path = u.path or "/"
-    return any(path == pfx or path.startswith(pfx + "/") for pfx in APPROVED_OAUTH_CALLBACK_PREFIXES)
+    return path in APPROVED_OAUTH_CALLBACK_PATHS
 
 
 def check_dashboard_endpoint(
@@ -221,7 +221,7 @@ def check_dashboard_endpoint(
         }
     sig_ok, sig_bytes, sig_err = _check_signing_secret_quality(signing_secret)
 
-    # 2. Unauthenticated GET /api/status contract (15a98e8c)
+    # 2. Unauthenticated GET /api/status contract
     st_code, _, st_body, st_err = _http_request(f"{base}/api/status", "GET", {}, None, timeout_s)
     if st_code is None and st_err:
         return {"ok": False, "unverifiable": True, "url": base, "status_error": st_err}
@@ -251,16 +251,22 @@ def check_dashboard_endpoint(
         return {"ok": False, "unverifiable": True, "url": base, "protected_error": prot_err}
     unauth_rejected = prot_code in (401, 403)
 
-    # 4. Nous OAuth initiation redirect_uri MUST match exact scheme/host/port/callback-path (site383-supp B2)
+    # 4. Nous OAuth initiation redirect_uri MUST match exact scheme/host/port/callback-path (single unambiguous value)
     login_code, login_hdrs, _, login_err = _http_request(f"{base}{oauth_login_path}", "GET", {}, None, timeout_s)
     if login_code is None and login_err:
         return {"ok": False, "unverifiable": True, "url": base, "oauth_login_error": login_err}
     location = login_hdrs.get("location", "")
-    parsed_loc = urllib.parse.urlparse(location) if location else None
-    qs = urllib.parse.parse_qs(parsed_loc.query) if parsed_loc else {}
+    try:
+        parsed_loc = urllib.parse.urlparse(location) if location else None
+        qs = urllib.parse.parse_qs(parsed_loc.query, keep_blank_values=True) if parsed_loc else {}
+    except ValueError:
+        parsed_loc = None
+        qs = {}
     redirect_uris = qs.get("redirect_uri", [])
-    oauth_redirect_ok = login_code in (302, 303, 307) and bool(redirect_uris) and all(
-        _exact_redirect_uri_matches(u, exp_pub) for u in redirect_uris
+    oauth_redirect_ok = (
+        login_code in (302, 303, 307)
+        and len(redirect_uris) == 1
+        and _exact_redirect_uri_matches(redirect_uris[0], exp_pub)
     )
 
     ok = bool(sig_ok and status_contract_ok and unauth_rejected and oauth_redirect_ok)

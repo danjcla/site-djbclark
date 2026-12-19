@@ -235,6 +235,7 @@ def check_paseo_disabled(paseo_config: Path) -> tuple[list[str], str | None]:
 
 
 def check_launchd_final_stopped() -> tuple[list[str], str | None]:
+    """Require every named bigmac writer label to be booted out / unloaded (never loaded-idle!)."""
     uid = os.getuid()
     blockers: list[str] = []
     for lbl in BIGMAC_FINAL_STOP_LABELS:
@@ -242,8 +243,10 @@ def check_launchd_final_stopped() -> tuple[list[str], str | None]:
         if proc is None:
             return [], f"launchctl print failed for {lbl}"
         if proc.returncode == 0:
-            if re.search(r"^\s*state\s*=\s*running\b", proc.stdout, re.MULTILINE):
-                blockers.append(f"launchd job {lbl} is still running")
+            # Loaded StartInterval/KeepAlive jobs can fire and race WAL checkpoint/copy even if idle!
+            state_m = re.search(r"^\s*state\s*=\s*(\S+)", proc.stdout, re.MULTILINE)
+            st = state_m.group(1) if state_m else "loaded"
+            blockers.append(f"launchd job {lbl} is still loaded (state={st}); must be booted out and disabled before final snapshot")
         elif proc.returncode != 113 and "Could not find service" not in ((proc.stderr or "") + (proc.stdout or "")):
             return [], f"launchctl print returned unexpected rc={proc.returncode} for {lbl}"
 
@@ -303,6 +306,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--skip-service-check", action="store_true")
     parser.add_argument("--skip-port-check", action="store_true")
     args = parser.parse_args(argv)
+
+    final_mode = args.mode in ("final-cutover", "rollback-vps")
+    if final_mode and (args.skip_process_check or args.skip_service_check or args.skip_port_check or args.allow_absent):
+        print(json.dumps({
+            "ok": False, "unverifiable": True, "mode": args.mode,
+            "error": "--skip-*-check and --allow-absent are forbidden in final-cutover/rollback-vps modes",
+            "blockers": [],
+        }))
+        return 2
 
     hermes_home = args.hermes_home.expanduser()
     if not hermes_home.is_dir():

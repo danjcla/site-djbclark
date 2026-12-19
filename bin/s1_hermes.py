@@ -90,14 +90,16 @@ def to_utc(ts: Any) -> tuple[str, str]:
         return now_iso(), "ingest"
 
 
-def _last_checkpoint_id(store: EvidenceStore, uri: str) -> int:
+def _last_checkpoint_id(store: EvidenceStore, uri: str, *, strict: bool = False) -> int:
     checkpoint = store.checkpoint(PRODUCER, uri)
-    if checkpoint is not None and checkpoint["committed_locator"]:
-        try:
-            return int(str(checkpoint["committed_locator"]).split(":", 1)[1])
-        except (IndexError, ValueError):
-            return 0
-    return 0
+    if checkpoint is None or not checkpoint["committed_locator"]:
+        return 0
+    loc = str(checkpoint["committed_locator"])
+    if not loc.startswith("messages:") or not loc[len("messages:"):].isdigit():
+        if strict:
+            raise StreamProtocolError(f"malformed committed_locator in checkpoint: {loc!r}")
+        return 0
+    return int(loc.split(":", 1)[1])
 
 
 def export_rows(
@@ -152,6 +154,7 @@ def _ingest_one_row(
     row: sqlite3.Row | dict[str, Any],
     *,
     dry_run: bool,
+    strict_mutation: bool = False,
 ) -> tuple[int, bool, bool]:
     """Ingest one canonical row. Returns (row_id, created, skipped)."""
     raw = row_bytes(row)
@@ -180,7 +183,9 @@ def _ingest_one_row(
             ingest_batch=batch,
             media_type="application/json",
         )
-    except SourceMutated:
+    except SourceMutated as exc:
+        if strict_mutation:
+            raise StreamProtocolError(f"committed row messages:{rid} mutated across remote boundary: {exc}") from exc
         store.record_gap(PRODUCER, uri, "content columns changed for a committed row",
                          from_locator=f"messages:{rid}")
         return rid, False, True
@@ -195,14 +200,21 @@ def sink_stream(
     lines: Iterable[str],
     *,
     source_uri: str = LEGACY_SOURCE_URI,
+    allow_non_legacy_uri: bool = False,
     batch: str | None = None,
     dry_run: bool = False,
 ) -> dict[str, Any]:
     """Validate an entire framed export stream BEFORE ingesting/advancing the checkpoint.
 
     Fails closed (raises StreamProtocolError, leaves checkpoint & store unchanged) on any
-    truncated, corrupted, out-of-order, or invalid remote stream.
+    truncated, corrupted, out-of-order, mismatched-checkpoint, mutated-boundary, or invalid stream.
     """
+    if not allow_non_legacy_uri and source_uri != LEGACY_SOURCE_URI:
+        raise StreamProtocolError(
+            f"remote source_uri must preserve {LEGACY_SOURCE_URI!r} (got {source_uri!r}; refusing second corpus)"
+        )
+    last_id = _last_checkpoint_id(store, source_uri, strict=True)
+
     parsed_rows: list[dict[str, Any]] = []
     digest = hashlib.sha256()
     trailer: dict[str, Any] | None = None
@@ -245,14 +257,43 @@ def sink_stream(
         )
     if str(trailer.get("sha256", "")) != digest.hexdigest():
         raise StreamProtocolError("stream sha256 digest mismatch")
+    if int(trailer.get("after_id", -1)) != last_id:
+        raise StreamProtocolError(
+            f"stream trailer after_id={trailer.get('after_id')!r} does not match checkpoint {last_id}"
+        )
+    expected_max = max((int(p["id"]) for p in parsed_rows), default=last_id)
+    if int(trailer.get("max_id", -1)) != expected_max:
+        raise StreamProtocolError(
+            f"stream trailer max_id={trailer.get('max_id')!r} does not match observed {expected_max}"
+        )
+    if parsed_rows and int(parsed_rows[0]["id"]) < last_id:
+        raise StreamProtocolError(
+            f"stream first row id={parsed_rows[0]['id']} predates checkpoint {last_id}"
+        )
 
-    last_id = _last_checkpoint_id(store, source_uri)
+    # Pre-verify any boundary row already committed in S1 BEFORE writing any post-boundary event!
+    for payload in parsed_rows:
+        rid = int(payload["id"])
+        if rid <= last_id:
+            existing = store.db.execute(
+                "SELECT raw_sha256 FROM event WHERE producer=? AND source_uri=? AND source_locator=?",
+                (PRODUCER, source_uri, f"messages:{rid}"),
+            ).fetchone()
+            if existing is not None:
+                cand_sha = hashlib.sha256(row_bytes(payload)).hexdigest()
+                if existing["raw_sha256"] != cand_sha:
+                    raise StreamProtocolError(
+                        f"boundary row messages:{rid} raw hash mismatch (checkpoint preserved at messages:{last_id})"
+                    )
+
     batch = batch or f"hermes-sink-remote:{now_iso()}"
     created = skipped = 0
     max_id = last_id
 
     for payload in parsed_rows:
-        rid, was_created, was_skipped = _ingest_one_row(store, source_uri, batch, payload, dry_run=dry_run)
+        rid, was_created, was_skipped = _ingest_one_row(
+            store, source_uri, batch, payload, dry_run=dry_run, strict_mutation=True,
+        )
         if was_created:
             created += 1
         if was_skipped:

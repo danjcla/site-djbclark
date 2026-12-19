@@ -51,7 +51,7 @@ def _make_hermes_state_db(path: Path, rows: list[tuple[int, str, str, str, float
 
 
 def test_s1_remote_preserves_legacy_uri_replays_boundary_and_ingests_once(tmp_path: Path):
-    """site383-s1-identity items 1-5:
+    """S1 remote export/sink continuity:
     - Preserves literal logical source_uri file:///Users/djbclark/.hermes/state.db
     - Resumes from committed locator messages:296825
     - Replay of ID 296825 -> created=False, exact same raw hash (no SourceMutated)
@@ -122,7 +122,7 @@ def test_s1_remote_preserves_legacy_uri_replays_boundary_and_ingests_once(tmp_pa
 
 
 def test_s1_remote_fails_closed_on_truncated_or_corrupted_stream(tmp_path: Path):
-    """site383-s1-identity item 6: failed/truncated/invalid stream preserves checkpoint unchanged."""
+    """Failed/truncated/invalid stream preserves checkpoint unchanged."""
     vps_db = tmp_path / "vps-state.db"
     _make_hermes_state_db(
         vps_db,
@@ -161,3 +161,47 @@ def test_s1_remote_fails_closed_on_truncated_or_corrupted_stream(tmp_path: Path)
         assert total == 1
     finally:
         store.close()
+
+
+def test_s1_remote_mutated_boundary_and_malformed_checkpoint_and_cycle_wiring(tmp_path: Path):
+    """Proves:
+    1. Mutated boundary row 296825 raises StreamProtocolError, preserves checkpoint 296825, writes 0 events for 296826.
+    2. Arbitrary non-legacy remote source_uri refused by default.
+    3. Malformed checkpoint locator raises StreamProtocolError (never falls back to 0).
+    4. bin/s1_cycle.py switches ONLY hermes-sink to --remote-ssh vps-hub when S1_HERMES_REMOTE_SSH=vps-hub,
+       and restores local `sink` on rollback (env unset).
+    """
+    import s1_cycle  # noqa: E402
+
+    src_db = tmp_path / "src.db"
+    tgt_db = tmp_path / "tgt.db"
+    _make_hermes_state_db(src_db, [(296825, "s", "assistant", "ORIGINAL", 1.0)])
+    _make_hermes_state_db(tgt_db, [(296825, "s", "assistant", "MUTATED", 1.0), (296826, "s2", "user", "NEW", 2.0)])
+    store = s1_evidence.EvidenceStore(db_path=tmp_path / "s1.sqlite3", cas_root=tmp_path / "cas")
+    try:
+        s1_hermes.sink(store, src_db, source_uri=s1_hermes.LEGACY_SOURCE_URI)
+        stream = s1_hermes.export_rows(tgt_db, after_id=296825, include_boundary=True)
+        with pytest.raises(s1_hermes.StreamProtocolError, match="raw hash mismatch"):
+            s1_hermes.sink_stream(store, stream, source_uri=s1_hermes.LEGACY_SOURCE_URI)
+        assert store.checkpoint(s1_hermes.PRODUCER, s1_hermes.LEGACY_SOURCE_URI)["committed_locator"] == "messages:296825"
+        assert store.db.execute("SELECT COUNT(*) FROM event WHERE producer=? AND source_locator='messages:296826'", (s1_hermes.PRODUCER,)).fetchone()[0] == 0
+
+        # Non-legacy remote source_uri refused
+        with pytest.raises(s1_hermes.StreamProtocolError, match="refusing second corpus"):
+            s1_hermes.sink_stream(store, stream, source_uri="file:///home/djbclark/.hermes/state.db")
+
+        # Malformed checkpoint raises instead of falling back to 0
+        store.set_checkpoint(s1_hermes.PRODUCER, s1_hermes.LEGACY_SOURCE_URI, source_fingerprint="bad", committed_locator="corrupt-locator", adapter_version="v1")
+        with pytest.raises(s1_hermes.StreamProtocolError, match="malformed committed_locator"):
+            s1_hermes.sink_stream(store, stream, source_uri=s1_hermes.LEGACY_SOURCE_URI)
+    finally:
+        store.close()
+
+    # Cycle-level wiring test
+    local_steps = dict((n, a) for n, _, a in s1_cycle.build_steps({}))
+    assert local_steps["hermes-sink"] == ["sink"]
+    assert local_steps["claude-scan"] == ["scan", "--quiet"]
+
+    remote_steps = dict((n, a) for n, _, a in s1_cycle.build_steps({"S1_HERMES_REMOTE_SSH": "vps-hub"}))
+    assert remote_steps["hermes-sink"] == ["sink", "--remote-ssh", "vps-hub"]
+    assert remote_steps["claude-scan"] == ["scan", "--quiet"]
