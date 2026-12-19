@@ -1,0 +1,102 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+source_dir=$(realpath "$1")
+artifact_dir=$(realpath -m "$2")
+revision="$3"
+[[ $(git -C "$source_dir" rev-parse HEAD) == "$revision" ]]
+[[ -z $(git -C "$source_dir" status --porcelain) ]]
+[[ "$artifact_dir/" != "$source_dir/"* ]]
+[[ $(uname -s) == Linux && $(uname -m) == x86_64 ]]
+
+mkdir -p "$artifact_dir/wheels"
+uv --directory "$source_dir" export --frozen --no-default-groups --no-emit-workspace \
+    --extra proxy --extra proxy-runtime --group admin-mcp --extra extra_proxy \
+    --extra semantic-router --extra saml --extra bedrock-realtime \
+    --output-file "$artifact_dir/dependencies.lock"
+uv --directory "$source_dir" build --python 3.13 --wheel \
+    --config-setting 'maturin.build-args=--locked' --out-dir "$artifact_dir/wheels"
+for package in litellm-enterprise litellm-proxy-extras; do
+    uv --directory "$source_dir" build --python 3.13 --wheel --package "$package" \
+        --out-dir "$artifact_dir/wheels"
+done
+
+wheel="$artifact_dir/wheels/litellm-1.107.0-cp310-abi3-linux_x86_64.whl"
+test -f "$wheel"
+RELEASE_WHEEL_COMMIT_SHA="$revision" \
+    python3 "$source_dir/.github/scripts/verify_linux_native_wheel.py" "$wheel"
+python3 "$source_dir/tests/unit/rust_bridge/native_route_wheel_test.py" "$wheel"
+
+scratch=$(mktemp -d)
+trap 'rm -rf -- "$scratch"' EXIT
+uv venv --python 3.13 "$scratch/venv"
+uv pip sync --python "$scratch/venv/bin/python" --require-hashes "$artifact_dir/dependencies.lock"
+uv pip install --python "$scratch/venv/bin/python" --no-deps "$artifact_dir"/wheels/*.whl
+uv pip check --python "$scratch/venv/bin/python"
+
+# Generate Prisma against the exact schema in a credential-free fixture. The
+# generated client must be rebuilt with the adopted cache's absolute paths.
+mkdir -p "$scratch/home" "$scratch/prisma"
+cp "$source_dir/schema.prisma" "$artifact_dir/schema.prisma"
+env -i HOME="$scratch/home" PATH="$scratch/venv/bin:$PATH" \
+    PRISMA_BINARY_CACHE_DIR="$scratch/prisma" \
+    "$scratch/venv/bin/prisma" generate --schema "$artifact_dir/schema.prisma"
+env -i HOME="$scratch/home" PATH="$scratch/venv/bin:$PATH" \
+    PRISMA_BINARY_CACHE_DIR="$scratch/prisma" "$scratch/venv/bin/python" -I -c '
+from pathlib import Path
+from prisma.client import BINARY_PATHS
+import os
+
+root = Path(os.environ["PRISMA_BINARY_CACHE_DIR"]).resolve()
+engines = list(BINARY_PATHS.query_engine.values())
+assert engines and all(Path(engine).is_file() and Path(engine).resolve().is_relative_to(root) for engine in engines)
+'
+tar -czf "$artifact_dir/prisma-cache.tar.gz" -C "$scratch/prisma" .
+
+printf 'model_list: []\ngeneral_settings:\n  disable_spend_logs: true\n' > "$scratch/fixture.yaml"
+env -i HOME="$scratch/home" PATH="$scratch/venv/bin:$PATH" \
+    "$scratch/venv/bin/litellm" --config "$scratch/fixture.yaml" --host 127.0.0.1 --port 4000 \
+    > "$scratch/litellm.log" 2>&1 &
+pid=$!
+trap 'kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; rm -rf -- "$scratch"' EXIT
+deadline=$((SECONDS + 60))
+until curl -fsS --max-time 2 http://127.0.0.1:4000/health/liveliness > "$artifact_dir/liveliness.txt" 2>/dev/null; do
+    if ! kill -0 "$pid" 2>/dev/null || (( SECONDS >= deadline )); then
+        cat "$scratch/litellm.log" >&2
+        exit 1
+    fi
+    sleep 1
+done
+[[ -z $(git -C "$source_dir" status --porcelain) ]]
+
+python3 - "$source_dir" "$artifact_dir" "$revision" <<'PY'
+from hashlib import file_digest
+import json
+from pathlib import Path
+import sys
+
+source = Path(sys.argv[1])
+output = Path(sys.argv[2])
+wheels = sorted((output / "wheels").glob("*.whl"))
+expected = {
+    "litellm-1.107.0",
+    "litellm_enterprise-0.1.78",
+    "litellm_proxy_extras-0.4.110",
+}
+assert len(wheels) == 3 and {wheel.name.rsplit("-", 3)[0] for wheel in wheels} == expected
+
+def sha256(path):
+    with path.open("rb") as stream:
+        return file_digest(stream, "sha256").hexdigest()
+
+inputs = ("pyproject.toml", "uv.lock", "rust-toolchain.toml", "litellm-rust/Cargo.lock", "schema.prisma")
+files = [*wheels, *(output / name for name in ("dependencies.lock", "schema.prisma", "prisma-cache.tar.gz", "liveliness.txt"))]
+receipt = {
+    "revision": sys.argv[3],
+    "target": "linux-x86_64",
+    "input_sha256": {name: sha256(source / name) for name in inputs},
+    "output_sha256": {str(path.relative_to(output)): sha256(path) for path in files},
+    "smoke": "loopback_liveliness_and_prisma_generate",
+}
+(output / "wheel-receipt.json").write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n")
+PY

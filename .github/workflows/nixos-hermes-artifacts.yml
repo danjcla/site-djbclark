@@ -3,6 +3,7 @@ name: Hermes staged runtime artifacts
 on:
   pull_request:
     paths:
+      - .github/scripts/build-hermes-litellm-artifact
       - .github/workflows/nixos-hermes-artifacts.yml
       - nixos/flake.nix
       - nixos/flake.lock
@@ -114,4 +115,43 @@ jobs:
             ${{ runner.temp }}/hermes-cache/
             ${{ runner.temp }}/hermes-receipt/
           compression-level: 0
+          retention-days: 7
+
+  litellm-x86_64-linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      LITELLM_REVISION: 2f0e758cec4d44acad0c89a438d9cb54c4ca07cb
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          repository: frdminc/litellm
+          ref: ${{ env.LITELLM_REVISION }}
+          path: litellm-source
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+      - uses: astral-sh/setup-uv@v10
+        with:
+          version: '0.11.21'
+      - name: Install the pinned Rust toolchain
+        working-directory: litellm-source
+        run: rustup toolchain install --no-self-update
+      - name: Build native wheels and check the packaged LiteLLM entrypoint
+        run: |
+          bash .github/scripts/build-hermes-litellm-artifact \
+            "$GITHUB_WORKSPACE/litellm-source" "$RUNNER_TEMP/litellm-artifact" "$LITELLM_REVISION"
+      - uses: actions/upload-artifact@v6
+        with:
+          name: litellm-linux-wheels-and-prisma
+          path: ${{ runner.temp }}/litellm-artifact/
+          if-no-files-found: error
           retention-days: 7
