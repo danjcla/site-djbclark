@@ -378,6 +378,7 @@ def main(argv: list[str] | None = None) -> int:
     current = previous
     report = {}
     found = []
+    quota_read = False
     gaps = prior_provider_gaps
     try:
         report = read_aiuse(args.ssh_host)
@@ -390,6 +391,7 @@ def main(argv: list[str] | None = None) -> int:
         current = survey(report)
         retain_missing(current, previous, args.expect_pool)
         found = degradations(current, previous)
+        quota_read = True
     except RuntimeError as exc:
         errors.append(str(exc))
     try:
@@ -413,7 +415,11 @@ def main(argv: list[str] | None = None) -> int:
         found.extend(
             ("source", error) for error in errors if error not in previous_errors
         )
-    line = summary(current)
+    line = (
+        "quota readiness unknown"
+        if args.ssh_host and not quota_read
+        else summary(current)
+    )
 
     payload = {
         **({"ssh_host": args.ssh_host} if args.ssh_host else {}),

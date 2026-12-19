@@ -251,4 +251,5 @@ def test_stale_empty_remote_snapshot_preserves_last_good_pools(
     body = json.loads(capsys.readouterr().out)
     assert body["errors"] == ["remote aiuse quota snapshot is stale"]
     assert body["aiuse_age_seconds"] == 2084.3
+    assert body["summary"] == "quota readiness unknown"
     assert json.loads(state.read_text(encoding="utf-8"))["pools"] == previous
