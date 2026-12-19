@@ -161,17 +161,26 @@ def test_wait_ready_loadstate_xai_hold_proc_tz_and_launchd_crash_loop(tmp_path: 
 
 def test_xai_three_host_mac_502_broken_vs_post_cutover_and_loadstate():
     mod = _load_script("xai-oauth-refresher-owner")
-    bm_ok = {"process_active": True, "auth_json_present": True, "models_http_status": 200, "functional": True, "broken_running": False, "xai_capable_processes": []}
-    mac_502 = {"process_active": True, "auth_json_present": False, "models_http_status": 502, "functional": False, "broken_running": True, "xai_capable_processes": []}
-    mac_off = {"process_active": False, "auth_json_present": False, "models_http_status": None, "functional": False, "broken_running": False, "xai_capable_processes": []}
-    vps_off_loaded = {"process_active": False, "unit_load_state": "loaded", "auth_json_present": False, "models_http_status": None, "functional": False, "broken_running": False, "xai_capable_processes": []}
+    bm_ok = {"scan_ok": True, "service_probe_ok": True, "process_active": True, "auth_json_present": True, "models_http_status": 200, "functional": True, "broken_running": False, "xai_capable_processes": []}
+    mac_502 = {"scan_ok": True, "service_probe_ok": True, "process_active": True, "auth_json_present": False, "models_http_status": 502, "functional": False, "broken_running": True, "xai_capable_processes": []}
+    mac_off = {"scan_ok": True, "service_probe_ok": True, "process_active": False, "auth_json_present": False, "models_http_status": None, "functional": False, "broken_running": False, "xai_capable_processes": []}
+    vps_off_loaded = {"scan_ok": True, "service_probe_ok": True, "process_active": False, "unit_load_state": "loaded", "auth_json_present": False, "models_http_status": None, "functional": False, "broken_running": False, "xai_capable_processes": []}
     vps_off_notfound = {**vps_off_loaded, "unit_load_state": "not-found"}
-    vps_ok = {"process_active": True, "unit_load_state": "loaded", "auth_json_present": True, "models_http_status": 200, "functional": True, "broken_running": False, "xai_capable_processes": []}
-    bm_off = {"process_active": False, "auth_json_present": True, "models_http_status": None, "functional": False, "broken_running": False, "xai_capable_processes": []}
+    vps_ok = {"scan_ok": True, "service_probe_ok": True, "process_active": True, "unit_load_state": "loaded", "auth_json_present": True, "models_http_status": 200, "functional": True, "broken_running": False, "xai_capable_processes": []}
+    bm_off = {"scan_ok": True, "service_probe_ok": True, "process_active": False, "auth_json_present": True, "models_http_status": None, "functional": False, "broken_running": False, "xai_capable_processes": []}
 
     # Pre-cutover: bigmac functional (200) + mac broken-running (502) + vps off -> PASS with explicit warning!
     rc, res = mod.evaluate_ownership(bm_ok, mac_502, vps_off_loaded, expect="bigmac", require_vps_units_loaded=True)
     assert rc == 0 and res["owner"] == "bigmac" and "mac" in res["broken_running_hosts"] and res["warnings"]
+
+    # eaa30673: failed ps scan OR failed service probe on any host MUST return exit 2 (never collapse to clean!)
+    assert mod.evaluate_ownership(bm_off, {**mac_off, "scan_ok": False, "scan_error": "ps timeout"}, vps_ok, expect="vps-hub")[0] == 2
+    assert mod.evaluate_ownership({**bm_off, "service_probe_ok": False, "service_probe_error": "launchctl err"}, mac_off, vps_ok, expect="vps-hub")[0] == 2
+    with mock.patch.object(mod.subprocess, "run", side_effect=OSError("ps failed")):
+        ok_scan, _, err = mod._scan_xai_capable()
+        assert ok_scan is False and err is not None
+        local = mod.probe_local_refresher()
+        assert local["probe_ok"] is False and local["scan_ok"] is False and local["service_probe_ok"] is False
 
     # B4: vps LoadState=not-found with require_vps_units_loaded -> exit 2!
     rc, _ = mod.evaluate_ownership(bm_ok, mac_502, vps_off_notfound, expect="bigmac", require_vps_units_loaded=True)
@@ -328,7 +337,8 @@ def test_full_parity_blocks_every_adversary_candidate(tmp_path: Path):
 
     src_git = {
         "is_git_repo": True, "head_sha": "6017ae00", "branch": "master",
-        "remote_url_sha256": "rem1", "refs_sha256": "refs1", "fsck_ok": True,
+        "remote_url_sha256": "rem1", "refs_sha256": "refs1", "index_sha256": "idx1",
+        "count_objects": {"count": "10", "in-pack": "100"}, "bundle_sha256": "bun1", "fsck_ok": True,
         "porcelain_entries": [{"status": " M", "path": "config.yaml"}], "porcelain_total": 1,
         "porcelain_digests": {"config.yaml": {"type": "file", "sha256": "a", "canonical_sha256": "c"}},
     }
@@ -352,7 +362,11 @@ def test_full_parity_blocks_every_adversary_candidate(tmp_path: Path):
         },
     }
     good_serve = {"applicable": True, "ok": True, "routes": {"443": {"/": "http://127.0.0.1:8642"}, "7263": {"/": "http://127.0.0.1:7263"}}}
-    good_pg = {"reachable": True, "public_table_count": 102, "public_tables_sha256": "pgsha", "selected_row_counts": {"LiteLLM_VerificationToken": 12}}
+    good_pg = {
+        "reachable": True, "public_table_count": 102, "public_tables_sha256": "pgsha",
+        "dump_sha256": "pgdump-sha-1", "selected_row_counts": {"LiteLLM_VerificationToken": 12},
+        "all_table_row_counts": {"LiteLLM_VerificationToken": 12},
+    }
     good_broker = {
         "ok": True,
         "present": {
@@ -364,7 +378,7 @@ def test_full_parity_blocks_every_adversary_candidate(tmp_path: Path):
     }
     good_vps_svcs = {
         u: {
-            "probe_ok": True, "load_state": "loaded",
+            "probe_ok": True, "load_state": "loaded", "user": "djbclark",
             "running": u not in ("hermes-gateway.service", "xai-oauth-bridge.service", "xai-oauth-auth.service", "signal-cli-hermes.service"),
             "tz": "America/New_York", "tz_source": "proc_environ",
         }
@@ -380,6 +394,7 @@ def test_full_parity_blocks_every_adversary_candidate(tmp_path: Path):
             "macos", src_h, REPO_ROOT, tmp_path, signal_dir=src_sig, bm_dir=src_bm, kb_md_dir=src_kb,
             hermes_mem_dir=src_hm, arxiv_dir=src_ax, ext_skills_dir=src_sk, bailian_dir=src_bl, paseo_config=src_pc, skip_broker=True,
         )
+    src_snap["hostname"] = "bigmac"
     assert canary not in json.dumps(src_snap)
 
     with mock.patch.object(base_mod, "inspect_services", return_value=(good_vps_svcs, {"active": False, "functional": False})), \
@@ -395,17 +410,26 @@ def test_full_parity_blocks_every_adversary_candidate(tmp_path: Path):
             "nixos", tgt_h, REPO_ROOT, tmp_path, signal_dir=tgt_sig, bm_dir=tgt_bm, kb_md_dir=tgt_kb,
             hermes_mem_dir=tgt_hm, arxiv_dir=tgt_ax, ext_skills_dir=tgt_sk, bailian_dir=tgt_bl, paseo_config=tgt_pc,
         )
+    tgt_snap["hostname"] = "vps-hub"
     assert canary not in json.dumps(tgt_snap)
 
     manifest_keys = set(good_broker["present"].keys())
-    transforms = set(parity_mod.DEFAULT_PLATFORM_TRANSFORMS)
+    transforms = {k: dict(v) for k, v in parity_mod.DEFAULT_PLATFORM_TRANSFORMS.items()}
     # Without cron/scripts/portable.sh in platform_transforms, changing its shebang MUST fail closed!
     unlisted_res = parity_mod.check_parity(src_snap, tgt_snap, manifest_keys, transforms, stage="staged", expect_cron_count=6, require_bot_screen=True)
     assert unlisted_res["ok"] is False and any("portable.sh" in g for g in unlisted_res["gaps"])
-    # Once explicitly listed in Layer-2 platform_transforms, parity passes!
-    transforms.add("cron/scripts/portable.sh")
+    # Path-only entry without before/after sha256 MUST STILL fail closed (repro #2)!
+    transforms["cron/scripts/portable.sh"] = {"kind": "script_linux_port"}
+    assert parity_mod.check_parity(src_snap, tgt_snap, manifest_keys, transforms, stage="staged", expect_cron_count=6, require_bot_screen=True)["ok"] is False
+    # Verified before_sha256 + after_sha256 transform receipt passes!
+    transforms["cron/scripts/portable.sh"] = {
+        "kind": "script_linux_port",
+        "before_sha256": src_snap["tree_manifest"]["cron/scripts/portable.sh"]["sha256"],
+        "after_sha256": tgt_snap["tree_manifest"]["cron/scripts/portable.sh"]["sha256"],
+    }
     ok_res = parity_mod.check_parity(src_snap, tgt_snap, manifest_keys, transforms, stage="staged", expect_cron_count=6, require_bot_screen=True)
     assert ok_res["ok"] is True, ok_res
+    assert len(ok_res["cron_classifications"]) == 6
 
     # Adversary A1 test: missing unenumerated file MUST fail!
     miss_file = json.loads(json.dumps(tgt_snap))
@@ -476,14 +500,39 @@ def test_full_parity_blocks_every_adversary_candidate(tmp_path: Path):
     bad_base["auth"]["parse_error"] = "broken json"
     assert parity_mod.check_parity(bad_base, tgt_snap, manifest_keys, transforms)["unverifiable"]
 
-    # site383-inventory: missing source-required binary fails closed unless explicitly retired
+    # site383-inventory: missing source-required binary fails closed; arbitrary --retire-command MUST fail!
     miss_bin = json.loads(json.dumps(tgt_snap))
     miss_bin["required_commands"]["psql"] = False
     src_with_psql = json.loads(json.dumps(src_snap))
     src_with_psql["required_commands"]["psql"] = True
     r_bin = parity_mod.check_parity(src_with_psql, miss_bin, manifest_keys, transforms)
     assert r_bin["ok"] is False and any("psql" in g for g in r_bin["gaps"])
-    assert parity_mod.check_parity(src_with_psql, miss_bin, manifest_keys, transforms, retired_commands={"psql"})["ok"] is True
+    assert parity_mod.check_parity(src_with_psql, miss_bin, manifest_keys, transforms, retired_commands={"psql"})["ok"] is False
+
+    # Repro #1, #3, #4, #5 + G1 index + evidence-binding host/freshness checks
+    extra_tgt = json.loads(json.dumps(tgt_snap))
+    extra_tgt["tree_manifest"]["unknown-extra.bin"] = {"type": "file", "sha256": "x", "mode": "0600", "owner_class": "self"}
+    assert parity_mod.check_parity(src_snap, extra_tgt, manifest_keys, transforms)["ok"] is False
+
+    extra_rows = json.loads(json.dumps(tgt_snap))
+    extra_rows["sqlite_dbs"]["state.db"]["tables"]["items"] = 2
+    assert parity_mod.check_parity(src_snap, extra_rows, manifest_keys, transforms, stage="staged")["ok"] is False
+
+    zero_bm = json.loads(json.dumps(tgt_snap))
+    zero_bm["basic_memory"]["memory_db"]["tables"]["notes"] = 0
+    assert parity_mod.check_parity(src_snap, zero_bm, manifest_keys, transforms, stage="staged")["ok"] is False
+
+    bad_idx = json.loads(json.dumps(tgt_snap))
+    bad_idx["git_worktree"]["index_sha256"] = "different-index"
+    assert parity_mod.check_parity(src_snap, bad_idx, manifest_keys, transforms)["ok"] is False
+
+    wrong_host = json.loads(json.dumps(tgt_snap))
+    wrong_host["hostname"] = "wrong-box"
+    assert parity_mod.check_parity(src_snap, wrong_host, manifest_keys, transforms)["unverifiable"]
+
+    stale_src = json.loads(json.dumps(src_snap))
+    stale_src["collected_at_utc"] = "2020-01-01T00:00:00Z"
+    assert parity_mod.check_parity(stale_src, tgt_snap, manifest_keys, transforms, enforce_freshness=True)["unverifiable"]
 
     # site383-inventory: leftover /Users/ absolute symlink on target MUST fail
     mac_lnk = json.loads(json.dumps(tgt_snap))
@@ -521,15 +570,33 @@ def test_full_parity_blocks_every_adversary_candidate(tmp_path: Path):
     r_pg = parity_mod.check_parity(src_snap, pg_diff, manifest_keys, transforms, stage="staged")
     assert r_pg["ok"] is False and any("exact snapshot mismatch" in g for g in r_pg["gaps"])
 
-    # 491116dd: post-cutover Shortwave omitted deliveries MUST fail closed!
+    # 491116dd + repro #6: post-cutover requires provider=True, doctor, MCP, Shortwave>=2, post external-state v2, S1 receipt!
     post_tgt = json.loads(json.dumps(tgt_snap))
     post_tgt["listeners_meta"]["ports"]["14011"] = ["127.0.0.1"]
     post_tgt["listeners_meta"]["ports"]["14012"] = ["100.82.208.87"]
     post_tgt["listeners_meta"]["ports"]["18765"] = ["127.0.0.1"]
     post_tgt["services"]["signal-cli-hermes.service"]["running"] = True
-    r_sw_omit = parity_mod.check_parity(src_snap, post_tgt, manifest_keys, transforms, stage="post-cutover")
-    assert r_sw_omit["ok"] is False and any("Shortwave" in g for g in r_sw_omit["gaps"])
-    assert parity_mod.check_parity(src_snap, post_tgt, manifest_keys, transforms, stage="post-cutover", shortwave_deliveries=2)["ok"] is True
+    r_post_missing = parity_mod.check_parity(src_snap, post_tgt, manifest_keys, transforms, stage="post-cutover")
+    assert r_post_missing["ok"] is False and len(r_post_missing["gaps"]) >= 6
+
+    post_tgt["paseo_hermes_provider"]["explicit_enabled"] = True
+    full_doc = {p: True for p in parity_mod.BASELINE_GREEN_PROVIDERS}
+    full_mcp = dict(parity_mod.DEFAULT_MIN_MCP_TOOLS)
+    full_post_inv = {"schema_version": 2, "hosts": {"vps-hub": {"commands": {}, "hermes_absolute_mac_symlinks": []}}}
+    full_s1 = {
+        "source_uri": parity_mod.EXPECTED_S1_LEGACY_URI,
+        "replay_created": False,
+        "replay_hash_match": True,
+        "hermes_uri_count": 1,
+        "bad_stream_preserved": True,
+        "post_checkpoint_id": 296826,
+    }
+    r_post_ok = parity_mod.check_parity(
+        src_snap, post_tgt, manifest_keys, transforms, stage="post-cutover",
+        doctor_green_map=full_doc, mcp_tool_counts=full_mcp, shortwave_deliveries=2,
+        post_external_inventory=full_post_inv, s1_boundary_receipt=full_s1,
+    )
+    assert r_post_ok["ok"] is True, r_post_ok
 
 
 def test_final_cutover_and_rollback_drain_and_funnel_probe(tmp_path: Path):
@@ -573,6 +640,44 @@ def test_final_cutover_and_rollback_drain_and_funnel_probe(tmp_path: Path):
     tmpl = (REPO_ROOT / "roles" / "watchdogd" / "templates" / "watchdogd.d" / "funnel.toml.j2").read_text(encoding="utf-8")
     assert "watchdogd_is_mac_funnel_host" in tmpl
     assert '"saner-mcp", "claude-mcp"' in tmpl
+
+    # ba721810: healthy saner/claude + dead hermes MUST fail (no aggregate-any masking!)
+    fake_bin = tmp_path / "fakebin"
+    fake_bin.mkdir()
+    fake_curl = fake_bin / "curl"
+    fake_curl.write_text(
+        "#!/usr/bin/env bash\n"
+        'for a in "$@"; do\n'
+        '  case "$a" in\n'
+        '    *hermes-mcp*) printf "502"; exit 0 ;;\n'
+        '    *saner-mcp*|*claude-mcp*) printf "401"; exit 0 ;;\n'
+        '  esac\n'
+        'done\n'
+        'printf "200"\n',
+        encoding="utf-8",
+    )
+    os.chmod(fake_curl, 0o755)
+    fenv = dict(
+        os.environ,
+        PATH=f"{fake_bin}:{os.environ.get('PATH', '')}",
+        FUNNEL_PROBE_SKIP_INTERNET_CHECK="1",
+        HERMES_MCP_HOST="vps.example.test",
+        SANER_MCP_HOST="mac.example.test",
+        CLAUDE_MCP_HOST="mac.example.test",
+    )
+    r_masked = subprocess.run([str(funnel), "hermes-mcp", "saner-mcp", "claude-mcp"], env=fenv, capture_output=True, text=True, timeout=15, check=False)
+    assert r_masked.returncode == 1, f"dead hermes masked by healthy saner/claude! stdout={r_masked.stdout}"
+    r_macs_only = subprocess.run([str(funnel), "saner-mcp", "claude-mcp"], env=fenv, capture_output=True, text=True, timeout=15, check=False)
+    assert r_macs_only.returncode == 0, f"healthy saner/claude should pass: {r_macs_only.stdout}"
+
+    # site383-supp B2: exact OAuth redirect_uri parser rejects suffix hosts, userinfo, and fragments (example host)
+    ep_mod = _load_script("hermes-migrate-endpoints")
+    exp = "http://192.0.2.10:9119"
+    assert ep_mod._exact_redirect_uri_matches("http://192.0.2.10:9119/api/auth/oauth/callback", exp) is True
+    assert ep_mod._exact_redirect_uri_matches("http://192.0.2.10:9119.evil/api/auth/oauth/callback", exp) is False
+    assert ep_mod._exact_redirect_uri_matches("http://attacker@192.0.2.10:9119/api/auth/oauth/callback", exp) is False
+    assert ep_mod._exact_redirect_uri_matches("http://192.0.2.10:9119/api/auth/oauth/callback#frag", exp) is False
+    assert ep_mod._exact_redirect_uri_matches("http://192.0.2.10:9119/unapproved", exp) is False
 
 
 def test_baseline_compare_only_non_vacuous():

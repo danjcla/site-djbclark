@@ -173,6 +173,35 @@ def _check_signing_secret_quality(secret: str | None) -> tuple[bool, int | None,
     return True, len(decoded), None
 
 
+APPROVED_OAUTH_CALLBACK_PREFIXES = ("/api/auth/oauth/callback", "/auth/callback", "/callback", "/cb")
+
+
+def _exact_redirect_uri_matches(redirect_uri: str, expected_public_url: str) -> bool:
+    """Exact parsed scheme/host/port/callback-path check; rejects userinfo, suffix hosts & fragments (site383-supp B2)."""
+    try:
+        u = urllib.parse.urlsplit(redirect_uri)
+        e = urllib.parse.urlsplit(expected_public_url)
+    except ValueError:
+        return False
+    if u.username is not None or u.password is not None:
+        return False
+    if u.fragment:
+        return False
+    if not u.scheme or u.scheme.lower() != e.scheme.lower():
+        return False
+    if not u.hostname or not e.hostname or u.hostname.lower() != e.hostname.lower():
+        return False
+    try:
+        u_port = u.port or (443 if u.scheme.lower() == "https" else 80)
+        e_port = e.port or (443 if e.scheme.lower() == "https" else 80)
+    except ValueError:
+        return False
+    if u_port != e_port:
+        return False
+    path = u.path or "/"
+    return any(path == pfx or path.startswith(pfx + "/") for pfx in APPROVED_OAUTH_CALLBACK_PREFIXES)
+
+
 def check_dashboard_endpoint(
     base_url: str,
     signing_secret: str | None,
@@ -222,7 +251,7 @@ def check_dashboard_endpoint(
         return {"ok": False, "unverifiable": True, "url": base, "protected_error": prot_err}
     unauth_rejected = prot_code in (401, 403)
 
-    # 4. Nous OAuth initiation redirect_uri MUST target http://100.82.208.87:9119 (never stale bigmac IP)
+    # 4. Nous OAuth initiation redirect_uri MUST match exact scheme/host/port/callback-path (site383-supp B2)
     login_code, login_hdrs, _, login_err = _http_request(f"{base}{oauth_login_path}", "GET", {}, None, timeout_s)
     if login_code is None and login_err:
         return {"ok": False, "unverifiable": True, "url": base, "oauth_login_error": login_err}
@@ -230,7 +259,9 @@ def check_dashboard_endpoint(
     parsed_loc = urllib.parse.urlparse(location) if location else None
     qs = urllib.parse.parse_qs(parsed_loc.query) if parsed_loc else {}
     redirect_uris = qs.get("redirect_uri", [])
-    oauth_redirect_ok = login_code in (302, 303, 307) and any(exp_pub in u for u in redirect_uris)
+    oauth_redirect_ok = login_code in (302, 303, 307) and bool(redirect_uris) and all(
+        _exact_redirect_uri_matches(u, exp_pub) for u in redirect_uris
+    )
 
     ok = bool(sig_ok and status_contract_ok and unauth_rejected and oauth_redirect_ok)
     return {

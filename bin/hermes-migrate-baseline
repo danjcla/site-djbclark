@@ -156,6 +156,12 @@ NIXOS_UNITS = [
     "hermes-gateway-fork-invariants.timer",
     "litellm.service",
     "litellm-postgres.service",
+    "basic-memory-mcp.service",
+    "arxiv-mcp.service",
+    "paper-search-mcp.service",
+    "firecrawl-router-open.service",
+    "sipb-llms-proxy.service",
+    "hermes-bot-screen.service",
 ]
 NIXOS_TZ_REQUIRED_UNITS = [
     "hermes-gateway.service",
@@ -497,10 +503,14 @@ def inspect_hermes_agent_repo(hermes_home: Path) -> dict[str, Any]:
         return {"present": False}
     head_p = _run_argv(["git", "-C", str(agent_dir), "rev-parse", "HEAD"])
     st_p = _run_argv(["git", "-C", str(agent_dir), "status", "--porcelain"])
+    rem_p = _run_argv(["git", "-C", str(agent_dir), "remote", "get-url", "origin"])
+    rem_red = redact_git_url(rem_p.stdout.strip()) if rem_p and rem_p.returncode == 0 else None
     return {
         "present": True,
         "head_sha": head_p.stdout.strip() if head_p and head_p.returncode == 0 else None,
         "dirty_count": len(st_p.stdout.splitlines()) if st_p and st_p.returncode == 0 else None,
+        "remote_url_redacted": rem_red,
+        "remote_url_sha256": _sha256_bytes(rem_red.encode("utf-8")) if rem_red else None,
     }
 
 
@@ -930,11 +940,28 @@ def inspect_signal_state(signal_dir: Path, sensitive: dict[str, Any]) -> dict[st
     }
 
 
+def _hash_dir_files(root: Path) -> dict[str, str]:
+    if not root.is_dir():
+        return {}
+    out: dict[str, str] = {}
+    for p in sorted(root.rglob("*")):
+        if p.is_file() and not p.is_symlink():
+            rel = str(p.relative_to(root))
+            h = _sha256_file(p)
+            if h:
+                out[rel] = h
+    return out
+
+
 def inspect_basic_memory(bm_dir: Path, kb_md_dir: Path, hermes_mem_dir: Path, sensitive: dict[str, Any]) -> dict[str, Any]:
+    kb_files = _hash_dir_files(kb_md_dir)
+    hm_files = _hash_dir_files(hermes_mem_dir)
     res: dict[str, Any] = {
         "present": bm_dir.is_dir(),
-        "kb_md_count": sum(1 for p in kb_md_dir.rglob("*") if p.is_file()) if kb_md_dir.is_dir() else 0,
-        "hermes_memory_count": sum(1 for p in hermes_mem_dir.rglob("*") if p.is_file()) if hermes_mem_dir.is_dir() else 0,
+        "kb_md_count": len(kb_files),
+        "kb_md_files": kb_files,
+        "hermes_memory_count": len(hm_files),
+        "hermes_memory_files": hm_files,
     }
     if not bm_dir.is_dir():
         return res
@@ -971,19 +998,24 @@ def inspect_basic_memory(bm_dir: Path, kb_md_dir: Path, hermes_mem_dir: Path, se
     mem_db = bm_dir / "memory.db"
     if mem_db.is_file():
         res["memory_db"] = inspect_sqlite_db(mem_db)
-    # Audit active + backup memory.db* (including WAL/SHM) modes (0a377c95)
+    # Audit active + historical backup memory.db* (including WAL/SHM & backup-* dirs) (0a377c95 / site383-supp A2)
     db_files: dict[str, str] = {}
-    for p in sorted(bm_dir.glob("memory.db*")):
-        if p.is_file():
+    backup_dbs: dict[str, Any] = {}
+    for p in sorted(bm_dir.rglob("memory.db*")):
+        if p.is_file() and not p.is_symlink():
+            rel = str(p.relative_to(bm_dir))
             m = _octal_mode(p.stat().st_mode)
-            db_files[p.name] = m
-            sensitive[f"basic-memory/{p.name}"] = {
+            db_files[rel] = m
+            sensitive[f"basic-memory/{rel}"] = {
                 "mode": m,
                 "owner_class": _owner_class(p.stat().st_uid),
                 "by_name": True,
                 "sensitive_keys": [],
             }
+            if rel != "memory.db" and not rel.endswith(("-wal", "-shm")):
+                backup_dbs[rel] = {"mode": m, "sha256": _sha256_file(p), "size": p.stat().st_size}
     res["db_file_modes"] = db_files
+    res["backup_dbs"] = backup_dbs
     return res
 
 
@@ -1106,7 +1138,7 @@ def _read_proc_environ_last_tz(pid: int) -> str | None:
 
 def _inspect_systemd_unit(unit: str) -> dict[str, Any]:
     props = [
-        "LoadState", "ActiveState", "SubState", "Result",
+        "LoadState", "ActiveState", "SubState", "Result", "User",
         "MainPID", "ExecMainStartTimestampMonotonic", "NRestarts", "Environment",
     ]
     proc = _run_argv(["systemctl", "show", unit, *[f"--property={p}" for p in props]])
@@ -1140,6 +1172,7 @@ def _inspect_systemd_unit(unit: str) -> dict[str, Any]:
         "active_state": active,
         "sub_state": sub,
         "result": vals.get("Result", ""),
+        "user": vals.get("User", "") or None,
         "running": running,
         "pid": pid if running else None,
         "restarts": int(vals.get("NRestarts", "0") or "0"),
@@ -1189,11 +1222,11 @@ def _probe_xai_models_http() -> int | None:
         return None
 
 
-def _scan_xai_capable_processes() -> list[dict[str, Any]]:
-    """Audit ALL processes capable of direct xai-oauth refresh (not only bridge unit) (27b3f2fb)."""
+def _scan_xai_capable_processes() -> tuple[bool, list[dict[str, Any]], str | None]:
+    """Audit ALL processes capable of direct xai-oauth refresh; returns (scan_ok, list, error) (eaa30673)."""
     proc = _run_argv(["ps", "-eo", "pid=,args="], timeout_s=10.0)
     if proc is None or proc.returncode != 0:
-        return []
+        return False, [], "ps scan failed or timed out"
     me = os.getpid()
     found: list[dict[str, Any]] = []
     for line in proc.stdout.splitlines():
@@ -1215,7 +1248,7 @@ def _scan_xai_capable_processes() -> list[dict[str, Any]]:
             kind = "unmanaged_paseo_hermes_runtime"
         if kind:
             found.append({"pid": pid, "kind": kind})
-    return found
+    return True, found, None
 
 
 def inspect_paseo_and_unmanaged_runtime(platform: str, paseo_config: Path) -> dict[str, Any]:
@@ -1262,28 +1295,32 @@ def inspect_services(platform: str, hermes_home: Path, only_groups: list[str] | 
     xai_pid: int | None = None
     xai_unit_load_state: str | None = None
 
+    service_probe_ok = True
     if platform == "macos":
         groups = only_groups if only_groups else list(MACOS_SERVICE_GROUPS.keys())
         for grp in groups:
             for lbl in MACOS_SERVICE_GROUPS.get(grp, []):
                 st = _inspect_launchd_job(lbl)
                 services[lbl] = st
-                if lbl == "com.djbclark.xai-oauth-bridge" and st.get("running"):
-                    xai_process_active = True
-                    xai_mechanism = "launchd"
-                    xai_pid = st.get("pid")
+                if lbl == "com.djbclark.xai-oauth-bridge":
+                    service_probe_ok = bool(st.get("probe_ok", False))
+                    if st.get("running"):
+                        xai_process_active = True
+                        xai_mechanism = "launchd"
+                        xai_pid = st.get("pid")
     else:
         for u in NIXOS_UNITS:
             st = _inspect_systemd_unit(u)
             services[u] = st
             if u == "xai-oauth-bridge.service":
+                service_probe_ok = bool(st.get("probe_ok", False))
                 xai_unit_load_state = st.get("load_state")
                 if st.get("running"):
                     xai_process_active = True
                     xai_mechanism = "systemd"
                     xai_pid = st.get("pid")
 
-    capable = _scan_xai_capable_processes()
+    scan_ok, capable, scan_err = _scan_xai_capable_processes()
     if not xai_process_active:
         for item in capable:
             if item["kind"] == "xai_oauth_bridge":
@@ -1297,6 +1334,10 @@ def inspect_services(platform: str, hermes_home: Path, only_groups: list[str] | 
     functional = bool(xai_process_active and auth_present and http_status == 200)
     broken_running = bool(xai_process_active and not functional)
     xai_info = {
+        "probe_ok": bool(service_probe_ok and scan_ok),
+        "service_probe_ok": service_probe_ok,
+        "scan_ok": scan_ok,
+        "scan_error": scan_err,
         "active": xai_process_active,
         "process_active": xai_process_active,
         "mechanism": xai_mechanism,
@@ -1391,12 +1432,16 @@ def inspect_litellm_pg(port: int = 5433, db: str = "litellm", user: str | None =
         res["public_table_count"] = len(tables)
         res["public_tables_sha256"] = _sha256_bytes("\n".join(tables).encode("utf-8"))
         row_counts: dict[str, int] = {}
-        for tbl in LITELLM_PG_SELECTED_TABLES:
-            if tbl in tables:
-                cp = _run_argv([*base_cmd, "-c", f'SELECT COUNT(*) FROM public."{tbl}";'], timeout_s=15.0)
-                if cp and cp.returncode == 0 and cp.stdout.strip().isdigit():
-                    row_counts[tbl] = int(cp.stdout.strip())
+        all_counts: dict[str, int] = {}
+        for tbl in tables:
+            cp = _run_argv([*base_cmd, "-c", f'SELECT COUNT(*) FROM public."{tbl}";'], timeout_s=15.0)
+            if cp and cp.returncode == 0 and cp.stdout.strip().isdigit():
+                cnt = int(cp.stdout.strip())
+                all_counts[tbl] = cnt
+                if tbl in LITELLM_PG_SELECTED_TABLES:
+                    row_counts[tbl] = cnt
         res["selected_row_counts"] = row_counts
+        res["all_table_row_counts"] = all_counts
     return res
 
 
@@ -1495,6 +1540,9 @@ def collect_baseline(
     state_root: Path | None = None,
     s1_dir: Path | None = None,
     pg_dump_sha256: str | None = None,
+    git_bundle_sha256: str | None = None,
+    run_id: str | None = None,
+    phase: str | None = None,
     skip_broker: bool = False,
 ) -> dict[str, Any]:
     home = Path.home()
@@ -1558,9 +1606,15 @@ def collect_baseline(
         if isinstance(st, dict) and "load_state" in st
     }
 
+    git_wt = inspect_hermes_git(hermes_home)
+    if git_bundle_sha256:
+        git_wt["bundle_sha256"] = git_bundle_sha256
+
     return {
         "schema": SCHEMA,
         "collected_at_utc": now_utc(),
+        "run_id": run_id,
+        "phase": phase,
         "hostname": socket.gethostname(),
         "platform": platform,
         "host_timezone": inspect_host_timezone(),
@@ -1571,7 +1625,7 @@ def collect_baseline(
         "exclusion_allowlist": dict(CLOSED_EXCLUSION_ALLOWLIST),
         "tree_manifest": manifest,
         "tree_manifest_sha256": _sha256_bytes(json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode("utf-8")),
-        "git_worktree": inspect_hermes_git(hermes_home),
+        "git_worktree": git_wt,
         "hermes_agent_repo": inspect_hermes_agent_repo(hermes_home),
         "env_keys": parse_env_keys(hermes_home / ".env"),
         "broker_keys": broker_keys,
@@ -1644,6 +1698,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--only", default=None, help="Comma-separated service groups (e.g. saner-mcp,claude-mcp)")
     parser.add_argument("--compare", type=Path, default=None, help="Compare current snapshot against a saved baseline JSON")
     parser.add_argument("--pg-dump-sha256", default=None, help="Optional SHA-256 of exported LiteLLM custom-format pg_dump")
+    parser.add_argument("--git-bundle-sha256", default=None, help="Optional SHA-256 of Layer-1 immutable git bundle/snapshot")
+    parser.add_argument("--run-id", default=None, help="Rollout run identifier binding baseline/target captures")
+    parser.add_argument("--phase", default=None, help="Rollout phase label (baseline, staged, pre-release, post-cutover)")
     parser.add_argument("--skip-broker", action="store_true", help="Skip live sudo-secretspec check (offline fixture tests only)")
     args = parser.parse_args(argv)
 
@@ -1662,6 +1719,9 @@ def main(argv: list[str] | None = None) -> int:
         run_dir=None,
         only_groups=only_groups,
         pg_dump_sha256=args.pg_dump_sha256,
+        git_bundle_sha256=args.git_bundle_sha256,
+        run_id=args.run_id,
+        phase=args.phase,
         skip_broker=args.skip_broker,
     )
 
