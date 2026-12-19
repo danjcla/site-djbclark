@@ -1,0 +1,8 @@
+[Unit]
+Description=Check Paseo provider and quota pools on SSH host %i
+
+[Service]
+Type=oneshot
+Environment=PATH=%h/.local/bin:/run/current-system/sw/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=%h/.local/libexec/check_pool_health.py --ssh-host %i
+TimeoutStartSec=150
