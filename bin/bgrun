@@ -104,12 +104,16 @@ unset bg_p bg_d bg_ifs bg_ifs_set
 # Deadline (djbclark 2026-11-01, "bg registers deadlines, alert-only first"; ~/src/djbclark-ade/docs/deadline.md): bg registers
 # two records with `deadline start ... --on-expire notify`, which tells the owner (PASEO_AGENT_ID, when set) and Hermes and NEVER
 # kills anything: `bg-wait-PID-T` (first real wait, load gate or slot: budget = the rest of BG_MAX_WAIT, heartbeat from the wait
-# loop, `done` on every exit path through an EXIT trap) and `bg-run-PID-T` (the run, registered and beaten every poll by the
-# detached watcher above, `done` when the process ends; budget 30m, BG_DEADLINE=45m for a known long run). Neither record has
+# loop, `done` on every exit path through an EXIT trap) and `bg-run-PID-T` (the run, registered and beaten by the detached
+# watcher above, `done` when the process ends; budget 30m, BG_DEADLINE=45m for a known long run). Neither record has
 # a --pid: `deadline start` refuses a pid that is its own caller's ancestor, and bg is that ancestor. Each has a --holder instead
 # (2026-11-02; never signalled, so the ancestor rule does not apply): bg's own pid for the wait, the watcher's pid for the run.
-# When the holder is gone and `done` never ran (a SIGKILLed process group: the EXIT trap and the watcher die with it), the sweep
-# retires the record silently as `abandoned` instead of announcing an expiry for work that never ran. The run record is also
+# When the holder is gone and `done` never ran (for example a SIGKILLed wait process group, or a watcher killed mid-run), the sweep
+# retires the record silently as `abandoned` instead of announcing an expiry for work that never ran. The run watcher detaches
+# into its own session and process group (`setsid` on Linux, `perl -MPOSIX` on macOS, falling back to a plain background child)
+# so a caller's process-group reap after a short run does not kill it before it writes `done` and `history.tsv`; it polls every
+# 1 s during the first minute before falling back to BG_WATCH_POLL (default 30 s) and traps TERM/HUP/INT to flush `done` and
+# history if the watched pid is already gone. The run record is also
 # registered only once the run has STARTED: bg touches a private marker file ($HOME/.local/state/bg/run-started.PID.T) just
 # before the exec, the watcher waits for it, and if bg is gone first the watcher registers nothing and logs no history line.
 # BG_NO_DEADLINE=1 opts out;
@@ -264,6 +268,167 @@ if ! command -v shlock >/dev/null 2>&1; then
     return 1
   }
 fi
+
+# dur <seconds>: "6 h" / "45 min" / "20 s" for messages.
+dur() { if [ "$1" -ge 3600 ]; then echo "$(($1 / 3600)) h"; elif [ "$1" -ge 60 ]; then echo "$(($1 / 60)) min"; else echo "$1 s"; fi; }
+
+bg_dl_warn() {
+  [ "$bg_dl_warned" = 1 ] && return 0
+  bg_dl_warned=1
+  if [ -n "$bg_dl_log" ]; then
+    printf '%s bg: deadline: %s\n' "$(gdate -Is)" "$1" >> "$bg_dl_log" 2>/dev/null
+  else
+    echo "bg: deadline: $1 (continuing without it; BG_NO_DEADLINE=1 silences this)" >&2
+  fi
+  return 0
+}
+# bg_dl SUBCOMMAND ARGS...: run `deadline`, output discarded (bg's own output stays as it was), stdin untouched,
+# never longer than 10 s; its failure warns once and is returned, never fatal.
+bg_dl() {
+  local err rc=0
+  err=$("${bg_dl_to[@]}" "$bg_deadline_cmd" "$@" 2>&1 >/dev/null </dev/null) || rc=$?
+  if [ "$rc" != 0 ]; then
+    err=${err##*$'\n'}
+    bg_dl_warn "deadline $1 failed (exit $rc${err:+: $err})"
+  fi
+  return "$rc"
+}
+bg_holder() { [ "$bg_dl_h" = 1 ] && printf -- "--holder\n%s\n" "$1"; return 0; }
+
+bg_watch_pid_alive() {
+  [ -n "$bg_w_lstart" ] && [ "$(ps -o lstart= -p "$bg_w_pid" 2>/dev/null)" = "$bg_w_lstart" ]
+}
+
+bg_watch_finish() {
+  [ "$bg_w_done" = 1 ] && return 0
+  bg_w_done=1
+  trap '' TERM HUP INT
+  printf '%s\t%s\t%s\t%s\n' "$(gdate +%s)" "$(( $(gdate +%s) - bg_w_t0 ))" "$bg_repo" "$bg_k" >> "$bg_hist"
+  [ -z "$bg_w_dl" ] || bg_dl "done" "$bg_w_dl"
+}
+
+bg_watch_on_sig() {
+  local sig="$1"
+  trap - TERM HUP INT
+  [ -n "$bg_w_sleep_pid" ] && kill "$bg_w_sleep_pid" 2>/dev/null || true
+  if [ "$bg_w_started" = 1 ] && ! bg_watch_pid_alive; then
+    bg_watch_finish
+    exit 0
+  fi
+  case "$sig" in
+    HUP) exit 129 ;;
+    INT) exit 130 ;;
+    TERM) exit 143 ;;
+    *) exit 1 ;;
+  esac
+}
+
+bg_watch() {
+  local bg_w_pid="$1" bg_w_t0=0 bg_w_lstart="" bg_w_dl="" bg_w_started=0 bg_w_done=0 bg_w_sleep_pid=""
+  local now el med limit pinged=0 poll="${BG_WATCH_POLL:-30}" hb dl_beat=1 w=0 step beat_every last_beat=0
+  local holder_args=()
+  # Capture lstart while bgrun is still blocked on the sync pipe (or right after fork in the fallback path).
+  bg_w_lstart=$(ps -o lstart= -p "$bg_w_pid" 2>/dev/null)
+  if [ "${BGRUN_WATCH_SYNC:-0}" = 1 ]; then
+    unset BGRUN_WATCH_SYNC
+    printf 'ok\n' >&3 2>/dev/null || true
+    exec 3>&- 2>/dev/null || true
+  fi
+  trap 'bg_watch_on_sig TERM' TERM
+  trap 'bg_watch_on_sig HUP' HUP
+  trap 'bg_watch_on_sig INT' INT
+  # The run has started once bg has touched the marker, the moment before its exec (the pid stays the same through the exec).
+  # bg gone first (killed in between): nothing started, nothing is registered or recorded.
+  while [ ! -e "$bg_mark" ]; do
+    if ! bg_watch_pid_alive; then
+      [ -e "$bg_mark" ] && break
+      return 0
+    fi
+    [ "$w" -ge 600 ] && break   # 60 s: never seen, bg alive: treat it as started rather than watch nothing
+    w=$((w + 1))
+    sleep 0.1 &
+    bg_w_sleep_pid=$!
+    wait "$bg_w_sleep_pid" 2>/dev/null || true
+    bg_w_sleep_pid=""
+  done
+  rm -f "$bg_mark"
+  bg_w_t0=$(gdate +%s)
+  last_beat=$bg_w_t0
+  case "$poll" in
+    *[!0-9]*|"") beat_every=30 ;;
+    *) [ "$poll" -ge 1 ] && beat_every=$poll || beat_every=1 ;;
+  esac
+  bg_w_started=1
+  # Run deadline (header): registered here, in the detached watcher, so bg never waits for it. Its stderr is /dev/null,
+  # so a failure is logged to bg_dl_log instead of printed. The watcher is the holder.
+  if [ "$bg_dl_on" = 1 ]; then
+    bg_dl_log="$HOME/.local/state/bg/deadline.log"
+    case "$poll" in *[!0-9]*|"") hb=600 ;; *) hb=$((4 * poll)); [ "$hb" -lt 600 ] && hb=600 ;; esac
+    bg_w_dl="bg-run-$bg_w_pid-$bg_w_t0"
+    [ "$bg_dl_h" = 1 ] && holder_args=(--holder "${BASHPID:-$$}")
+    bg_dl start "$bg_w_dl" --budget "${BG_DEADLINE:-30m}" --heartbeat "${hb}s" --owner "$bg_dl_owner" --on-expire notify "${holder_args[@]}" || bg_w_dl=""
+  fi
+  med=$(gawk -F'\t' -v r="$bg_repo" -v k="$bg_k" '$3 == r && $4 == k { d[n++] = $2 }
+    END { if (!n) exit; s = (n > 10) ? n - 10 : 0; m = 0
+          for (i = s; i < n; i++) v[m++] = d[i]
+          asort(v); print (m % 2) ? v[(m + 1) / 2] : int((v[m / 2] + v[m / 2 + 1]) / 2) }' "$bg_hist" 2>/dev/null)
+  if [ -n "$med" ]; then
+    limit=$((2 * med)); [ "$limit" -lt "${BG_RUN_PING_MIN:-1800}" ] && limit=${BG_RUN_PING_MIN:-1800}
+  else
+    limit=${BG_RUN_PING_DEFAULT:-3600}
+  fi
+  while bg_watch_pid_alive; do
+    now=$(gdate +%s); el=$((now - bg_w_t0))
+    step=$poll
+    case "$poll" in
+      *[!0-9]*|"") ;;
+      *) [ "$el" -lt 60 ] && [ "$poll" -gt 1 ] && step=1 ;;
+    esac
+    sleep "$step" &
+    bg_w_sleep_pid=$!
+    wait "$bg_w_sleep_pid" 2>/dev/null || true
+    bg_w_sleep_pid=""
+    now=$(gdate +%s); el=$((now - bg_w_t0))
+    # Heartbeat. After expiry the beat is refused by design: that stops the beats and is not worth a warning.
+    if [ -n "$bg_w_dl" ] && [ "$dl_beat" = 1 ] && [ $((now - last_beat)) -ge "$beat_every" ]; then
+      last_beat=$now
+      "${bg_dl_to[@]}" "$bg_deadline_cmd" beat "$bg_w_dl" >/dev/null 2>&1 </dev/null || dl_beat=0
+    fi
+    if [ "$pinged" = 0 ] && [ "$el" -ge "$limit" ]; then
+      pinged=1
+      "$bg_ping" "${bg_repo##*/}: bg job \"$bg_k\" (pid $bg_w_pid) has run $(dur "$el")${med:+, usually ~$(dur "$med")}; still running, check whether it is stuck" >/dev/null 2>&1
+    fi
+  done
+  bg_watch_finish
+  trap - TERM HUP INT
+}
+
+bg_watch_main() {
+  local pid="$1"
+  bg_mark="$2"
+  bg_repo="$3"
+  bg_k="$4"
+  bg_dl_on="$5"
+  bg_dl_h="$6"
+  bg_hist="$HOME/.local/state/bg/history.tsv"
+  mkdir -p "${bg_hist%/*}"
+  bg_ping="${BG_PING_CMD:-$HOME/.local/bin/hermes-ping}"
+  bg_deadline_cmd="${BG_DEADLINE_CMD:-$HOME/src/djbclark-ade/bin/deadline}"
+  bg_dl_owner="${PASEO_AGENT_ID:--}"
+  bg_dl_warned=0
+  bg_dl_log=""
+  bg_dl_to=()
+  command -v gtimeout >/dev/null 2>&1 && bg_dl_to=(gtimeout 10)
+  bg_watch "$pid"
+}
+
+if [ "${1:-}" = "--_bg-watch" ] && [ "${BGRUN_WATCH_INTERNAL:-}" = 1 ]; then
+  shift
+  unset BGRUN_WATCH_INTERNAL
+  bg_watch_main "$@"
+  exit $?
+fi
+unset BGRUN_WATCH_INTERNAL BGRUN_WATCH_SYNC
 # One-run approval (djbclark via the lead, 2026-11-14: "an agent should be able to use the override with his approval").
 # `bg approve-local [--ttl 1h] -- CMD...` asks djbclark for fresh authentication, then writes a one-shot token under
 # ~/.local/state/bg/approvals/ (mode 0600, written atomically), bound to sha256(physical cwd + argv) and an expiry (default 1 h,
@@ -1279,41 +1444,18 @@ bg_key() {
 }
 bg_k=$(bg_key "$@")
 waited_s() { echo $(( $(gdate +%s) - bg_t0 )); }
-# dur <seconds>: "6 h" / "45 min" / "20 s" for messages.
-dur() { if [ "$1" -ge 3600 ]; then echo "$(($1 / 3600)) h"; elif [ "$1" -ge 60 ]; then echo "$(($1 / 60)) min"; else echo "$1 s"; fi; }
 
 # Deadlines (header, "Deadline"): alert-only. A missing or failing `deadline` only costs a warning, never the run.
 bg_deadline_cmd="${BG_DEADLINE_CMD:-$HOME/src/djbclark-ade/bin/deadline}"
 bg_dl_owner="${PASEO_AGENT_ID:--}"
 bg_dl_on=1
 bg_dl_warned=0
-bg_dl_log=       # set in the detached watcher, whose stderr is /dev/null: warnings go to this file instead
-bg_wait_name=
+bg_dl_log=""     # set in the detached watcher, whose stderr is /dev/null: warnings go to this file instead
+bg_wait_name=""
 bg_wait_live=0
 bg_wait_beat=0
 bg_dl_to=()
 command -v gtimeout >/dev/null 2>&1 && bg_dl_to=(gtimeout 10)
-bg_dl_warn() {
-  [ "$bg_dl_warned" = 1 ] && return 0
-  bg_dl_warned=1
-  if [ -n "$bg_dl_log" ]; then
-    printf '%s bg: deadline: %s\n' "$(gdate -Is)" "$1" >> "$bg_dl_log" 2>/dev/null
-  else
-    echo "bg: deadline: $1 (continuing without it; BG_NO_DEADLINE=1 silences this)" >&2
-  fi
-  return 0
-}
-# bg_dl SUBCOMMAND ARGS...: run `deadline`, output discarded (bg's own output stays as it was), stdin untouched,
-# never longer than 10 s; its failure warns once and is returned, never fatal.
-bg_dl() {
-  local err rc=0
-  err=$("${bg_dl_to[@]}" "$bg_deadline_cmd" "$@" 2>&1 >/dev/null </dev/null) || rc=$?
-  if [ "$rc" != 0 ]; then
-    err=${err##*$'\n'}
-    bg_dl_warn "deadline $1 failed (exit $rc${err:+: $err})"
-  fi
-  return "$rc"
-}
 if [ "${BG_NO_DEADLINE:-0}" = 1 ] || [ -n "${DEADLINE_NAME:-}" ]; then
   bg_dl_on=0   # opted out, or already under `deadline run`
 elif [ ! -x "$bg_deadline_cmd" ]; then
@@ -1324,7 +1466,6 @@ fi
 # djbclark-ade merge, so an older deadline must not turn every run into "unrecognized arguments" (2026-11-02, Dann 7).
 bg_dl_h=0
 [ "$bg_dl_on" = 1 ] && command grep -Fq -- "--holder" "$bg_deadline_cmd" 2>/dev/null && bg_dl_h=1
-bg_holder() { [ "$bg_dl_h" = 1 ] && printf -- "--holder\n%s\n" "$1"; return 0; }
 # bg_wait_rec <seconds waited>: first call (the first real wait, load gate or slot) registers the wait deadline with the
 # rest of BG_MAX_WAIT as its budget; later calls beat it at most once a minute. Never registered when nothing waits.
 bg_wait_rec() {
@@ -1638,54 +1779,59 @@ bg_container_guard_exec() {
   return 1
 }
 
-# Long-run watcher (see the header): forked here, so it watches this pid through the exec.
+# Long-run watcher (see the header): detached into its own session and process group so a caller's process-group reap
+# does not kill it before it records `done` and `history.tsv`. Falls back to a plain background child if neither setsid
+# nor perl is available.
 bg_hist="$HOME/.local/state/bg/history.tsv"
 mkdir -p "${bg_hist%/*}"
 bg_mark="$HOME/.local/state/bg/run-started.$$.$bg_t0"
-bg_watch() {
-  local pid="$1" t0 lstart now el med limit pinged=0 poll="${BG_WATCH_POLL:-30}" dl="" hb dl_beat=1 w=0
-  # The run has started once bg has touched the marker, the moment before its exec (the pid stays the same through the exec).
-  # bg gone first (killed in between): nothing started, nothing is registered or recorded.
-  lstart=$(ps -o lstart= -p "$pid" 2>/dev/null)
-  while [ ! -e "$bg_mark" ]; do
-    if [ -z "$lstart" ] || [ "$(ps -o lstart= -p "$pid" 2>/dev/null)" != "$lstart" ]; then rm -f "$bg_mark"; return 0; fi
-    [ "$w" -ge 600 ] && break   # 60 s: never seen, bg alive: treat it as started rather than watch nothing
-    w=$((w + 1))
-    sleep 0.1
-  done
-  rm -f "$bg_mark"
-  t0=$(gdate +%s)
-  # Run deadline (header): registered here, in the detached watcher, so bg never waits for it. Its stderr is /dev/null,
-  # so a failure is logged to bg_dl_log instead of printed. The watcher is the holder ($BASHPID; bash 3.2 has none and falls
-  # back to the command's pid, which is gone just as well when the group is killed).
-  if [ "$bg_dl_on" = 1 ]; then
-    bg_dl_log="$HOME/.local/state/bg/deadline.log"
-    case "$poll" in *[!0-9]*|"") hb=600 ;; *) hb=$((4 * poll)); [ "$hb" -lt 600 ] && hb=600 ;; esac
-    dl="bg-run-$pid-$t0"
-    bg_dl start "$dl" --budget "${BG_DEADLINE:-30m}" --heartbeat "${hb}s" --owner "$bg_dl_owner" --on-expire notify $(bg_holder "${BASHPID:-$$}") || dl=""
+bg_launch_watch() {
+  local pid="$1" self bg_bash ok="" fd
+  self=$(greadlink -f "$0" 2>/dev/null) || self=""
+  if [ -z "$self" ]; then
+    case "$0" in
+      /*) self=$0 ;;
+      */*) self=$(cd "$(dirname "$0")" 2>/dev/null && printf '%s/%s\n' "$PWD" "${0##*/}") || self=$0 ;;
+      *) self=$(type -P "$0" 2>/dev/null) || self=$0 ;;
+    esac
   fi
-  lstart=$(ps -o lstart= -p "$pid" 2>/dev/null)
-  med=$(gawk -F'\t' -v r="$bg_repo" -v k="$bg_k" '$3 == r && $4 == k { d[n++] = $2 }
-    END { if (!n) exit; s = (n > 10) ? n - 10 : 0; m = 0
-          for (i = s; i < n; i++) v[m++] = d[i]
-          asort(v); print (m % 2) ? v[(m + 1) / 2] : int((v[m / 2] + v[m / 2 + 1]) / 2) }' "$bg_hist" 2>/dev/null)
-  if [ -n "$med" ]; then
-    limit=$((2 * med)); [ "$limit" -lt "${BG_RUN_PING_MIN:-1800}" ] && limit=${BG_RUN_PING_MIN:-1800}
-  else
-    limit=${BG_RUN_PING_DEFAULT:-3600}
+  bg_bash="${BASH:-$(type -P bash 2>/dev/null || echo bash)}"
+  local wcmd=("$bg_bash" "$self" --_bg-watch "$pid" "$bg_mark" "$bg_repo" "$bg_k" "$bg_dl_on" "$bg_dl_h")
+  if command -v setsid >/dev/null 2>&1; then
+    IFS= read -r -t 2 ok < <(
+      exec 3>&1 >/dev/null 2>&1 </dev/null
+      fd=8
+      while [ "$fd" -lt "${bg_lock_fd:-8}" ]; do
+        eval "exec ${fd}>&-" 2>/dev/null || true
+        fd=$((fd + 1))
+      done
+      BGRUN_REEXEC=1 BGRUN_WATCH_INTERNAL=1 BGRUN_WATCH_SYNC=1 \
+        setsid -- "${wcmd[@]}" &
+    ) || true
+    [ "$ok" = ok ] && return 0
   fi
-  while [ -n "$lstart" ] && [ "$(ps -o lstart= -p "$pid" 2>/dev/null)" = "$lstart" ]; do
-    sleep "$poll"
-    # Heartbeat. After expiry the beat is refused by design: that stops the beats and is not worth a warning.
-    if [ -n "$dl" ] && [ "$dl_beat" = 1 ]; then "${bg_dl_to[@]}" "$bg_deadline_cmd" beat "$dl" >/dev/null 2>&1 </dev/null || dl_beat=0; fi
-    now=$(gdate +%s); el=$((now - t0))
-    if [ "$pinged" = 0 ] && [ "$el" -ge "$limit" ]; then
-      pinged=1
-      "$bg_ping" "${bg_repo##*/}: bg job \"$bg_k\" (pid $pid) has run $(dur "$el")${med:+, usually ~$(dur "$med")}; still running, check whether it is stuck" >/dev/null 2>&1
-    fi
-  done
-  printf '%s\t%s\t%s\t%s\n' "$(gdate +%s)" "$(( $(gdate +%s) - t0 ))" "$bg_repo" "$bg_k" >> "$bg_hist"
-  [ -z "$dl" ] || bg_dl done "$dl"
+  if command -v perl >/dev/null 2>&1; then
+    IFS= read -r -t 2 ok < <(
+      exec 3>&1 >/dev/null 2>&1 </dev/null
+      fd=8
+      while [ "$fd" -lt "${bg_lock_fd:-8}" ]; do
+        eval "exec ${fd}>&-" 2>/dev/null || true
+        fd=$((fd + 1))
+      done
+      BGRUN_REEXEC=1 BGRUN_WATCH_INTERNAL=1 BGRUN_WATCH_SYNC=1 \
+        perl -MPOSIX -e 'my $s = POSIX::setsid(); if (!defined($s) || $s < 0) { my $p = fork(); defined($p) or exit 1; exit 0 if $p; $s = POSIX::setsid(); (defined($s) && $s >= 0) or exit 1; } exec { $ARGV[0] } @ARGV or exit 1;' -- \
+        "${wcmd[@]}" &
+    ) || true
+    [ "$ok" = ok ] && return 0
+  fi
+  (
+    fd=8
+    while [ "$fd" -lt "${bg_lock_fd:-8}" ]; do
+      eval "exec ${fd}>&-" 2>/dev/null || true
+      fd=$((fd + 1))
+    done
+    bg_watch "$pid"
+  ) </dev/null >/dev/null 2>&1 &
 }
 # Apple `container` (header): preflight before the run record starts, so a refused run leaves no deadline or history row.
 bg_cexe=$(bg_container_exe "$@") || bg_cexe=
@@ -1696,7 +1842,7 @@ fi
 # The wait record ends here; the run's record belongs to the watcher below (header, "Deadline").
 bg_wait_end
 trap - EXIT
-bg_watch $$ </dev/null >/dev/null 2>&1 &
+bg_launch_watch "$$"
 
 cpus="${BG_CPUS:-3}"
 export PYTHON_CPU_COUNT="${PYTHON_CPU_COUNT:-$cpus}"

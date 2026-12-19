@@ -7,9 +7,11 @@ the live ~/.local/state/deadlines. A throwaway HOME holds a stub load-watch (bg 
 BASH_ENV file makes `sleep` cost 0.2 s at most.
 """
 
+import errno
 import os
 import shlex
 import shutil
+import signal
 import subprocess
 import time
 from pathlib import Path
@@ -109,3 +111,207 @@ def test_a_started_run_registers_and_closes_its_deadline(tmp_path, supports_hold
         assert holder != p.pid and holder > 1, "the watcher's own pid, not bg's (which is the command's pid after the exec)"
     assert starts[0] == got[0] and got[-1].startswith("done bg-run-"), got   # start first, done last
     assert not list((tmp_path / "home" / ".local" / "state" / "bg").glob("run-started.*")), "the marker is consumed"
+
+
+def _holder_pid(log):
+    for line in calls(log):
+        if line.startswith("start bg-run-"):
+            words = line.split()
+            if "--holder" in words:
+                return int(words[words.index("--holder") + 1])
+    return None
+
+
+def _pid_gone(pid):
+    try:
+        os.kill(pid, 0)
+        return False
+    except OSError as exc:
+        return exc.errno == errno.ESRCH
+
+
+def _history_rows(tmp_path):
+    hist = tmp_path / "home" / ".local" / "state" / "bg" / "history.tsv"
+    return hist.read_text().splitlines() if hist.exists() else []
+
+
+def _prepend_failing_stubs(tmp_path, env, names):
+    stub_dir = tmp_path / "stubs"
+    stub_dir.mkdir(exist_ok=True)
+    for name in names:
+        stub = stub_dir / name
+        stub.write_text("#!/usr/bin/env bash\nexit 1\n")
+        stub.chmod(0o755)
+    env["PATH"] = f"{stub_dir}:{env.get('PATH', '')}"
+
+
+@pytest.mark.parametrize("detach_mode", ["default", "perl"])
+@pytest.mark.parametrize("reap_sig", [signal.SIGTERM, signal.SIGKILL])
+def test_detached_watcher_survives_caller_process_group_reap(tmp_path, detach_mode, reap_sig):
+    work, env, log = setup(tmp_path, admit_rc=0)
+    env.pop("BASH_ENV", None)
+    env["BG_WATCH_POLL"] = "30"
+    if detach_mode == "perl":
+        _prepend_failing_stubs(tmp_path, env, ("setsid",))
+
+    p = subprocess.Popen(
+        [str(BG), shutil.which("sleep"), "1"],
+        cwd=work,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    assert wait_for(lambda: _holder_pid(log) is not None, secs=10.0), calls(log)
+    holder = _holder_pid(log)
+    assert holder is not None and holder != p.pid
+    # While the run is active, confirm the watcher is in its own process group.
+    try:
+        assert os.getpgid(holder) != p.pid
+    except ProcessLookupError:
+        pass
+
+    out, err = p.communicate(timeout=60)
+    assert p.returncode == 0, err
+    try:
+        os.killpg(p.pid, reap_sig)
+    except ProcessLookupError:
+        pass
+
+    # Even with BG_WATCH_POLL=30 (no sleep shim), fast first-minute polling records done and history promptly.
+    assert wait_for(
+        lambda: any(c.startswith(f"done bg-run-{p.pid}-") for c in calls(log)) and bool(_history_rows(tmp_path)),
+        secs=10.0,
+    ), (calls(log), _history_rows(tmp_path))
+    rows = _history_rows(tmp_path)
+    assert len(rows) == 1
+    fields = rows[0].split("\t")
+    assert len(fields) == 4 and fields[2] == str(work) and fields[3] == "sleep 1", rows
+
+
+def test_watcher_term_trap_flushes_done_and_history_when_watched_pid_gone(tmp_path):
+    work, env, log = setup(tmp_path, admit_rc=0)
+    sleeping = tmp_path / "watcher.sleeping"
+    stop = tmp_path / "cmd.stop"
+    real_sleep = shlex.quote(shutil.which("sleep"))
+    shim = tmp_path / "long-sleep-shim.sh"
+    shim.write_text(
+        'sleep() {\n'
+        '  if [ "$1" = "0.1" ]; then\n'
+        f'    {real_sleep} 0.05\n'
+        '  else\n'
+        f'    : > {shlex.quote(str(sleeping))}\n'
+        f'    exec {real_sleep} 30\n'
+        '  fi\n'
+        '}\n'
+    )
+    env["BASH_ENV"] = str(shim)
+    env["BG_WATCH_POLL"] = "30"
+
+    # Run a short Python waiter (not bash, so BASH_ENV does not affect it) that exits on demand.
+    waiter = tmp_path / "waiter.py"
+    waiter.write_text(
+        "import pathlib, sys, time\n"
+        "p = pathlib.Path(sys.argv[1])\n"
+        "while not p.exists():\n"
+        "    time.sleep(0.05)\n"
+    )
+    p = subprocess.Popen(
+        [str(BG), shutil.which("python3"), str(waiter), str(stop)],
+        cwd=work,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert wait_for(lambda: _holder_pid(log) is not None and sleeping.exists(), secs=10.0), calls(log)
+        holder = _holder_pid(log)
+        assert holder is not None and holder != p.pid
+
+        stop.write_text("go\n")
+        out, err = p.communicate(timeout=60)
+        assert p.returncode == 0, err
+        time.sleep(0.2)
+        assert not any(c.startswith("done bg-run-") for c in calls(log)), "watcher should still be sleeping before SIGTERM"
+
+        os.kill(holder, signal.SIGTERM)
+        assert wait_for(
+            lambda: any(c.startswith(f"done bg-run-{p.pid}-") for c in calls(log)) and bool(_history_rows(tmp_path)),
+            secs=8.0,
+        ), (calls(log), _history_rows(tmp_path))
+        assert wait_for(lambda: _pid_gone(holder), secs=5.0)
+        rows = _history_rows(tmp_path)
+        assert len(rows) == 1
+        assert rows[0].split("\t")[2] == str(work)
+    finally:
+        stop.write_text("go\n")
+        if p.poll() is None:
+            p.terminate()
+            p.wait(timeout=10)
+
+
+def test_watcher_term_trap_exits_without_done_when_watched_pid_still_alive(tmp_path):
+    work, env, log = setup(tmp_path, admit_rc=0)
+    sleeping = tmp_path / "watcher.sleeping"
+    real_sleep = shlex.quote(shutil.which("sleep"))
+    shim = tmp_path / "long-sleep-shim.sh"
+    shim.write_text(
+        'sleep() {\n'
+        '  if [ "$1" = "0.1" ]; then\n'
+        f'    {real_sleep} 0.05\n'
+        '  else\n'
+        f'    : > {shlex.quote(str(sleeping))}\n'
+        f'    exec {real_sleep} 30\n'
+        '  fi\n'
+        '}\n'
+    )
+    env["BASH_ENV"] = str(shim)
+    env["BG_WATCH_POLL"] = "30"
+
+    p = subprocess.Popen(
+        [str(BG), shutil.which("sleep"), "30"],
+        cwd=work,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert wait_for(lambda: _holder_pid(log) is not None and sleeping.exists(), secs=10.0), calls(log)
+        holder = _holder_pid(log)
+        assert holder is not None and holder != p.pid
+        assert p.poll() is None
+
+        os.kill(holder, signal.SIGTERM)
+        assert wait_for(lambda: _pid_gone(holder), secs=8.0), "watcher should exit promptly on SIGTERM"
+        assert not any(c.startswith("done bg-run-") for c in calls(log)), calls(log)
+        assert not _history_rows(tmp_path), _history_rows(tmp_path)
+    finally:
+        p.terminate()
+        try:
+            p.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            p.kill()
+            p.wait(timeout=10)
+
+
+def test_watcher_falls_back_cleanly_without_setsid_or_perl(tmp_path):
+    work, env, log = setup(tmp_path, admit_rc=0)
+    _prepend_failing_stubs(tmp_path, env, ("setsid", "perl"))
+
+    p = subprocess.Popen(
+        [str(BG), shutil.which("true")],
+        cwd=work,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    out, err = p.communicate(timeout=60)
+    assert p.returncode == 0, err
+    assert wait_for(
+        lambda: any(c.startswith(f"done bg-run-{p.pid}-") for c in calls(log)) and bool(_history_rows(tmp_path)),
+        secs=10.0,
+    ), (calls(log), _history_rows(tmp_path))
