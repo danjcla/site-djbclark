@@ -61,7 +61,26 @@
     ];
     networkConfig.IPv6AcceptRA = false;
   };
-  networking.nameservers = [ "1.1.1.1" "9.9.9.9" "2606:4700:4700::1111" ];
+  # Quad9 (9.9.9.9) refuses DNS queries from this Contabo host with EDE 18
+  # ("Service unavailable due to French legal constraints"). Use Cloudflare and
+  # Google IPv4/IPv6 for global and fallback DNS instead.
+  networking.nameservers = [
+    "1.1.1.1"
+    "8.8.8.8"
+    "2606:4700:4700::1111"
+    "2001:4860:4860::8888"
+  ];
+  services.resolved.settings.Resolve = {
+    # Override systemd-resolved's compiled-in FallbackDNS, which includes Quad9.
+    # Leave global Domains empty so single-label names (mac, dann, bigmac) resolve
+    # via tailscale0's greyhound-sidemirror.ts.net instead of public *.dclark.us records.
+    FallbackDNS = [
+      "1.0.0.1"
+      "8.8.4.4"
+      "2606:4700:4700::1001"
+      "2001:4860:4860::8844"
+    ];
+  };
   networking.firewall.allowedTCPPorts = [ 22 ];
 
   users.users.root.openssh.authorizedKeys.keys = [
@@ -212,11 +231,62 @@
   # pastebin.xvm's 18.0.0.0/8 route so it reaches MITnet over the tailnet again.
   # useRoutingFeatures "both": "server" keeps forwarding on, "client" sets the
   # reverse-path check to loose so replies from 18/8 via tailscale0 are not dropped.
+  # 2026-12-19 (VPS-HUB-DNS-FLAKINESS): pass --accept-dns=false so Tailscale stops
+  # pushing `~.` / DefaultRoute=yes onto tailscale0 (which routed all public DNS
+  # through 100.100.100.100 and caused UDP+EDNS0 degradation flaps and intermittent
+  # lookup failures). tailscale-split-dns below keeps *.greyhound-sidemirror.ts.net
+  # routed exclusively to MagicDNS (100.100.100.100 / fd7a:115c:a1e0::53).
   services.tailscale = {
     enable = true;
     openFirewall = true;
     useRoutingFeatures = "both";
-    extraSetFlags = [ "--advertise-exit-node=false" "--advertise-routes=" "--accept-routes" ];
+    extraSetFlags = [
+      "--advertise-exit-node=false"
+      "--advertise-routes="
+      "--accept-routes"
+      "--accept-dns=false"
+    ];
+  };
+
+  systemd.services.tailscale-split-dns = {
+    description = "Configure systemd-resolved split DNS for tailscale0 (MagicDNS suffix only)";
+    after = [
+      "tailscaled.service"
+      "tailscaled-set.service"
+      "systemd-resolved.service"
+    ];
+    wants = [
+      "tailscaled.service"
+      "tailscaled-set.service"
+    ];
+    requires = [ "systemd-resolved.service" ];
+    partOf = [
+      "tailscaled.service"
+      "systemd-resolved.service"
+    ];
+    wantedBy = [
+      "multi-user.target"
+      "tailscaled.service"
+      "systemd-resolved.service"
+    ];
+    serviceConfig = {
+      Type = "oneshot";
+      RemainAfterExit = true;
+    };
+    script = ''
+      for _ in $(${pkgs.coreutils}/bin/seq 1 30); do
+        if ${pkgs.systemd}/bin/resolvectl status tailscale0 >/dev/null 2>&1; then
+          break
+        fi
+        ${pkgs.coreutils}/bin/sleep 1
+      done
+      ${pkgs.systemd}/bin/resolvectl status tailscale0 >/dev/null 2>&1
+      ${pkgs.systemd}/bin/resolvectl dns tailscale0 100.100.100.100 fd7a:115c:a1e0::53
+      ${pkgs.systemd}/bin/resolvectl domain tailscale0 greyhound-sidemirror.ts.net
+      ${pkgs.systemd}/bin/resolvectl default-route tailscale0 false
+      ${pkgs.systemd}/bin/resolvectl llmnr tailscale0 false
+      ${pkgs.systemd}/bin/resolvectl mdns tailscale0 false
+    '';
   };
 
   systemd.tmpfiles.rules = [
