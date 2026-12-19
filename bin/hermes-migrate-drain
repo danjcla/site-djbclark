@@ -67,6 +67,9 @@ BIGMAC_FINAL_STOP_PORTS = {9119, 14011, 18765, 18790, 18791}
 
 VPS_ROLLBACK_STOP_UNITS = (
     "hermes-gateway.service",
+    "hermes-dashboard.service",
+    "hermes-mcp-bridge.service",
+    "hermes-mcp-auth.service",
     "xai-oauth-bridge.service",
     "xai-oauth-auth.service",
     "signal-cli-hermes.service",
@@ -75,7 +78,7 @@ VPS_ROLLBACK_STOP_UNITS = (
     "hermes-gateway-fork-invariants.service",
     "hermes-gateway-fork-invariants.timer",
 )
-VPS_ROLLBACK_STOP_PORTS = {14011, 14012, 18765}
+VPS_ROLLBACK_STOP_PORTS = {9119, 14011, 14012, 18765, 18790, 18791}
 
 
 def _pid_alive(pid: int) -> bool:

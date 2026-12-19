@@ -205,3 +205,25 @@ def test_s1_remote_mutated_boundary_and_malformed_checkpoint_and_cycle_wiring(tm
     remote_steps = dict((n, a) for n, _, a in s1_cycle.build_steps({"S1_HERMES_REMOTE_SSH": "vps-hub"}))
     assert remote_steps["hermes-sink"] == ["sink", "--remote-ssh", "vps-hub"]
     assert remote_steps["claude-scan"] == ["scan", "--quiet"]
+
+    # M-d: Real S1 boundary receipt producer emits canonically sealed SHA-256 verified by parity!
+    store2 = s1_evidence.EvidenceStore(db_path=tmp_path / "s1_rec.sqlite3", cas_root=tmp_path / "cas2")
+    try:
+        s1_hermes.sink(store2, src_db, source_uri=s1_hermes.LEGACY_SOURCE_URI)
+        rec = s1_hermes.build_s1_boundary_receipt(
+            store2,
+            run_id="run-rec-1",
+            host="bigmac",
+            replay_created=False,
+            replay_hash_match=True,
+            bad_stream_preserved=True,
+        )
+        assert rec["run_id"] == "run-rec-1"
+        assert rec["host"] == "bigmac"
+        assert rec["hermes_uri_count"] == 1
+        assert rec["post_checkpoint_id"] == 296825
+        import hashlib, json
+        body = {k: v for k, v in rec.items() if k != "receipt_sha256"}
+        assert rec["receipt_sha256"] == hashlib.sha256(json.dumps(body, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    finally:
+        store2.close()

@@ -569,7 +569,9 @@ def inspect_hermes_git(hermes_home: Path, *, git_snapshot_tar: Path | None = Non
 
     tar_sha: str | None = None
     tar_size: int | None = None
-    if git_snapshot_tar is not None and git_snapshot_tar.is_file():
+    if git_snapshot_tar is not None:
+        if not git_snapshot_tar.is_file():
+            raise FileNotFoundError(f"--git-snapshot-tar not found: {git_snapshot_tar}")
         tar_sha = _sha256_file(git_snapshot_tar)
         try:
             tar_size = git_snapshot_tar.stat().st_size
@@ -1852,6 +1854,38 @@ def compare_baselines(baseline: dict[str, Any], current: dict[str, Any], only_gr
     return (0 if not diffs else 1), {"ok": len(diffs) == 0, "unverifiable": [], "diffs": diffs}
 
 
+def seal_receipt(obj: dict[str, Any]) -> dict[str, Any]:
+    """Stamp canonical receipt_sha256 over a JSON object excluding `receipt_sha256`."""
+    body = {k: v for k, v in obj.items() if k != "receipt_sha256"}
+    out = dict(body)
+    out["receipt_sha256"] = _sha256_bytes(json.dumps(body, sort_keys=True, separators=(",", ":")).encode("utf-8"))
+    return out
+
+
+def seal_external_inventory(raw: dict[str, Any], *, run_id: str) -> dict[str, Any]:
+    """Bind a raw schema-v2 external-state inventory to run_id, timestamp, and canonical receipt_sha256."""
+    if raw.get("schema_version") != 2:
+        raise ValueError(f"expected schema_version=2, got {raw.get('schema_version')!r}")
+    if not run_id or not run_id.strip():
+        raise ValueError("non-empty run_id is required to seal external inventory")
+    doc = dict(raw)
+    doc["run_id"] = run_id.strip()
+    doc["collected_at_utc"] = doc.get("collected_at_utc") or now_utc()
+    return seal_receipt(doc)
+
+
+def seal_cron_receipts(jobs_map: dict[str, Any], *, run_id: str) -> dict[str, Any]:
+    """Bind typed cron execution receipts keyed by `jid@host` to run_id and canonical receipt_sha256."""
+    if not run_id or not run_id.strip():
+        raise ValueError("non-empty run_id is required to seal cron receipts")
+    return seal_receipt({
+        "schema_version": 1,
+        "run_id": run_id.strip(),
+        "collected_at_utc": now_utc(),
+        "jobs": jobs_map,
+    })
+
+
 def main(argv: list[str] | None = None) -> int:
     os.umask(0o077)
     parser = argparse.ArgumentParser(description="Read-only Hermes migration baseline collector (schema v4)")
@@ -1866,7 +1900,30 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--run-id", default=None, help="Rollout run identifier binding baseline/target captures")
     parser.add_argument("--phase", default=None, help="Rollout phase label (baseline, staged, pre-release, post-cutover)")
     parser.add_argument("--skip-broker", action="store_true", help="Skip live sudo-secretspec check (offline fixture tests only)")
+    parser.add_argument("--seal-external-inventory", type=Path, default=None, help="Seal a raw schema-v2 external-state JSON with run_id and canonical receipt_sha256")
+    parser.add_argument("--seal-cron-receipts", type=Path, default=None, help="Seal a typed cron receipts jobs JSON with run_id and canonical receipt_sha256")
     args = parser.parse_args(argv)
+
+    if args.seal_external_inventory is not None:
+        try:
+            raw = json.loads(args.seal_external_inventory.read_text(encoding="utf-8"))
+            sealed = seal_external_inventory(raw, run_id=args.run_id or "")
+        except Exception as exc:
+            print(json.dumps({"ok": False, "unverifiable": [f"cannot seal external inventory: {exc}"]}))
+            return 2
+        print(json.dumps(sealed, indent=2, sort_keys=True))
+        return 0
+
+    if args.seal_cron_receipts is not None:
+        try:
+            raw = json.loads(args.seal_cron_receipts.read_text(encoding="utf-8"))
+            jobs_map = raw.get("jobs", raw) if isinstance(raw, dict) else {}
+            sealed = seal_cron_receipts(jobs_map, run_id=args.run_id or "")
+        except Exception as exc:
+            print(json.dumps({"ok": False, "unverifiable": [f"cannot seal cron receipts: {exc}"]}))
+            return 2
+        print(json.dumps(sealed, indent=2, sort_keys=True))
+        return 0
 
     only_groups = [g.strip() for g in args.only.split(",") if g.strip()] if args.only else None
     if only_groups:
@@ -1875,20 +1932,29 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps({"ok": False, "unverifiable": [f"unknown --only group(s): {unknown}"]}))
             return 2
 
+    if args.git_snapshot_tar is not None and not args.git_snapshot_tar.is_file():
+        print(json.dumps({"ok": False, "unverifiable": [f"--git-snapshot-tar not found: {args.git_snapshot_tar}"]}))
+        return 2
+
     platform = detect_platform()
-    snap = collect_baseline(
-        platform=platform,
-        hermes_home=args.hermes_home.expanduser(),
-        repo_dir=args.repo,
-        run_dir=None,
-        only_groups=only_groups,
-        pg_dump_sha256=args.pg_dump_sha256,
-        git_bundle_sha256=args.git_bundle_sha256,
-        git_snapshot_tar=args.git_snapshot_tar,
-        run_id=args.run_id,
-        phase=args.phase,
-        skip_broker=args.skip_broker,
-    )
+    try:
+        snap = collect_baseline(
+            platform=platform,
+            hermes_home=args.hermes_home.expanduser(),
+            repo_dir=args.repo,
+            run_dir=None,
+            only_groups=only_groups,
+            pg_dump_sha256=args.pg_dump_sha256,
+            git_bundle_sha256=args.git_bundle_sha256,
+            git_snapshot_tar=args.git_snapshot_tar,
+            run_id=args.run_id,
+            phase=args.phase,
+            skip_broker=args.skip_broker,
+        )
+    except FileNotFoundError as exc:
+        print(json.dumps({"ok": False, "unverifiable": [str(exc)]}))
+        return 2
+    snap = seal_receipt(snap)
 
     if args.compare:
         try:

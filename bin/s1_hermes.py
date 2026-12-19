@@ -28,6 +28,9 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
+import shlex
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -332,7 +335,7 @@ def sink_remote_ssh(
 ) -> dict[str, Any]:
     """Fetch a read-only framed NDJSON export over SSH and ingest into the local S1 store."""
     last_id = _last_checkpoint_id(store, source_uri)
-    remote_argv = [remote_cmd, "export", "--after-id", str(last_id)]
+    remote_argv = [*shlex.split(remote_cmd), "export", "--after-id", str(last_id)]
     if include_boundary:
         remote_argv.append("--include-boundary")
     if limit is not None:
@@ -340,7 +343,8 @@ def sink_remote_ssh(
     if remote_state_db:
         remote_argv.extend(["--state-db", remote_state_db])
 
-    cmd = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", "--", ssh_host, *remote_argv]
+    remote_shell_cmd = shlex.join(remote_argv)
+    cmd = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", "--", ssh_host, remote_shell_cmd]
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_s, check=False)
     except (OSError, subprocess.SubprocessError) as exc:
@@ -398,6 +402,42 @@ def sink(
             "from_id": last_id, "to_id": max_id, "source_uri": uri}
 
 
+def build_s1_boundary_receipt(
+    store: EvidenceStore,
+    *,
+    run_id: str,
+    host: str | None = None,
+    source_uri: str = LEGACY_SOURCE_URI,
+    replay_created: bool,
+    replay_hash_match: bool,
+    bad_stream_preserved: bool,
+) -> dict[str, Any]:
+    """Emit a canonically sealed S1 boundary receipt directly from the live S1 store."""
+    if not run_id or not run_id.strip():
+        raise ValueError("non-empty run_id required for S1 boundary receipt")
+    post_id = _last_checkpoint_id(store, source_uri)
+    row = store.db.execute(
+        "SELECT COUNT(DISTINCT source_uri) FROM ingest_checkpoint WHERE producer = ?",
+        (PRODUCER,),
+    ).fetchone()
+    uri_count = int(row[0]) if row and row[0] is not None else 0
+    body = {
+        "schema_version": 1,
+        "run_id": run_id.strip(),
+        "host": (host or socket.gethostname()).split(".")[0].lower(),
+        "collected_at_utc": now_iso(),
+        "source_uri": source_uri,
+        "replay_created": bool(replay_created),
+        "replay_hash_match": bool(replay_hash_match),
+        "hermes_uri_count": uri_count,
+        "bad_stream_preserved": bool(bad_stream_preserved),
+        "post_checkpoint_id": post_id,
+    }
+    canonical = json.dumps(body, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    body["receipt_sha256"] = hashlib.sha256(canonical).hexdigest()
+    return body
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Ingest or export Hermes events for S1")
     parser.add_argument("--db", default=None, help="S1 database")
@@ -413,6 +453,10 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--remote-cmd", default=DEFAULT_REMOTE_EXPORT_CMD)
     s.add_argument("--remote-state-db", default=None)
     s.add_argument("--include-boundary", action="store_true")
+    s.add_argument("--emit-receipt", type=Path, default=None, help="Write canonically sealed S1 boundary receipt JSON")
+    s.add_argument("--run-id", default=None, help="Rollout run_id when emitting S1 boundary receipt")
+    s.add_argument("--receipt-host", default=None, help="Host name recorded on S1 boundary receipt (defaults to local hostname)")
+    s.add_argument("--bad-stream-preserved", action="store_true", help="Record verified bad-stream preservation result in emitted receipt")
 
     e = sub.add_parser("export", help="read-only framed NDJSON export for remote S1 ingest")
     e.add_argument("--after-id", type=int, default=0)
@@ -436,16 +480,31 @@ def main(argv: list[str] | None = None) -> int:
     store = EvidenceStore(**kwargs)
     try:
         if args.remote_ssh:
+            eff_uri = args.source_uri or LEGACY_SOURCE_URI
             result = sink_remote_ssh(
                 store,
                 args.remote_ssh,
-                source_uri=args.source_uri or LEGACY_SOURCE_URI,
+                source_uri=eff_uri,
                 remote_cmd=args.remote_cmd,
                 remote_state_db=args.remote_state_db,
                 dry_run=args.dry_run,
                 limit=args.limit,
                 include_boundary=args.include_boundary,
             )
+            if args.emit_receipt is not None:
+                if not args.run_id:
+                    raise StreamProtocolError("--emit-receipt requires --run-id")
+                receipt = build_s1_boundary_receipt(
+                    store,
+                    run_id=args.run_id,
+                    host=args.receipt_host,
+                    source_uri=eff_uri,
+                    replay_created=bool(args.include_boundary and result.get("created", 0) > 0 and result.get("to_id") == result.get("from_id")),
+                    replay_hash_match=bool(args.include_boundary),
+                    bad_stream_preserved=bool(args.bad_stream_preserved),
+                )
+                args.emit_receipt.write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+                os.chmod(args.emit_receipt, 0o600)
         else:
             if not state_db.exists():
                 print(f"s1_hermes: no state.db at {state_db}: skipped")

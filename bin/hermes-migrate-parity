@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import hashlib
 import json
 import os
 import re
@@ -36,6 +37,22 @@ import subprocess
 import sys
 from pathlib import Path
 from typing import Any
+
+HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def compute_receipt_sha256(obj: dict[str, Any]) -> str:
+    """Canonical SHA-256 over a receipt object excluding its own `receipt_sha256` field."""
+    body = {k: v for k, v in obj.items() if k != "receipt_sha256"}
+    canonical = json.dumps(body, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(canonical).hexdigest()
+
+
+def seal_receipt(obj: dict[str, Any]) -> dict[str, Any]:
+    """Return a copy of `obj` stamped with its canonical `receipt_sha256`."""
+    out = dict(obj)
+    out["receipt_sha256"] = compute_receipt_sha256(out)
+    return out
 
 
 REQUIRED_SCHEMA = 4
@@ -409,7 +426,7 @@ CRON_JOB_CLASSIFICATIONS: dict[str, dict[str, Any]] = {
         "receipt_required": True,
     },
     "d3a72deec191": {
-        "name": "Maynard migration and DNS watchdog",
+        "name": "DNS migration watchdog",
         "execution_hosts": ["vps-hub"],
         "external_state_paths": ["~/.hermes/state.db"],
         "commands": ["hermes-cron"],
@@ -431,7 +448,7 @@ CRON_JOB_CLASSIFICATIONS: dict[str, dict[str, Any]] = {
         "receipt_required": True,
     },
     "e849f838d025": {
-        "name": "Domain transfer watchdog - maynarddaycare.com",
+        "name": "Domain transfer watchdog",
         "execution_hosts": ["vps-hub"],
         "external_state_paths": ["~/.hermes/state.db"],
         "commands": ["hermes-cron"],
@@ -887,7 +904,9 @@ def check_parity(
                 gaps.append("~/.hermes git origin remote identity mismatch")
             if b_git.get("refs_sha256") != t_git.get("refs_sha256"):
                 gaps.append("~/.hermes git refs digest mismatch")
-            if b_git.get("index_sha256") and b_git.get("index_sha256") != t_git.get("index_sha256"):
+            if not b_git.get("index_sha256") or not t_git.get("index_sha256"):
+                gaps.append("~/.hermes .git/index SHA-256 missing on baseline or target")
+            elif b_git.get("index_sha256") != t_git.get("index_sha256"):
                 gaps.append(f"~/.hermes .git/index SHA-256 mismatch: baseline={b_git.get('index_sha256')} target={t_git.get('index_sha256')}")
             if t_git.get("fsck_ok") is not True:
                 gaps.append("target ~/.hermes git fsck --no-dangling not confirmed true")
@@ -903,29 +922,30 @@ def check_parity(
                 if t_objs < b_objs:
                     gaps.append(f"~/.hermes git object count regression: target={t_objs} < baseline={b_objs}")
 
-            # Recursive .git internal manifest: index, ALL objects (incl. unreachable), ALL reflogs, refs, redacted config
+            # Recursive .git internal manifest: REQUIRED on BOTH baseline and target when is_git_repo=True
             b_im = b_git.get("git_internal_manifest")
-            if isinstance(b_im, dict) and b_im:
-                t_im = t_git.get("git_internal_manifest")
-                if not isinstance(t_im, dict) or not t_im:
-                    gaps.append("target ~/.hermes missing recursive git_internal_manifest (index/objects/reflogs)")
-                else:
-                    for mf_name, b_ent in sorted((b_im.get("meta_files") or {}).items()):
-                        t_ent = (t_im.get("meta_files") or {}).get(mf_name)
-                        if not t_ent or t_ent.get("sha256") != b_ent.get("sha256"):
-                            gaps.append(f"~/.hermes .git/{mf_name} mismatch or missing on target")
-                    for obj_rel, b_ent in sorted((b_im.get("objects") or {}).items()):
-                        t_ent = (t_im.get("objects") or {}).get(obj_rel)
-                        if not t_ent or t_ent.get("sha256") != b_ent.get("sha256") or t_ent.get("size") != b_ent.get("size"):
-                            gaps.append(f"~/.hermes .git/{obj_rel} missing or altered on target (unreachable/non-ref objects must be preserved)")
-                    for log_rel, b_ent in sorted((b_im.get("reflogs") or {}).items()):
-                        t_ent = (t_im.get("reflogs") or {}).get(log_rel)
-                        if not t_ent or t_ent.get("sha256") != b_ent.get("sha256") or t_ent.get("size") != b_ent.get("size"):
-                            gaps.append(f"~/.hermes .git/{log_rel} reflog missing or altered on target")
-                    for ref_rel, b_ent in sorted((b_im.get("refs_files") or {}).items()):
-                        t_ent = (t_im.get("refs_files") or {}).get(ref_rel)
-                        if not t_ent or t_ent.get("sha256") != b_ent.get("sha256"):
-                            gaps.append(f"~/.hermes .git/{ref_rel} ref file missing or altered on target")
+            t_im = t_git.get("git_internal_manifest")
+            if not isinstance(b_im, dict) or not b_im:
+                gaps.append("baseline ~/.hermes missing recursive git_internal_manifest (index/objects/reflogs)")
+            elif not isinstance(t_im, dict) or not t_im:
+                gaps.append("target ~/.hermes missing recursive git_internal_manifest (index/objects/reflogs)")
+            else:
+                for mf_name, b_ent in sorted((b_im.get("meta_files") or {}).items()):
+                    t_ent = (t_im.get("meta_files") or {}).get(mf_name)
+                    if not t_ent or t_ent.get("sha256") != b_ent.get("sha256"):
+                        gaps.append(f"~/.hermes .git/{mf_name} mismatch or missing on target")
+                for obj_rel, b_ent in sorted((b_im.get("objects") or {}).items()):
+                    t_ent = (t_im.get("objects") or {}).get(obj_rel)
+                    if not t_ent or t_ent.get("sha256") != b_ent.get("sha256") or t_ent.get("size") != b_ent.get("size"):
+                        gaps.append(f"~/.hermes .git/{obj_rel} missing or altered on target (unreachable/non-ref objects must be preserved)")
+                for log_rel, b_ent in sorted((b_im.get("reflogs") or {}).items()):
+                    t_ent = (t_im.get("reflogs") or {}).get(log_rel)
+                    if not t_ent or t_ent.get("sha256") != b_ent.get("sha256") or t_ent.get("size") != b_ent.get("size"):
+                        gaps.append(f"~/.hermes .git/{log_rel} reflog missing or altered on target")
+                for ref_rel, b_ent in sorted((b_im.get("refs_files") or {}).items()):
+                    t_ent = (t_im.get("refs_files") or {}).get(ref_rel)
+                    if not t_ent or t_ent.get("sha256") != b_ent.get("sha256"):
+                        gaps.append(f"~/.hermes .git/{ref_rel} ref file missing or altered on target")
 
             b_porc = {e["path"]: e["status"] for e in b_git.get("porcelain_entries", [])}
             t_porc = {e["path"]: e["status"] for e in t_git.get("porcelain_entries", [])}
@@ -944,8 +964,8 @@ def check_parity(
     if b_agent.get("present"):
         if b_agent.get("head_sha") and t_agent.get("head_sha") != b_agent.get("head_sha"):
             gaps.append(f"nested hermes-agent HEAD mismatch: baseline={b_agent.get('head_sha')} target={t_agent.get('head_sha')}")
-        if t_agent.get("dirty_count") not in (0, None):
-            gaps.append(f"nested hermes-agent repo is dirty on target (dirty_count={t_agent.get('dirty_count')})")
+        if t_agent.get("dirty_count") != 0:
+            gaps.append(f"nested hermes-agent repo is dirty or unverifiable on target (dirty_count={t_agent.get('dirty_count')!r})")
         if b_agent.get("remote_url_sha256") and t_agent.get("remote_url_sha256") != b_agent.get("remote_url_sha256"):
             gaps.append("nested hermes-agent fork remote identity mismatch")
 
@@ -1036,18 +1056,10 @@ def check_parity(
         if tjob is None:
             gaps.append(f"missing cron job on target: {jid}")
             continue
-        if jid in CRON_JOB_CLASSIFICATIONS:
-            classified_jobs[jid] = dict(CRON_JOB_CLASSIFICATIONS[jid])
-        else:
-            classified_jobs[jid] = {
-                "name": bjob.get("name") or jid,
-                "execution_hosts": ["vps-hub"] if bjob.get("enabled") else [],
-                "external_state_paths": ["~/.hermes/state.db"],
-                "commands": [str(bjob.get("schedule") or "cron")],
-                "delivery_route": "vps_portable" if bjob.get("enabled") else "disabled",
-                "cadence": str(bjob.get("schedule") or "unknown"),
-                "baseline_health": "green" if bjob.get("enabled") else "disabled",
-            }
+        if jid not in CRON_JOB_CLASSIFICATIONS:
+            gaps.append(f"unclassified cron job id {jid!r} (name={bjob.get('name')!r}) missing from CRON_JOB_CLASSIFICATIONS")
+            continue
+        classified_jobs[jid] = dict(CRON_JOB_CLASSIFICATIONS[jid])
         if jid in MAC_ONLY_DISABLED_CRONS or jid in HISTORICAL_DISABLED_CRONS:
             if tjob.get("enabled"):
                 gaps.append(f"Mac-only/historical cron job {jid} MUST be disabled on vps-hub")
@@ -1087,28 +1099,61 @@ def check_parity(
             if deps.get("missing_tools"):
                 gaps.append(f"enabled cron job {jid} missing required tools: {deps['missing_tools']}")
 
-    # Typed cron execution receipts (distinguishing exit 10/drift from gating transport/interpreter failures)
-    if cron_receipts is not None:
+    # Reject any unexpected extra target cron job not in baseline or CRON_JOB_CLASSIFICATIONS
+    for jid in sorted(set(t_jobs.keys()) - set(b_jobs.keys())):
+        gaps.append(f"unexpected extra cron job on target not in baseline: {jid!r}")
+
+    # Mandatory post-cutover typed cron execution receipts keyed by (job, execution_host), bound to run_id,
+    # post-cutover timestamp, and canonical receipt_sha256 (distinguishing exit 10/drift from gating failures).
+    if stage == "post-cutover" and cron_receipts is None:
+        gaps.append("post-cutover parity REQUIRES typed cron execution receipts (--cron-receipts)")
+    elif cron_receipts is not None:
         if not isinstance(cron_receipts, dict):
             unverifiable.append("cron_receipts must be a JSON object")
         else:
             rec_run = str(cron_receipts.get("run_id") or "").strip()
-            if rec_run != b_run_id:
-                gaps.append(f"cron_receipts run_id mismatch (got {rec_run!r}, expected {b_run_id!r})")
+            if not rec_run or rec_run != b_run_id:
+                gaps.append(f"cron_receipts missing or mismatched run_id (got {rec_run!r}, expected {b_run_id!r})")
+            rec_digest = str(cron_receipts.get("receipt_sha256") or "").strip()
+            if not HEX64_RE.match(rec_digest) or rec_digest != compute_receipt_sha256(cron_receipts):
+                gaps.append("cron_receipts receipt_sha256 missing, invalid hex, or does not match canonical body")
             rec_map = cron_receipts.get("jobs") if isinstance(cron_receipts.get("jobs"), dict) else {}
+            b_ts_ref = _parse_iso_utc(baseline.get("collected_at_utc"))
             for jid, bjob in sorted(b_jobs.items()):
-                spec = CRON_JOB_CLASSIFICATIONS.get(jid, {})
-                if bjob.get("enabled") and spec.get("receipt_required"):
-                    rec = rec_map.get(jid)
-                    if not isinstance(rec, dict):
-                        gaps.append(f"missing typed cron execution receipt for enabled job {jid}")
-                        continue
-                    if not rec.get("timestamp_utc") or not rec.get("stdout_sha256") or "exit_code" not in rec:
-                        gaps.append(f"cron receipt for {jid} missing timestamp_utc, stdout_sha256, or exit_code")
-                        continue
-                    outcome = classify_cron_run_outcome(jid, int(rec["exit_code"]), transport_error=bool(rec.get("transport_error")))
-                    if outcome not in ("ok", "baseline_alert_preserved", "baseline_red_drift_preserved"):
-                        gaps.append(f"cron receipt for {jid} failed with outcome={outcome} (exit_code={rec['exit_code']})")
+                spec = CRON_JOB_CLASSIFICATIONS.get(jid)
+                if not spec:
+                    continue
+                if spec.get("receipt_required") and (bjob.get("enabled") or spec.get("vps_enabled")):
+                    for exp_host in spec.get("execution_hosts", []):
+                        # Accept keyed by "jid@host" or nested jobs[jid][host]
+                        rec = rec_map.get(f"{jid}@{exp_host}")
+                        if rec is None and isinstance(rec_map.get(jid), dict) and exp_host in rec_map[jid]:
+                            rec = rec_map[jid][exp_host]
+                        if not isinstance(rec, dict):
+                            gaps.append(f"missing typed cron execution receipt for ({jid}, {exp_host})")
+                            continue
+                        if _short_host(rec.get("host")) != exp_host.lower():
+                            gaps.append(f"cron receipt for ({jid}, {exp_host}) host mismatch: got {rec.get('host')!r}")
+                        item_run = str(rec.get("run_id") or rec_run).strip()
+                        if item_run != b_run_id:
+                            gaps.append(f"cron receipt for ({jid}, {exp_host}) run_id mismatch: got {item_run!r}")
+                        ts_dt = _parse_iso_utc(rec.get("timestamp_utc"))
+                        if ts_dt is None:
+                            gaps.append(f"cron receipt for ({jid}, {exp_host}) missing/invalid timestamp_utc")
+                        else:
+                            if b_ts_ref is not None and ts_dt < b_ts_ref:
+                                gaps.append(f"cron receipt for ({jid}, {exp_host}) timestamp_utc predates baseline")
+                            if enforce_freshness and (dt.datetime.now(dt.timezone.utc) - ts_dt).total_seconds() > max_age_minutes * 60:
+                                gaps.append(f"cron receipt for ({jid}, {exp_host}) timestamp_utc is stale")
+                        out_sha = str(rec.get("stdout_sha256") or "").strip()
+                        if not HEX64_RE.match(out_sha):
+                            gaps.append(f"cron receipt for ({jid}, {exp_host}) missing valid 64-hex stdout_sha256")
+                        if "exit_code" not in rec or isinstance(rec["exit_code"], bool) or not isinstance(rec["exit_code"], int):
+                            gaps.append(f"cron receipt for ({jid}, {exp_host}) missing integer exit_code")
+                            continue
+                        outcome = classify_cron_run_outcome(jid, rec["exit_code"], transport_error=bool(rec.get("transport_error")))
+                        if outcome not in ("ok", "baseline_alert_preserved", "baseline_red_drift_preserved"):
+                            gaps.append(f"cron receipt for ({jid}, {exp_host}) failed with outcome={outcome} (exit_code={rec['exit_code']})")
 
     # Mandatory post-cutover Shortwave recurring delivery receipt (repro #6)
     if stage == "post-cutover":
@@ -1146,7 +1191,7 @@ def check_parity(
     # 9. Full declarative NixOS units LoadState == loaded + ActiveState per stage + host_timezone==UTC + per-process TZ
     for u in REQUIRED_LOADED_NIXOS_UNITS:
         ust = t_svcs.get(u)
-        if not isinstance(ust, dict) or not ust.get("probe_ok", True):
+        if not isinstance(ust, dict) or not ust.get("probe_ok", False):
             unverifiable.append(f"target systemd unit {u} status unverifiable")
         elif ust.get("load_state") != "loaded":
             unverifiable.append(f"target systemd unit {u} LoadState={ust.get('load_state')!r} (expected 'loaded')")
@@ -1156,8 +1201,9 @@ def check_parity(
     if stage in ("staged", "pre-release"):
         for u in STAGED_HELD_NIXOS_UNITS:
             ust = t_svcs.get(u) or {}
-            if ust.get("running") is True or ust.get("active_state") == "active":
-                gaps.append(f"held unit {u} MUST be stopped/inactive during stage={stage} (dual-run/dual-writer risk)")
+            act = str(ust.get("active_state") or "").strip().lower()
+            if ust.get("running") is True or (act and act not in ("inactive", "dead", "failed")):
+                gaps.append(f"held unit {u} MUST be stopped/inactive during stage={stage} (running={ust.get('running')!r}, active_state={act!r})")
     elif stage == "post-cutover":
         for u in POST_CUTOVER_ACTIVE_NIXOS_UNITS:
             ust = t_svcs.get(u) or {}
@@ -1392,8 +1438,8 @@ def check_parity(
                 if require_after_baseline and b_ts is not None and inv_ts < b_ts:
                     gaps.append(f"{label} collected_at_utc ({inv.get('collected_at_utc')}) predates baseline")
             digest = str(inv.get("receipt_sha256") or "").strip()
-            if not digest or len(digest) < 16:
-                gaps.append(f"{label} missing binding receipt_sha256 digest")
+            if not HEX64_RE.match(digest) or digest != compute_receipt_sha256(inv):
+                gaps.append(f"{label} receipt_sha256 missing, invalid 64-hex, or does not match canonical body")
                 return False
             hosts_map = inv.get("hosts")
             if not isinstance(hosts_map, dict):
@@ -1403,6 +1449,15 @@ def check_parity(
             if missing_hosts:
                 gaps.append(f"{label} missing required three-host entries: {missing_hosts}")
                 return False
+            for h in ("bigmac", "mac", "vps-hub"):
+                hdata = hosts_map[h]
+                cmds = hdata.get("commands")
+                if not isinstance(cmds, dict) or not cmds:
+                    gaps.append(f"{label} host {h!r} has empty or missing commands surface")
+                    return False
+                if h == "vps-hub" and not isinstance(hdata.get("hermes_absolute_mac_symlinks"), list):
+                    gaps.append(f"{label} host 'vps-hub' missing hermes_absolute_mac_symlinks list")
+                    return False
             return True
 
         need_ext = require_external_inventory or stage == "post-cutover" or external_inventory is not None or post_external_inventory is not None
@@ -1456,8 +1511,8 @@ def check_parity(
                     if b_ts is not None and s1_ts < b_ts:
                         gaps.append(f"S1 receipt collected_at_utc ({s1_boundary_receipt.get('collected_at_utc')}) predates baseline")
                 s1_digest = str(s1_boundary_receipt.get("receipt_sha256") or "").strip()
-                if not s1_digest or len(s1_digest) < 16:
-                    gaps.append("S1 receipt missing binding receipt_sha256 digest")
+                if not HEX64_RE.match(s1_digest) or s1_digest != compute_receipt_sha256(s1_boundary_receipt):
+                    gaps.append("S1 receipt receipt_sha256 missing, invalid 64-hex, or does not match canonical body")
                 if s1_boundary_receipt.get("source_uri") != EXPECTED_S1_LEGACY_URI:
                     gaps.append(f"S1 receipt source_uri={s1_boundary_receipt.get('source_uri')!r} (must preserve {EXPECTED_S1_LEGACY_URI!r})")
                 if s1_boundary_receipt.get("replay_created") is not False or s1_boundary_receipt.get("replay_hash_match") is not True:
@@ -1537,6 +1592,29 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--allow-absent-source-surface", action="append", default=[], help="Explicitly waive a required source surface")
     parser.add_argument("--skip-external-inventory-check", action="store_true", help="Waive mandatory external-state.json v2 input in offline fixtures")
     args = parser.parse_args(argv)
+
+    # M-c: Final stages (pre-release, post-cutover) MUST reject any bypass/skip flag with exit 2!
+    if args.stage in ("pre-release", "post-cutover"):
+        forbidden: list[str] = []
+        if args.skip_external_parity:
+            forbidden.append("--skip-external-parity")
+        if args.skip_pg_parity:
+            forbidden.append("--skip-pg-parity")
+        if args.skip_freshness:
+            forbidden.append("--skip-freshness")
+        if args.skip_external_inventory_check:
+            forbidden.append("--skip-external-inventory-check")
+        if args.allow_non_nixos_target:
+            forbidden.append("--allow-non-nixos-target")
+        if args.allow_absent_source_surface:
+            forbidden.append("--allow-absent-source-surface")
+        if forbidden:
+            print(json.dumps({
+                "ok": False,
+                "unverifiable": [f"bypass flag(s) forbidden at --stage {args.stage}: {', '.join(forbidden)}"],
+                "gaps": [],
+            }))
+            return 2
 
     try:
         baseline = json.loads(args.baseline.read_text(encoding="utf-8"))
