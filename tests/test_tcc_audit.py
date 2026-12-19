@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 import sqlite3
 import sys
 import tempfile
@@ -257,6 +258,48 @@ class TccAuditTest(unittest.TestCase):
                  mock.patch.object(tcc.os.path, "exists", lambda p: True):
                 _, problems = tcc.gather(["/x/TCC.db"])
         self.assertEqual([p["kind"] for p in problems.values()], ["health"])
+
+    def _make_expected(self):
+        d = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: __import__("shutil").rmtree(d, ignore_errors=True))
+        target = d / "tool"
+        target.write_text("#!/bin/sh\n")
+        expected = d / "expected.json"
+        expected.write_text(json.dumps([{"path": str(target), "services": ["SystemPolicyAllFiles"]}]))
+        return expected, str(target)
+
+    def test_missing_suppressed_when_system_db_unreadable(self):
+        expected, _ = self._make_expected()
+        user_db = self.make_db([])
+        orig_read_rows = tcc.read_rows
+        orig_exists = tcc.os.path.exists
+        for err in (sqlite3.OperationalError("authorization denied"), OSError("permission denied")):
+            with self.subTest(err=type(err).__name__):
+                def fake_read_rows(db, _err=err):
+                    if db == tcc.SYSTEM_DB:
+                        raise _err
+                    return orig_read_rows(db)
+
+                def fake_exists(p):
+                    return True if p == tcc.SYSTEM_DB else orig_exists(p)
+
+                with mock.patch.object(tcc, "EXPECTED_PATH", expected), \
+                     mock.patch.object(tcc, "read_rows", fake_read_rows), \
+                     mock.patch.object(tcc.os.path, "exists", fake_exists):
+                    _, problems = tcc.gather([tcc.SYSTEM_DB, user_db])
+                self.assertIn(f"health|{tcc.SYSTEM_DB}", problems)
+                self.assertFalse(any(k.startswith("missing|") for k in problems))
+                self.assertEqual([p["kind"] for p in problems.values()], ["health"])
+
+    def test_missing_reported_when_all_dbs_readable(self):
+        expected, target = self._make_expected()
+        db = self.make_db([])
+        with mock.patch.object(tcc, "EXPECTED_PATH", expected):
+            _, problems = tcc.gather([db])
+        key = f"missing|SystemPolicyAllFiles|{target}"
+        self.assertIn(key, problems)
+        self.assertEqual(problems[key]["kind"], "missing")
+        self.assertFalse(any(k.startswith("health|") for k in problems))
 
 
 if __name__ == "__main__":

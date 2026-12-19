@@ -12,7 +12,8 @@ What it does (read-only against TCC.db; needs Full Disk Access to read the syste
   * stale    -- row's binary exists but no longer satisfies its stored csreq
                 (re-signed / rebuilt / updated): needs the grant removed and re-added.
   * orphan   -- row's binary/app is gone (old Cellar versions, uninstalled apps).
-  * missing  -- a grant listed in ~/.config/tcc-audit/expected.json that has no row.
+  * missing  -- a grant listed in ~/.config/tcc-audit/expected.json that has no row
+                (only reported when every TCC database could be read).
   * health   -- the TCC db cannot be read (this process lacks Full Disk Access).
   * dupes    -- same service + basename with >1 row (informational, for cleanup).
 
@@ -284,8 +285,10 @@ def gather(dbs):
                 full_service=r["service"], ioi=r["ioi"], auth=r["auth"],
                 csreq=r["csreq"], modified=r["modified"],
             )
-    for svc, path in missing_expected(rows):
-        problems[f"missing|{svc}|{path}"] = dict(kind="missing", service=svc, client=path, detail="no grant row")
+    # Absence cannot be proven when any TCC database could not be read.
+    if not unreadable:
+        for svc, path in missing_expected(rows):
+            problems[f"missing|{svc}|{path}"] = dict(kind="missing", service=svc, client=path, detail="no grant row")
     return rows, problems
 
 
