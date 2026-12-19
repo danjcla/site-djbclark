@@ -31,6 +31,20 @@ can reuse a run of a configured equivalent full-suite workflow on the exact
 commit. See [bgrun admission and CI offload](docs/load-governor.md#bgrun-admission-and-ci-offload)
 for the allowlist, configuration, and exit codes.
 
+## Paseo pool readiness
+
+Run [`check_pool_health.py`](bin/check_pool_health.py) through fleet-watch's
+`checks.d` on each Paseo host. Set `--expect-provider ID` and
+`--expect-pool PROVIDER[/ACCOUNT[/POOL_ID]]` in the drop-in for required
+identities that may be missing on the first run. Use `--check-only --json`
+to inspect a host before enabling alerts.
+
+The check alerts on unavailable Paseo providers and lost or unreadable quota
+accounts. A catalog marked ready still needs a provider-specific login check
+or a successful turn on the intended account. A published reset or a low
+advisory reserve describes quota consumption. Authentication and entitlement
+failures need separate repair.
+
 ## Versioned deployments
 
 **Optional since 2026-08-23.** The `${OPS_ROOT:-~/ops}` checkouts are worked
