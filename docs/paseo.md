@@ -56,11 +56,14 @@ python3 bin/check_pool_health.py --ssh-host remote-agent --check-only --json
 
 SSH uses noninteractive authentication and strict host-key checking, with agent
 and port forwarding disabled. The target needs `aiuse` and `paseo` on the user
-PATH, with an aiuse sampler keeping the quota snapshot current. The collector
-reads run there. Alert delivery and a separate state file
-for each alias stay on the monitoring host. A source outage alerts on transition
-and re-arms after the source recovers. A stale snapshot with no usable fresh
-reading raises a source alert. [OpenSSH configuration](https://man.openbsd.org/ssh_config)
+PATH, with an aiuse sampler keeping the quota snapshot current. Keep the
+sampler's `[sampling].idle_interval` comfortably below
+`[analysis].fresh_threshold_seconds`. For example, use a 900-second idle
+interval with a 1,800-second freshness threshold.
+
+The collector reads run on the target. Alert delivery and a separate state
+file for each alias stay on the monitoring host. An unreadable source or stale
+snapshot alerts on transition and re-arms after the source recovers. [OpenSSH configuration](https://man.openbsd.org/ssh_config)
 
 For a recurring check on a Linux monitoring host, install the checker as
 `~/.local/libexec/check_pool_health.py` and make it executable. Install the
