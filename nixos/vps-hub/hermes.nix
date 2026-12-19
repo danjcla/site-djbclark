@@ -156,15 +156,12 @@ let
     litellm ${user} litellm
   '';
 
-  s1Module = pkgs.runCommandLocal "hermes-s1-evidence-module" { } ''
-    install -Dm0444 ${../../bin/s1_evidence.py} "$out/s1_evidence.py"
-  '';
   casProbe = pkgs.writeText "hermes-s1-cas-proof.py" ''
     import sys
     from pathlib import Path
     from tempfile import TemporaryDirectory
 
-    sys.path.insert(0, "${s1Module}")
+    sys.path.insert(0, "${runtimeBin}")
     from s1_evidence import EvidenceStore, now_iso
 
     with TemporaryDirectory(prefix="s1-cas-", dir="/run/hermes-s1-cas-proof") as path:
@@ -286,7 +283,7 @@ in
       xai-oauth-bridge = service {
         name = "xai-oauth-bridge";
         command = command [
-          (runtime "hermes-python") "${../../bin/xai_oauth_bridge.py}" "--host" loopback "--port" "14011"
+          (runtime "hermes-python") (runtime "xai_oauth_bridge.py") "--host" loopback "--port" "14011"
         ];
         conditions = activation ++ [ "${hermesHome}/auth.json" ];
       };

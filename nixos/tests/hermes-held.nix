@@ -15,6 +15,7 @@ pkgs.testers.runNixOSTest {
       group = "users";
     };
     environment.systemPackages = [ pkgs.jq pkgs.iproute2 ];
+    environment.etc."hermes-ci/s1_evidence.py".source = ../../bin/s1_evidence.py;
     # This VM has no production credentials, application artifacts, or data.
     # A distinct generation models the current VPS with Hermes absent.
     system.configurationRevision = "1111111111111111111111111111111111111111";
@@ -36,6 +37,7 @@ pkgs.testers.runNixOSTest {
     machine.succeed("install -m 0644 /dev/null /var/lib/hermes-migration/gateway.hold")
     machine.succeed("install -m 0644 /dev/null /var/lib/hermes-migration/xai-refresher.hold")
     machine.succeed(r"pg_restore --version | grep -E '^pg_restore \(PostgreSQL\) 18\.'")
+    machine.succeed("install -Dm0444 /etc/hermes-ci/s1_evidence.py /var/lib/hermes-migration/bin/s1_evidence.py")
     machine.succeed("systemctl start hermes-s1-cas-proof.service")
     machine.succeed("journalctl -b -u hermes-s1-cas-proof.service | grep -F 'synthetic write and readback passed'")
     machine.fail("systemctl is-active hermes-gateway.service")
