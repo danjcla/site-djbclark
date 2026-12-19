@@ -50,7 +50,8 @@ pkgs.testers.runNixOSTest {
 
     # Require the actual readiness helper to exit 2 when the unit is absent.
     machine.succeed(f"nix-env -p /nix/var/nix/profiles/system --set {shlex.quote(absent)}")
-    machine.succeed(f"{shlex.quote(absent)}/bin/switch-to-configuration switch")
+    # The test VM boots a kernel directly and has no GRUB installation target.
+    machine.succeed(f"{shlex.quote(absent)}/bin/switch-to-configuration test")
     machine.succeed("test \"$(systemctl show -p LoadState --value hermes-gateway.service)\" = not-found")
     machine.succeed(
         f"{ready} --platform systemd --capture --allow-stopped > /tmp/held-before.json; rc=0; "
@@ -58,9 +59,9 @@ pkgs.testers.runNixOSTest {
         "--timeout-s 5 || rc=$?; test \"$rc\" = 2"
     )
 
-    # Exercise the actual pinned-profile restore sequence in the disposable VM.
+    # Restore the selected profile and running configuration in the VM.
     machine.succeed(f"nix-env -p /nix/var/nix/profiles/system --set {shlex.quote(held)}")
-    machine.succeed(f"{shlex.quote(held)}/bin/switch-to-configuration switch")
+    machine.succeed(f"{shlex.quote(held)}/bin/switch-to-configuration test")
     machine.succeed(
         f"{ready} --platform systemd --capture --allow-stopped > /tmp/held-before.json && "
         f"{ready} --platform systemd --mode held-staged --before /tmp/held-before.json "
