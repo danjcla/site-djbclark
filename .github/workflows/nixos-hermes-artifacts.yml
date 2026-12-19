@@ -133,13 +133,13 @@ jobs:
           ref: ${{ env.LITELLM_REVISION }}
           path: litellm-source
           persist-credentials: false
-      - uses: actions/setup-python@v7
+      - uses: actions/setup-python@v7.1.0
         with:
           python-version: '3.13'
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@v7.2.0
         with:
           node-version: '22'
-      - uses: astral-sh/setup-uv@v10
+      - uses: astral-sh/setup-uv@v10.4.2
         with:
           version: '0.11.21'
       - name: Install the pinned Rust toolchain
