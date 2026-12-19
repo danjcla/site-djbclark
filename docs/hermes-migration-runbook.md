@@ -117,7 +117,7 @@ Confirm: `bigmac` is sole functional HTTP 200 owner, `mac`'s broken HTTP 502 bri
 ## Phase 4: Staging Verify (Read-Only; No `ask_hermes` Before Ownership Flip)
 
 1. Collect `$RUN/vps-post-apply-baseline.json` and `$RUN/vps-mcp-test.txt` (`hermes mcp test`), then run `bin/hermes-migrate-parity --baseline "$BIGMAC_BASELINE" --target "$RUN/vps-post-apply-baseline.json" --stage staged --expect-tz America/New_York --expect-cron-count 36 --require-bot-screen --mcp-test-output "$RUN/vps-mcp-test.txt"`.
-2. Run `bin/hermes-migrate-endpoints --skip-host-match` (verifies MCP `initialize` + `tools/list` ONLY — NEVER `ask_hermes` pre-cutover; verifies dashboard `/api/status` contract, unauth rejection on `/api/sessions`, 48B signing key quality, and Nous OAuth `redirect_uri`).
+2. Run `hermes-funnel check-held` and `bin/hermes-migrate-endpoints --skip-host-match --mcp-url http://127.0.0.1:18791/mcp` (verifies MCP `initialize` + `tools/list` ONLY — NEVER `ask_hermes` pre-cutover; verifies dashboard `/api/status` contract, unauth rejection on `/api/sessions`, 48B signing key quality, and Nous OAuth `redirect_uri`).
 3. Verify Linux Bot Screen screenshot/input smoke and `hermes doctor` green/red baseline split.
 4. On `bigmac`: run `bin/hermes-migrate-baseline --json --only saner-mcp,claude-mcp --compare "$RUN/baseline.json"` (non-vacuous check: both groups running, probe_ok, PID unchanged).
 5. On `bigmac` and `mac`: run `bin/hermes-migrate-baseline --json --compare "$RUN/baseline.json"` to prove both Macs remained untouched.
@@ -142,7 +142,7 @@ Before source shutdown, complete the [held generation rollback rehearsal](../nix
    bin/hermes-wait-ready --platform systemd --unit hermes-gateway.service --mode gateway-ready --expect-tz America/New_York --before "$RUN/ready-cutover-before.json" --run-id "$RUN_ID" > "$RUN/ready-cutover-after.json"
    CUTOVER_STARTED_AT_UTC=$(jq -er '.after.captured_at_utc' "$RUN/ready-cutover-after.json")
    ```
-   Verify `bin/change-hermes --check` locally and remotely from both Macs through the forced-command gate, run `bin/hermes-migrate-endpoints` without `--skip-host-match`, then run the first post-ownership-flip default-provider `ask_hermes` smoke. Repoint both Mac LiteLLM `grok-sub` routes to the target bridge with their existing broker-managed bearer credential. Capture the pre-restart readiness, restart/reload both LiteLLM proxies, and run `bin/litellm-gate-check` on both Macs.
+   With separate Funnel authorization, create `/var/lib/hermes-migration/funnel.ready` and start `hermes-funnel.service` and `hermes-funnel.timer`. Verify `bin/change-hermes --check` locally and remotely from both Macs through the forced-command gate, run `bin/hermes-migrate-endpoints` without `--skip-host-match`, then run the first post-ownership-flip default-provider `ask_hermes` smoke. Repoint both Mac LiteLLM `grok-sub` routes to the target bridge with their existing broker-managed bearer credential. Capture the pre-restart readiness, restart/reload both LiteLLM proxies, and run `bin/litellm-gate-check` on both Macs.
 9. Keep `com.djbclark.s1-ingest` booted out and disabled through parity. On `bigmac`, use the activation timestamp from the transferred sealed readiness file and obtain the drained checkpoint from the same sealed source snapshot used in parity and run the remote sink against an actual post-activation event from the smoke. Transfer the resulting private JSON receipt to the target's run directory.
    ```sh
    DRAINED_S1_CHECKPOINT=$(jq -er '.s1_evidence.hermes_checkpoint_id' "$RUN/bigmac-final-baseline.json")
@@ -182,15 +182,16 @@ Only after Phase 5, `litellm-gate` on both Macs, B11 client proof, deployed-path
 
 ## Rollback
 
-### `rollback-stop-vps` → `rollback-vps-drain` → `rollback-vps-hub`
+### Restore and verify the held VPS generation
 
-1. **`rollback-stop-vps`**: Keep `vps-hub` Paseo Hermes provider `enabled = false` (no daemon restart); re-create `gateway.hold` and `xai-refresher.hold`; stop `hermes-gateway.service`, `hermes-dashboard.service`, `hermes-mcp-bridge.service`, `hermes-mcp-auth.service`, `xai-oauth-bridge.service`, `xai-oauth-auth.service`, `signal-cli-hermes.service`, `hermes-memory-journal.timer`, and `hermes-gateway-fork-invariants.timer`; stop `vps-hub` LiteLLM writes while preserving the PostgreSQL `:5433` clone.
-2. **`rollback-vps-drain`**: Run `bin/hermes-migrate-drain --mode rollback-vps` (read-only gate; rejects `--skip-*`/`--allow-absent`; proves zero active VPS Hermes/dashboard/MCP/xAI/Signal/journal/invariants units, processes, or listeners `9119`/`14011`/`14012`/`18765`/`18790`/`18791`).
-3. **`rollback-vps-hub`**: Clear the target permits and remove only the Hermes 8443 route if it was opened. Restore the exact held staging store path and deployment revision in `$RUN/held-rollback-generation.json` using the [pinned-profile procedure](nixos-in-git.md#rules). Verify the selected and running generation, held-staged readiness, and existing Tailscale Serve `:443` and `:7263` before releasing the source rollback gate.
+1. **`rollback-stop-vps`.** Leave the VPS Paseo Hermes provider disabled. Remove `cutover.ready`, `funnel.ready`, and `staging.ready` and restore `gateway.hold` and `xai-refresher.hold`. Stop `hermes-funnel.timer` and `hermes-funnel.service`, then run `sudo /run/current-system/sw/bin/hermes-funnel remove`. The command checks the handler before removing it and checks the other Serve/Funnel routes afterward. Stop the remaining runtime units as listed in rollout step A. Preserve the PostgreSQL :5433 clone.
+2. **`rollback-vps-drain`.** Run `bin/hermes-migrate-drain --mode rollback-vps`. This gate requires inactive runtime units and no VPS Hermes listeners. It also checks that Tailscale has no 8443 allocation and preserves tailnet-only Serve on 443 and 7263.
+3. **`rollback-vps-hub`.** Keep `/var/lib/hermes-migration/upgrade.hold` in place and stop `nixos-upgrade.timer` and `nixos-upgrade.service`. Capture rollback readiness before the switch. Restore the exact GC-pinned store path and deployment revision from `$RUN/held-rollback-generation.json` using the [pinned-profile procedure](nixos-in-git.md#rules).
+4. **`rollback-verify-held-generation`.** Run the mandatory rollout check. It revalidates the running and selected closure, GC root, exact revision, inactive units, permit and upgrade holds, and Serve routes. Held-staged readiness uses the recorded revision. Reconcile `deploy-vps-hub` with the approved revision before releasing the upgrade hold. See the [staging rehearsal procedure](../nixos/vps-hub/hermes-staging.md#required-rollback-rehearsal-before-source-shutdown).
 
-### `rollback-restart-bigmac` & `rollback-mac`
+### `rollback-restart-bigmac` and `rollback-mac`
 
-Run **only after** `rollback-vps-drain` + `rollback-vps-hub` confirm zero Hermes writers, Signal daemon, or xAI refreshers on `vps-hub`:
+Run these steps after `rollback-vps-drain` and `rollback-verify-held-generation` pass.
 
 1. Validate `bigmac` PostgreSQL `:5433` and `~/.hermes` health; restore `site_hermes_host: bigmac` and revert `roles/site_agents` `s1-ingest` to `site_agents_s1_ingest_hermes_source_mode: local` / empty host; capture `bigmac` rollback state (`--allow-stopped`); `launchctl enable` and `launchctl bootstrap` preserved `bigmac` launchd jobs in reverse stop order (`xai-oauth-bridge`, `signal-cli`, `mcp-bridge/auth`, `dashboard`, `gateway`, `memory-journal`, `s1-ingest`); restore `bigmac` `~/.litellm/config.yaml` and B11 client configs; wait via `rollback_run`.
 2. On `mac`: capture `mac` LiteLLM rollback state (`--allow-stopped`), restore pre-cutover `~/.litellm/config.yaml` and Claude/Codex MCP configs, wait via `mac` `rollback_run` (`--mode litellm-ready`), keeping `mac` `xai-oauth-bridge` stopped.

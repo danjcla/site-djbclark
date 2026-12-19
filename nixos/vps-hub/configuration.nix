@@ -49,6 +49,7 @@
   };
 
   networking.hostName = "vps-hub";
+  # Preserve the existing host timezone for the migration parity gate.
   time.timeZone = "UTC";
   services.hermesMigration = {
     enable = true;

@@ -14,7 +14,11 @@ let
   loopback = "127.0.0.1";
   address = cfg.tailnetAddress;
   tailscale = config.services.tailscale.package;
+  funnel = pkgs.writeShellScriptBin "hermes-funnel" ''
+    exec ${python}/bin/python3 ${./hermes-funnel.py} ${tailscale}/bin/tailscale "$@"
+  '';
 
+  upgradeHoldCondition = [ "!${migration}/upgrade.hold" ];
   staging = [ "${migration}/staging.ready" ];
   activation = staging ++ [
     "${migration}/cutover.ready"
@@ -104,9 +108,13 @@ let
 
   # Retrieve named broker entries into the service environment. Values are
   # excluded from argv, unit text, regular files, and journal output.
+  dollar = "$";
   broker = key: ''
     ${key}="$(/run/current-system/sw/bin/sudo-secretspec get ${key} --reason 'Hermes runtime ${key}' </dev/null)" || exit 1
-    test -n "$${key}" || exit 1
+    if [ -z "${dollar}${key}" ]; then
+      printf '%s\n' 'Broker returned an empty value for ${key}' >&2
+      exit 1
+    fi
     export ${key}
   '';
   command = argv: "exec ${app argv}";
@@ -121,7 +129,7 @@ let
         }
         http://:${toString listen} {
           bind ${if mcp then loopback else address}
-          @authorized header Authorization "Bearer {$${token}}"
+          @authorized header Authorization "Bearer {${dollar}${token}}"
           handle @authorized {
             ${lib.optionalString mcp ''
               @funnel path /hermes-mcp
@@ -141,7 +149,7 @@ let
     broker token + ''
       # Caddy substitutes environment values before parsing. Accept only the
       # bearer-token alphabet and never print the value on failure.
-      if ! [[ "$${token}" =~ ^[A-Za-z0-9._~+/-]+=*$ ]]; then
+      if ! [[ "${dollar}${token}" =~ ^[A-Za-z0-9._~+/-]+=*$ ]]; then
         printf '%s\n' 'Broker value is not a valid bearer token' >&2
         exit 1
       fi
@@ -224,7 +232,7 @@ in
       }
     ];
 
-    environment.systemPackages = runtimePackages ++ [ pkgs.caddy ];
+    environment.systemPackages = runtimePackages ++ [ pkgs.caddy funnel ];
     networking.firewall.interfaces.tailscale0.allowedTCPPorts = [ 9119 14012 ];
     systemd.tmpfiles.rules = [ "d ${migration} 0755 root root - -" ];
 
@@ -423,22 +431,27 @@ in
       };
       hermes-funnel = service {
         name = "funnel";
-        command = command [ "${python}/bin/python3" "${./hermes-funnel.py}" "${tailscale}/bin/tailscale" ];
+        command = command [ "${funnel}/bin/hermes-funnel" "reconcile" ];
         conditions = activation ++ [ "${migration}/funnel.ready" ];
         dependencies = [ "tailscaled.service" "hermes-mcp-auth.service" ];
         autoStart = false;
         configOverrides = { Type = "oneshot"; Restart = "no"; };
       };
+    } // lib.optionalAttrs config.system.autoUpgrade.enable {
+      nixos-upgrade.unitConfig.ConditionPathExists = upgradeHoldCondition;
     };
 
-    systemd.timers = lib.mapAttrs (_: timerConfig: {
+    systemd.timers = lib.mapAttrs (name: timerConfig: {
       wantedBy = [ "timers.target" ];
-      unitConfig.ConditionPathExists = activation;
+      unitConfig.ConditionPathExists = activation ++ lib.optional (name == "hermes-funnel")
+        "${migration}/funnel.ready";
       inherit timerConfig;
     }) {
       hermes-memory-journal = { OnActiveSec = "1s"; OnUnitActiveSec = "5min"; };
       hermes-gateway-fork-invariants = { OnActiveSec = "6h"; OnUnitActiveSec = "6h"; };
       hermes-funnel = { OnActiveSec = "1min"; OnUnitActiveSec = "5min"; };
+    } // lib.optionalAttrs config.system.autoUpgrade.enable {
+      nixos-upgrade.unitConfig.ConditionPathExists = upgradeHoldCondition;
     };
   };
 }

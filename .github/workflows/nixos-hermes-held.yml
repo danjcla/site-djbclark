@@ -9,6 +9,7 @@ on:
       - nixos/vps-hub/hermes*
       - nixos/vps-hub/secretspec-manifest.toml
       - nixos/tests/hermes-held.nix
+      - bin/hermes-migrate-drain
       - bin/hermes-migrate-held-generation
       - bin/hermes-wait-ready
       - bin/s1_evidence.py
@@ -35,7 +36,7 @@ jobs:
           uv run --with pyyaml python bin/registry_lint.py
           uv run --with pytest pytest -q tests/test_hermes_funnel.py
           python3 -c 'import tomllib; tomllib.load(open("nixos/vps-hub/secretspec-manifest.toml", "rb"))'
-      - uses: cachix/install-nix-action@master
+      - uses: cachix/install-nix-action@v31
         with:
           extra_nix_config: |
             experimental-features = nix-command flakes
