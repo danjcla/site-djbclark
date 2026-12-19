@@ -476,6 +476,37 @@ def test_full_parity_blocks_every_adversary_candidate(tmp_path: Path):
     bad_base["auth"]["parse_error"] = "broken json"
     assert parity_mod.check_parity(bad_base, tgt_snap, manifest_keys, transforms)["unverifiable"]
 
+    # site383-inventory: missing source-required binary fails closed unless explicitly retired
+    miss_bin = json.loads(json.dumps(tgt_snap))
+    miss_bin["required_commands"]["psql"] = False
+    src_with_psql = json.loads(json.dumps(src_snap))
+    src_with_psql["required_commands"]["psql"] = True
+    r_bin = parity_mod.check_parity(src_with_psql, miss_bin, manifest_keys, transforms)
+    assert r_bin["ok"] is False and any("psql" in g for g in r_bin["gaps"])
+    assert parity_mod.check_parity(src_with_psql, miss_bin, manifest_keys, transforms, retired_commands={"psql"})["ok"] is True
+
+    # site383-inventory: leftover /Users/ absolute symlink on target MUST fail
+    mac_lnk = json.loads(json.dumps(tgt_snap))
+    mac_lnk["hermes_absolute_mac_symlinks"] = ["skills/bailian-docs-llm-wiki"]
+    assert parity_mod.check_parity(src_snap, mac_lnk, manifest_keys, transforms)["ok"] is False
+
+    # site383-cron-hosts: 4620fcd9c175 external alerted.json missing on target MUST fail
+    src_cw = json.loads(json.dumps(src_snap))
+    src_cw["cron_adjacent_state"]["hermes_context_watch"] = {"present": True, "sha256": "abc"}
+    assert parity_mod.check_parity(src_cw, tgt_snap, manifest_keys, transforms)["ok"] is False
+
+    # site383-cron-hosts: Orca/agent-stats/session-watch enabled on vps-hub MUST fail
+    for mac_jid in ("a5a1d18b8389", "aba7fec8f5f8", "686a1823ce6d", "9af9aeff6a7f", "7815f71831f5"):
+        assert mac_jid in parity_mod.MAC_ONLY_DISABLED_CRONS
+        assert set(parity_mod.CRON_JOB_CLASSIFICATIONS[mac_jid].keys()) >= {"execution_hosts", "external_state_paths", "commands", "delivery_route"}
+
+    # site383-s1-change: split-brain S1 scheduler on vps-hub OR non-advancing checkpoint MUST fail
+    s1_split = json.loads(json.dumps(tgt_snap))
+    s1_split["s1_evidence"]["scheduler_loaded"] = True
+    assert parity_mod.check_parity(src_snap, s1_split, manifest_keys, transforms)["ok"] is False
+    assert parity_mod.check_parity(src_snap, tgt_snap, manifest_keys, transforms, s1_post_checkpoint_id=296825)["ok"] is False
+    assert parity_mod.check_parity(src_snap, tgt_snap, manifest_keys, transforms, s1_post_checkpoint_id=296826)["ok"] is True
+
 
 def test_baseline_compare_only_non_vacuous():
     mod = _load_script("hermes-migrate-baseline")

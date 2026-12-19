@@ -176,6 +176,23 @@ BOT_SCREEN_REQUIRED_BINS = (
     "chromium", "agent-browser", "cua-driver",
 )
 
+SOURCE_REQUIRED_COMMANDS = (
+    "arxiv-mcp-server",
+    "basic-memory",
+    "bl",
+    "change-hermes",
+    "firecrawl-router",
+    "mcp-proxy",
+    "paper-search-mcp",
+    "plocate",
+    "psql",
+    "signal-cli",
+    "graft",
+    "hermes",
+    "hermes-ping",
+    "sqlite3",
+)
+
 LITELLM_PG_SELECTED_TABLES = (
     "LiteLLM_VerificationToken",
     "LiteLLM_ProxyModelTable",
@@ -1383,6 +1400,78 @@ def inspect_litellm_pg(port: int = 5433, db: str = "litellm", user: str | None =
     return res
 
 
+def inspect_required_commands() -> dict[str, bool]:
+    return {cmd: bool(shutil.which(cmd)) for cmd in SOURCE_REQUIRED_COMMANDS}
+
+
+def inspect_cron_adjacent_state(state_root: Path) -> dict[str, Any]:
+    """Inspect external state files referenced by Hermes cron jobs (4620fcd9c175, agent-stats, session-watch)."""
+    ctx_watch = state_root / "hermes-context-watch" / "alerted.json"
+    agent_stats = state_root / "agent-stats" / "stats.sqlite3"
+    session_watch = state_root / "session-watch" / "alerted.json"
+
+    ctx_info: dict[str, Any] = {"present": ctx_watch.is_file()}
+    if ctx_watch.is_file():
+        st = ctx_watch.stat()
+        ctx_info["mode"] = _octal_mode(st.st_mode)
+        ctx_info["size"] = st.st_size
+        ctx_info["sha256"] = _sha256_file(ctx_watch)
+
+    as_info: dict[str, Any] = {"present": agent_stats.is_file()}
+    if agent_stats.is_file():
+        as_info["sqlite"] = inspect_sqlite_db(agent_stats)
+
+    sw_info: dict[str, Any] = {"present": session_watch.is_file()}
+    if session_watch.is_file():
+        st = session_watch.stat()
+        sw_info["mode"] = _octal_mode(st.st_mode)
+        sw_info["size"] = st.st_size
+        sw_info["sha256"] = _sha256_file(session_watch)
+
+    return {
+        "hermes_context_watch": ctx_info,
+        "agent_stats": as_info,
+        "session_watch": sw_info,
+    }
+
+
+def inspect_s1_evidence(platform: str, s1_dir: Path, repo_dir: Path, hermes_home: Path) -> dict[str, Any]:
+    """Read-only S1 evidence ingest authority & checkpoint snapshot (never prints DB rows)."""
+    scheduler_loaded = False
+    if platform == "macos":
+        st = _inspect_launchd_job("com.djbclark.s1-ingest")
+        scheduler_loaded = bool(st.get("loaded"))
+    else:
+        sp = _run_argv(["systemctl", "list-units", "--all", "--no-legend", "*s1-ingest*"], timeout_s=10.0)
+        scheduler_loaded = bool(sp and sp.returncode == 0 and sp.stdout.strip())
+
+    adapter = repo_dir / "bin" / "s1_hermes.py"
+    cycle = repo_dir / "bin" / "s1_cycle.py"
+    max_msg_id: int | None = None
+    state_db = hermes_home / "state.db"
+    if state_db.is_file():
+        try:
+            conn = sqlite3.connect(f"file:{state_db}?mode=ro", uri=True, timeout=5.0)
+            try:
+                row = conn.execute("SELECT MAX(id) FROM messages").fetchone()
+                if row and row[0] is not None:
+                    max_msg_id = int(row[0])
+            except sqlite3.Error:
+                pass
+            finally:
+                conn.close()
+        except sqlite3.Error:
+            pass
+
+    return {
+        "store_present": s1_dir.is_dir(),
+        "scheduler_loaded": scheduler_loaded,
+        "adapter_sha256": _sha256_file(adapter) if adapter.is_file() else None,
+        "cycle_sha256": _sha256_file(cycle) if cycle.is_file() else None,
+        "local_hermes_max_message_id": max_msg_id,
+    }
+
+
 def inspect_bot_screen_linux() -> dict[str, Any]:
     present = {b: bool(shutil.which(b)) for b in BOT_SCREEN_REQUIRED_BINS}
     missing = sorted(b for b, ok in present.items() if not ok)
@@ -1403,6 +1492,8 @@ def collect_baseline(
     ext_skills_dir: Path | None = None,
     bailian_dir: Path | None = None,
     paseo_config: Path | None = None,
+    state_root: Path | None = None,
+    s1_dir: Path | None = None,
     pg_dump_sha256: str | None = None,
     skip_broker: bool = False,
 ) -> dict[str, Any]:
@@ -1415,6 +1506,8 @@ def collect_baseline(
     es_d = ext_skills_dir if ext_skills_dir is not None else home / ".local" / "share" / "skill-everywhere" / "skills"
     bl_d = bailian_dir if bailian_dir is not None else home / ".bailian"
     pc_f = paseo_config if paseo_config is not None else home / ".paseo" / "config.json"
+    st_r = state_root if state_root is not None else home / ".local" / "state"
+    s1_d = s1_dir if s1_dir is not None else home / ".local" / "share" / "s1-evidence"
 
     services, xai_info = inspect_services(platform, hermes_home, only_groups)
     if only_groups:
@@ -1428,6 +1521,11 @@ def collect_baseline(
         }
 
     manifest, sqlite_dbs, sensitive = inspect_whole_tree_manifest(hermes_home)
+    mac_symlinks = sorted(
+        rel for rel, ent in manifest.items()
+        if ent.get("type") == "symlink" and hermes_home.joinpath(rel).is_symlink()
+        and str(os.readlink(hermes_home / rel)).startswith("/Users/")
+    )
     signal_state = inspect_signal_state(sig_d, sensitive)
     bm_state = inspect_basic_memory(bm_d, kb_d, hm_d, sensitive)
     bailian_state = inspect_bailian(bl_d, sensitive)
@@ -1435,6 +1533,9 @@ def collect_baseline(
     ext_skills_state = inspect_external_skills(es_d)
     paseo_state = inspect_paseo_and_unmanaged_runtime(platform, pc_f)
     litellm_pg = inspect_litellm_pg(dump_sha256=pg_dump_sha256)
+    required_commands = inspect_required_commands()
+    cron_adjacent_state = inspect_cron_adjacent_state(st_r)
+    s1_evidence = inspect_s1_evidence(platform, s1_d, repo_dir, hermes_home)
     broker_keys = {"ok": False, "skipped": True, "present": {}, "unset": []} if skip_broker else inspect_broker_keys()
 
     listeners_meta = inspect_listeners_linux() if platform != "macos" else {"applicable": False, "ok": True, "ports": {}}
@@ -1485,6 +1586,10 @@ def collect_baseline(
         "external_skills": ext_skills_state,
         "bailian": bailian_state,
         "litellm_pg": litellm_pg,
+        "required_commands": required_commands,
+        "hermes_absolute_mac_symlinks": mac_symlinks,
+        "cron_adjacent_state": cron_adjacent_state,
+        "s1_evidence": s1_evidence,
         "paseo_hermes_provider": paseo_state["paseo_hermes_provider"],
         "unmanaged_runtime_jobs": paseo_state["unmanaged_runtime_jobs"],
         "services": services,

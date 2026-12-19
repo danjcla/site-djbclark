@@ -74,31 +74,168 @@ ALLOWED_HOST_CONFIG_PATHS = {
 }
 EXPECTED_VPS_DASHBOARD_URL = "http://100.82.208.87:9119"
 
-# Complete cron job disposition registry (18069c53 + Mac ops lead, 2026-12-19)
+# Complete 4-axis cron job classification manifest (execution_hosts, external_state_paths,
+# commands, delivery_route) — site383-cron-hosts / 18069c53 / Mac ops lead (2026-12-19).
+CRON_JOB_CLASSIFICATIONS: dict[str, dict[str, Any]] = {
+    "d57379d219a6": {
+        "name": "launchd crash-loop watchdog",
+        "execution_hosts": ["bigmac"],
+        "external_state_paths": ["~/Library/LaunchAgents"],
+        "commands": ["check-launchd-loops.sh", "launchctl"],
+        "delivery_route": "mac_only_disabled_on_vps",
+        "vps_enabled": False,
+    },
+    "32b6ee6385da": {
+        "name": "TCC Grant Watchdog",
+        "execution_hosts": ["bigmac", "mac"],
+        "external_state_paths": ["/Library/Application Support/com.apple.TCC"],
+        "commands": ["tcc-audit-watchdog.sh"],
+        "delivery_route": "mac_only_disabled_on_vps",
+        "vps_enabled": False,
+    },
+    "55e1cc2744a4": {
+        "name": "macOS daemon disables",
+        "execution_hosts": ["bigmac", "mac"],
+        "external_state_paths": ["/System/Library/LaunchDaemons"],
+        "commands": ["check-macos-daemon-disables.sh"],
+        "delivery_route": "mac_only_disabled_on_vps",
+        "vps_enabled": False,
+    },
+    "27f41da1b93a": {
+        "name": "Weekly mo cleanup reminder",
+        "execution_hosts": ["bigmac"],
+        "external_state_paths": ["~/Library/Logs/mole"],
+        "commands": ["mo"],
+        "delivery_route": "mac_only_disabled_on_vps",
+        "vps_enabled": False,
+    },
+    "a5a1d18b8389": {
+        "name": "Orca upstream watch",
+        "execution_hosts": ["bigmac"],
+        "external_state_paths": ["/Applications/Orca.app"],
+        "commands": ["bin/orca_upstream_watch.py", "defaults"],
+        "delivery_route": "mac_only_disabled_on_vps",
+        "vps_enabled": False,
+    },
+    "aba7fec8f5f8": {
+        "name": "Orca cow watch",
+        "execution_hosts": ["bigmac"],
+        "external_state_paths": ["/Applications/Orca.app"],
+        "commands": ["bin/orca_upstream_watch.py", "defaults"],
+        "delivery_route": "mac_only_disabled_on_vps",
+        "vps_enabled": False,
+    },
+    "686a1823ce6d": {
+        "name": "Agent fleet morning summary",
+        "execution_hosts": ["bigmac"],
+        "external_state_paths": ["~/.cache/aiuse", "~/.claude/projects", "~/.local/state/agent-stats/stats.sqlite3"],
+        "commands": ["agent_stats.py"],
+        "delivery_route": "mac_collector_remote_aggregate_disabled_on_vps",
+        "vps_enabled": False,
+    },
+    "9af9aeff6a7f": {
+        "name": "Hermes pool burn alert",
+        "execution_hosts": ["bigmac"],
+        "external_state_paths": ["~/.cache/aiuse", "~/.claude/projects", "~/.local/state/agent-stats/stats.sqlite3"],
+        "commands": ["agent_stats.py"],
+        "delivery_route": "mac_collector_remote_aggregate_disabled_on_vps",
+        "vps_enabled": False,
+    },
+    "7815f71831f5": {
+        "name": "Session cache-expiry watch",
+        "execution_hosts": ["bigmac", "mac"],
+        "external_state_paths": ["~/.claude/projects", "~/.local/state/session-watch/alerted.json", "~/.local/state/agent-stats/stats.sqlite3"],
+        "commands": ["ps"],
+        "delivery_route": "mac_interactive_disabled_on_vps",
+        "vps_enabled": False,
+    },
+    "9d3c911fc0c5": {
+        "name": "Shortwave Todos Sync",
+        "execution_hosts": ["bigmac"],
+        "external_state_paths": ["~/Library/Application Support/Shortwave", "~/.hermes/inbox/shortwave-todos"],
+        "commands": ["shortwave-todos-sync"],
+        "delivery_route": "mac_atomic_push_bridge",
+        "vps_enabled": False,
+    },
+    "ac5b83ee2df8": {
+        "name": "Gateway Fork Invariants",
+        "execution_hosts": ["vps-hub"],
+        "external_state_paths": ["~/.hermes/hermes-agent"],
+        "commands": ["check-gateway-fork-invariants.sh", "systemctl"],
+        "delivery_route": "vps_systemd_timer",
+        "vps_enabled": False,
+    },
+    "4620fcd9c175": {
+        "name": "Hermes context-size warning",
+        "execution_hosts": ["vps-hub"],
+        "external_state_paths": ["~/.hermes/state.db", "~/.local/state/hermes-context-watch/alerted.json"],
+        "commands": ["hermes-context-watch"],
+        "delivery_route": "vps_portable_with_external_state_copy",
+        "vps_enabled": True,
+    },
+    "b75bca72f1cf": {
+        "name": "LLM Backend Health",
+        "execution_hosts": ["bigmac", "vps-hub"],
+        "external_state_paths": ["~/Library/Logs/litellm", "systemd:litellm.service"],
+        "commands": ["python3"],
+        "delivery_route": "dual_host_split_linux_port_plus_retained_mac",
+        "vps_enabled": True,
+    },
+    "39d3abfde579": {
+        "name": "Graft Wiring",
+        "execution_hosts": ["bigmac", "vps-hub"],
+        "external_state_paths": ["/opt/homebrew", "~/.config"],
+        "commands": ["graft", "python3"],
+        "delivery_route": "dual_host_split_linux_port_plus_retained_mac",
+        "vps_enabled": True,
+    },
+    "062d7913eeb1": {
+        "name": "Plocate Reindex Watchdog",
+        "execution_hosts": ["vps-hub"],
+        "external_state_paths": ["/var/lib/plocate"],
+        "commands": ["plocate"],
+        "delivery_route": "vps_held_until_plocate_proven",
+        "vps_enabled": None,
+    },
+    "f821be766a47": {
+        "name": "Funnel Health (historical)",
+        "execution_hosts": [],
+        "external_state_paths": [],
+        "commands": ["check-funnel-health.sh"],
+        "delivery_route": "historical_disabled",
+        "vps_enabled": False,
+    },
+    "9e0629a2a54d": {
+        "name": "Gateway Process Health (historical)",
+        "execution_hosts": [],
+        "external_state_paths": [],
+        "commands": ["check-gateway-process-health.sh"],
+        "delivery_route": "historical_disabled",
+        "vps_enabled": False,
+    },
+    "38e26afc7395": {
+        "name": "watchdogd cleanup reminder (historical)",
+        "execution_hosts": [],
+        "external_state_paths": [],
+        "commands": ["watchdogd-cleanup-reminder.sh"],
+        "delivery_route": "historical_disabled",
+        "vps_enabled": False,
+    },
+}
+
 MAC_ONLY_DISABLED_CRONS = {
-    "d57379d219a6",  # launchd crash-loop watchdog (360m)
-    "32b6ee6385da",  # TCC Grant Watchdog (60m)
-    "55e1cc2744a4",  # macOS daemon disables (60m)
-    "27f41da1b93a",  # Weekly mo cleanup reminder (Sat 03:14)
+    jid for jid, spec in CRON_JOB_CLASSIFICATIONS.items()
+    if spec["delivery_route"] in (
+        "mac_only_disabled_on_vps",
+        "mac_collector_remote_aggregate_disabled_on_vps",
+        "mac_interactive_disabled_on_vps",
+    )
 }
-MAC_BRIDGED_CRONS = {
-    "9d3c911fc0c5",  # Shortwave Todos Sync (30m -> Mac atomic push/bridge to vps inbox)
-}
-SYSTEMD_PORTED_CRONS = {
-    "ac5b83ee2df8",  # Gateway Fork Invariants (360m -> hermes-gateway-fork-invariants.timer)
-}
-LINUX_REWRITTEN_CRONS = {
-    "b75bca72f1cf",  # LLM Backend Health
-    "39d3abfde579",  # Graft Wiring
-}
-HELD_DEP_CRONS = {
-    "062d7913eeb1",  # Plocate Reindex Watchdog (held until plocate + indexing proven)
-}
-HISTORICAL_DISABLED_CRONS = {
-    "f821be766a47",  # Funnel Health
-    "9e0629a2a54d",  # Gateway Process Health
-    "38e26afc7395",  # watchdogd cleanup reminder
-}
+MAC_BRIDGED_CRONS = {"9d3c911fc0c5"}
+SYSTEMD_PORTED_CRONS = {"ac5b83ee2df8"}
+LINUX_REWRITTEN_CRONS = {"b75bca72f1cf", "39d3abfde579"}
+HELD_DEP_CRONS = {"062d7913eeb1"}
+HISTORICAL_DISABLED_CRONS = {"f821be766a47", "9e0629a2a54d", "38e26afc7395"}
 
 REQUIRED_LOADED_NIXOS_UNITS = (
     "hermes-gateway.service",
@@ -258,6 +395,11 @@ def check_parity(
     allow_non_nixos_target: bool = False,
     require_pg_parity: bool = True,
     require_external_parity: bool = True,
+    retired_commands: set[str] | None = None,
+    external_inventory: dict[str, Any] | None = None,
+    post_external_inventory: dict[str, Any] | None = None,
+    s1_post_checkpoint_id: int | None = None,
+    s1_min_checkpoint_id: int = 296825,
 ) -> dict[str, Any]:
     gaps: list[str] = []
     unverifiable: list[str] = []
@@ -657,6 +799,44 @@ def check_parity(
                     if sk not in t_bl.get("skills", []):
                         gaps.append(f"Bailian skill missing on target: {sk}")
 
+        # Required source binaries fail-closed check (site383-inventory)
+        retired = retired_commands or set()
+        b_cmds = baseline.get("required_commands") or {}
+        t_cmds = target.get("required_commands") or {}
+        for cmd, present in sorted(b_cmds.items()):
+            if present and not t_cmds.get(cmd, False) and cmd not in retired:
+                gaps.append(f"source-required binary '{cmd}' missing on target (install or explicitly retire)")
+
+        # External-state.json schema-v2 inventory input & post-copy recapture diff (site383-inventory)
+        if isinstance(external_inventory, dict):
+            inv_hosts = external_inventory.get("hosts") or {}
+            src_inv = inv_hosts.get("bigmac") or {}
+            tgt_inv = (post_external_inventory.get("hosts") or {}).get("vps-hub") if isinstance(post_external_inventory, dict) else inv_hosts.get("vps-hub") or {}
+            for cmd, path_val in sorted((src_inv.get("commands") or {}).items()):
+                if path_val and not (tgt_inv.get("commands") or {}).get(cmd) and cmd not in retired:
+                    gaps.append(f"external-state inventory required command '{cmd}' missing on vps-hub")
+
+        # Zero leftover /Users/ absolute symlinks on target
+        leftover_mac_links = target.get("hermes_absolute_mac_symlinks") or []
+        if leftover_mac_links:
+            gaps.append(f"target ~/.hermes still has absolute Mac /Users/ symlink(s): {leftover_mac_links}")
+
+        # Cron-adjacent external state: 4620fcd9c175 requires ~/.local/state/hermes-context-watch/alerted.json copied!
+        b_cadj = baseline.get("cron_adjacent_state") or {}
+        t_cadj = target.get("cron_adjacent_state") or {}
+        b_cw = b_cadj.get("hermes_context_watch") or {}
+        t_cw = t_cadj.get("hermes_context_watch") or {}
+        if b_cw.get("present"):
+            if not t_cw.get("present") or t_cw.get("sha256") != b_cw.get("sha256"):
+                gaps.append("cron 4620fcd9c175 external state ~/.local/state/hermes-context-watch/alerted.json missing or mismatched on target")
+
+        # S1 evidence ingest: bigmac stays ONE authority; no split-brain S1 writer on vps-hub (site383-s1-change)
+        t_s1 = target.get("s1_evidence") or {}
+        if t_s1.get("scheduler_loaded"):
+            gaps.append("split-brain S1 scheduler detected on vps-hub (bigmac com.djbclark.s1-ingest must remain sole S1 authority)")
+        if s1_post_checkpoint_id is not None and s1_post_checkpoint_id <= s1_min_checkpoint_id:
+            gaps.append(f"S1 Hermes checkpoint {s1_post_checkpoint_id} did not advance past cutover baseline {s1_min_checkpoint_id}")
+
     # 16. Path (a) Linux Bot Screen + MCP tool counts
     if require_bot_screen:
         bs = target.get("bot_screen", {})
@@ -705,6 +885,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--allow-non-nixos-target", action="store_true")
     parser.add_argument("--skip-pg-parity", action="store_true")
     parser.add_argument("--skip-external-parity", action="store_true")
+    parser.add_argument("--retire-command", action="append", default=[], help="Explicitly retired source command name")
+    parser.add_argument("--external-inventory", type=Path, default=None, help="Pre-cutover external-state.json schema v2 path")
+    parser.add_argument("--post-external-inventory", type=Path, default=None, help="Post-copy recaptured external-state.json path")
+    parser.add_argument("--s1-post-checkpoint-id", type=int, default=None, help="Post-cutover bigmac S1 Hermes checkpoint message ID")
+    parser.add_argument("--s1-min-checkpoint-id", type=int, default=296825, help="Pre-cutover bigmac S1 Hermes checkpoint baseline ID")
     args = parser.parse_args(argv)
 
     try:
@@ -765,6 +950,21 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps({"ok": False, "unverifiable": [f"cannot read doctor-json: {exc}"], "gaps": []}))
             return 2
 
+    ext_inv = None
+    if args.external_inventory is not None:
+        try:
+            ext_inv = json.loads(args.external_inventory.read_text(encoding="utf-8"))
+        except Exception as exc:
+            print(json.dumps({"ok": False, "unverifiable": [f"cannot read external-inventory: {exc}"], "gaps": []}))
+            return 2
+    post_ext_inv = None
+    if args.post_external_inventory is not None:
+        try:
+            post_ext_inv = json.loads(args.post_external_inventory.read_text(encoding="utf-8"))
+        except Exception as exc:
+            print(json.dumps({"ok": False, "unverifiable": [f"cannot read post-external-inventory: {exc}"], "gaps": []}))
+            return 2
+
     try:
         result = check_parity(
             baseline=baseline,
@@ -781,6 +981,11 @@ def main(argv: list[str] | None = None) -> int:
             allow_non_nixos_target=args.allow_non_nixos_target,
             require_pg_parity=not args.skip_pg_parity,
             require_external_parity=not args.skip_external_parity,
+            retired_commands=set(args.retire_command),
+            external_inventory=ext_inv,
+            post_external_inventory=post_ext_inv,
+            s1_post_checkpoint_id=args.s1_post_checkpoint_id,
+            s1_min_checkpoint_id=args.s1_min_checkpoint_id,
         )
     except Exception as exc:
         print(json.dumps({"ok": False, "unverifiable": [f"parity internal error: {type(exc).__name__}: {exc}"], "gaps": []}))
