@@ -227,3 +227,58 @@ def test_s1_remote_mutated_boundary_and_malformed_checkpoint_and_cycle_wiring(tm
         assert rec["receipt_sha256"] == hashlib.sha256(json.dumps(body, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
     finally:
         store2.close()
+
+
+def test_s1_cli_emit_receipt_rejects_missing_boundary_and_foreign_corpus(tmp_path: Path):
+    """N1 regression: --include-boundary --emit-receipt MUST reject missing boundary and foreign corpus."""
+    import os, subprocess
+
+    fake_bin = tmp_path / "fakebin"
+    fake_bin.mkdir()
+    fake_ssh = fake_bin / "ssh"
+    fake_ssh.write_text("#!/usr/bin/env bash\nshift $(($# - 1))\nexec bash -c \"$1\"\n", encoding="utf-8")
+    os.chmod(fake_ssh, 0o755)
+    env = dict(os.environ, PATH=f"{fake_bin}:{os.environ.get('PATH', '')}")
+    script = str(Path(__file__).resolve().parent.parent / "bin" / "s1_hermes.py")
+
+    for case, vrows, expect_rc in (
+        ("honest", [(296824, "s", "user", "before", 1.0), (296825, "s", "assistant", "boundary", 2.0), (296826, "s2", "user", "post", 3.0)], 0),
+        ("missing_boundary", [(296826, "s2", "user", "post", 3.0), (296827, "s2", "user", "post2", 4.0)], 2),
+        ("foreign_corpus", [(400000, "x", "user", "other", 9.0)], 2),
+    ):
+        d = tmp_path / f"cli-{case}"
+        d.mkdir()
+        bdb, vdb = d / "bigmac.db", d / "vps.db"
+        _make_hermes_state_db(bdb, [(296824, "s", "user", "before", 1.0), (296825, "s", "assistant", "boundary", 2.0)])
+        _make_hermes_state_db(vdb, vrows)
+        st = s1_evidence.EvidenceStore(db_path=d / "s1.sqlite3", cas_root=d / "cas")
+        s1_hermes.sink(st, bdb, source_uri=s1_hermes.LEGACY_SOURCE_URI)
+        st.close()
+
+        rec_path = d / "receipt.json"
+        proc = subprocess.run(
+            [
+                sys.executable, script, "--db", str(d / "s1.sqlite3"), "--cas", str(d / "cas"),
+                "sink", "--remote-ssh", "vps-hub",
+                "--remote-cmd", f"{sys.executable} {script}",
+                "--remote-state-db", str(vdb),
+                "--include-boundary", "--emit-receipt", str(rec_path),
+                "--run-id", "RUN-N1", "--receipt-host", "bigmac",
+            ],
+            env=env, capture_output=True, text=True, timeout=30, check=False,
+        )
+        assert proc.returncode == expect_rc, f"{case}: rc={proc.returncode} stderr={proc.stderr}"
+        if expect_rc == 0:
+            rec = json.loads(rec_path.read_text(encoding="utf-8"))
+            assert rec["replay_created"] is False
+            assert rec["replay_hash_match"] is True
+            assert rec["bad_stream_preserved"] is True
+            assert rec["post_checkpoint_id"] == 296826
+            assert rec["hermes_uri_count"] == 1
+        else:
+            assert not rec_path.exists(), f"{case} must not emit a receipt"
+            st_chk = s1_evidence.EvidenceStore(db_path=d / "s1.sqlite3", cas_root=d / "cas")
+            try:
+                assert st_chk.checkpoint(s1_hermes.PRODUCER, s1_hermes.LEGACY_SOURCE_URI)["committed_locator"] == "messages:296825"
+            finally:
+                st_chk.close()

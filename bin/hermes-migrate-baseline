@@ -1874,16 +1874,37 @@ def seal_external_inventory(raw: dict[str, Any], *, run_id: str) -> dict[str, An
     return seal_receipt(doc)
 
 
-def seal_cron_receipts(jobs_map: dict[str, Any], *, run_id: str) -> dict[str, Any]:
-    """Bind typed cron execution receipts keyed by `jid@host` to run_id and canonical receipt_sha256."""
+def assemble_external_inventory(host_files: dict[str, Path], *, run_id: str) -> dict[str, Any]:
+    """Assemble per-host external inventory captures (bigmac, mac, vps-hub) into one sealed schema-v2 receipt."""
+    missing = [h for h in ("bigmac", "mac", "vps-hub") if h not in host_files]
+    if missing:
+        raise ValueError(f"missing required host file(s): {missing}")
+    hosts_map: dict[str, Any] = {}
+    for h in ("bigmac", "mac", "vps-hub"):
+        raw = json.loads(host_files[h].read_text(encoding="utf-8"))
+        hosts_map[h] = raw.get("hosts", {}).get(h, raw) if isinstance(raw, dict) else {}
+    return seal_external_inventory({"schema_version": 2, "hosts": hosts_map}, run_id=run_id)
+
+
+def seal_cron_receipts(
+    jobs_map: dict[str, Any],
+    *,
+    run_id: str,
+    cutover_started_at_utc: str | None = None,
+    collected_at_utc: str | None = None,
+) -> dict[str, Any]:
+    """Bind typed cron execution receipts keyed by `jid@host` to run_id, cutover boundary, capture time, and canonical receipt_sha256."""
     if not run_id or not run_id.strip():
         raise ValueError("non-empty run_id is required to seal cron receipts")
-    return seal_receipt({
+    body: dict[str, Any] = {
         "schema_version": 1,
         "run_id": run_id.strip(),
-        "collected_at_utc": now_utc(),
+        "collected_at_utc": collected_at_utc or now_utc(),
         "jobs": jobs_map,
-    })
+    }
+    if cutover_started_at_utc:
+        body["cutover_started_at_utc"] = cutover_started_at_utc.strip()
+    return seal_receipt(body)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1895,14 +1916,32 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--only", default=None, help="Comma-separated service groups (e.g. saner-mcp,claude-mcp)")
     parser.add_argument("--compare", type=Path, default=None, help="Compare current snapshot against a saved baseline JSON")
     parser.add_argument("--pg-dump-sha256", default=None, help="Optional SHA-256 of exported LiteLLM custom-format pg_dump")
-    parser.add_argument("--git-bundle-sha256", default=None, help="Optional SHA-256 of Layer-1 immutable git bundle/snapshot")
-    parser.add_argument("--git-snapshot-tar", type=Path, default=None, help="Optional Layer-1 immutable .git snapshot tar to digest-bind")
+    parser.add_argument("--git-bundle-path", type=Path, default=None, help="Layer-1 immutable git bundle file path to digest-bind")
+    parser.add_argument("--git-bundle-sha256", default=None, help="Deprecated fallback SHA-256 of Layer-1 git bundle (prefer --git-bundle-path)")
+    parser.add_argument("--git-snapshot-tar", type=Path, default=None, help="Layer-1 immutable .git snapshot tar to digest-bind")
     parser.add_argument("--run-id", default=None, help="Rollout run identifier binding baseline/target captures")
     parser.add_argument("--phase", default=None, help="Rollout phase label (baseline, staged, pre-release, post-cutover)")
+    parser.add_argument("--cutover-started-at-utc", default=None, help="Explicit UTC activation boundary when sealing post-cutover cron receipts")
     parser.add_argument("--skip-broker", action="store_true", help="Skip live sudo-secretspec check (offline fixture tests only)")
     parser.add_argument("--seal-external-inventory", type=Path, default=None, help="Seal a raw schema-v2 external-state JSON with run_id and canonical receipt_sha256")
+    parser.add_argument("--assemble-external-inventory", action="append", default=[], metavar="HOST=PATH", help="Assemble per-host external inventories (bigmac=..., mac=..., vps-hub=...) into one sealed schema-v2 JSON")
     parser.add_argument("--seal-cron-receipts", type=Path, default=None, help="Seal a typed cron receipts jobs JSON with run_id and canonical receipt_sha256")
     args = parser.parse_args(argv)
+
+    if args.assemble_external_inventory:
+        try:
+            mapping: dict[str, Path] = {}
+            for item in args.assemble_external_inventory:
+                if "=" not in item:
+                    raise ValueError(f"expected HOST=PATH, got {item!r}")
+                h, p = item.split("=", 1)
+                mapping[h.strip()] = Path(p.strip())
+            sealed = assemble_external_inventory(mapping, run_id=args.run_id or "")
+        except Exception as exc:
+            print(json.dumps({"ok": False, "unverifiable": [f"cannot assemble external inventory: {exc}"]}))
+            return 2
+        print(json.dumps(sealed, indent=2, sort_keys=True))
+        return 0
 
     if args.seal_external_inventory is not None:
         try:
@@ -1918,7 +1957,7 @@ def main(argv: list[str] | None = None) -> int:
         try:
             raw = json.loads(args.seal_cron_receipts.read_text(encoding="utf-8"))
             jobs_map = raw.get("jobs", raw) if isinstance(raw, dict) else {}
-            sealed = seal_cron_receipts(jobs_map, run_id=args.run_id or "")
+            sealed = seal_cron_receipts(jobs_map, run_id=args.run_id or "", cutover_started_at_utc=args.cutover_started_at_utc)
         except Exception as exc:
             print(json.dumps({"ok": False, "unverifiable": [f"cannot seal cron receipts: {exc}"]}))
             return 2
@@ -1935,6 +1974,16 @@ def main(argv: list[str] | None = None) -> int:
     if args.git_snapshot_tar is not None and not args.git_snapshot_tar.is_file():
         print(json.dumps({"ok": False, "unverifiable": [f"--git-snapshot-tar not found: {args.git_snapshot_tar}"]}))
         return 2
+    bundle_sha = args.git_bundle_sha256
+    if args.git_bundle_path is not None:
+        if not args.git_bundle_path.is_file():
+            print(json.dumps({"ok": False, "unverifiable": [f"--git-bundle-path not found: {args.git_bundle_path}"]}))
+            return 2
+        bundle_sha = _sha256_file(args.git_bundle_path)
+    if args.phase in ("pre-release", "post-cutover") and (args.hermes_home.expanduser() / ".git").exists():
+        if args.git_snapshot_tar is None or not bundle_sha:
+            print(json.dumps({"ok": False, "unverifiable": [f"--phase {args.phase} on a git ~/.hermes REQUIRES --git-snapshot-tar and --git-bundle-path"]}))
+            return 2
 
     platform = detect_platform()
     try:
@@ -1945,7 +1994,7 @@ def main(argv: list[str] | None = None) -> int:
             run_dir=None,
             only_groups=only_groups,
             pg_dump_sha256=args.pg_dump_sha256,
-            git_bundle_sha256=args.git_bundle_sha256,
+            git_bundle_sha256=bundle_sha,
             git_snapshot_tar=args.git_snapshot_tar,
             run_id=args.run_id,
             phase=args.phase,

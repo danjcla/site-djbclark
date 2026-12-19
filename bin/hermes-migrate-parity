@@ -783,6 +783,7 @@ def check_parity(
     require_source_surfaces: set[str] | None = None,
     require_external_inventory: bool = True,
     cron_receipts: dict[str, Any] | None = None,
+    cutover_started_at_utc: str | None = None,
 ) -> dict[str, Any]:
     gaps: list[str] = []
     unverifiable: list[str] = []
@@ -790,6 +791,13 @@ def check_parity(
 
     if not _validate_snapshot(baseline, "baseline", unverifiable) or not _validate_snapshot(target, "target", unverifiable):
         return {"ok": False, "unverifiable": unverifiable, "gaps": gaps, "warnings": warnings}
+
+    # N7: Verify canonical auto-seal on baseline/target snapshots whenever present
+    for label_s, snap_s in (("baseline", baseline), ("target", target)):
+        if "receipt_sha256" in snap_s:
+            s_dig = str(snap_s.get("receipt_sha256") or "").strip()
+            if not HEX64_RE.match(s_dig) or s_dig != compute_receipt_sha256(snap_s):
+                unverifiable.append(f"{label_s} snapshot receipt_sha256 invalid or tampered")
 
     # R2 H1: Refuse vacuous source baselines where ALL optional external surfaces are absent (or required ones missing)!
     surface_present = {
@@ -832,8 +840,12 @@ def check_parity(
         else:
             if (now - b_ts).total_seconds() > max_age_minutes * 60:
                 unverifiable.append(f"stale baseline capture ({baseline.get('collected_at_utc')}, > {max_age_minutes}m)")
+            if (b_ts - now).total_seconds() > 60:
+                unverifiable.append(f"baseline capture timestamp is in the future ({baseline.get('collected_at_utc')})")
             if (now - t_ts).total_seconds() > max_age_minutes * 60:
                 unverifiable.append(f"stale target capture ({target.get('collected_at_utc')}, > {max_age_minutes}m)")
+            if (t_ts - now).total_seconds() > 60:
+                unverifiable.append(f"target capture timestamp is in the future ({target.get('collected_at_utc')})")
             if t_ts < b_ts:
                 unverifiable.append(f"target capture ({target.get('collected_at_utc')}) predates baseline ({baseline.get('collected_at_utc')})")
 
@@ -910,10 +922,20 @@ def check_parity(
                 gaps.append(f"~/.hermes .git/index SHA-256 mismatch: baseline={b_git.get('index_sha256')} target={t_git.get('index_sha256')}")
             if t_git.get("fsck_ok") is not True:
                 gaps.append("target ~/.hermes git fsck --no-dangling not confirmed true")
-            if b_git.get("bundle_sha256") and t_git.get("bundle_sha256") != b_git.get("bundle_sha256"):
-                gaps.append("Layer-1 immutable git bundle_sha256 mismatch")
-            if b_git.get("git_snapshot_tar_sha256") and t_git.get("git_snapshot_tar_sha256") != b_git.get("git_snapshot_tar_sha256"):
-                gaps.append("Layer-1 immutable .git snapshot tar sha256 mismatch")
+            if stage in ("pre-release", "post-cutover"):
+                b_bun = str(b_git.get("bundle_sha256") or "").strip()
+                t_bun = str(t_git.get("bundle_sha256") or "").strip()
+                if not HEX64_RE.match(b_bun) or b_bun != t_bun:
+                    gaps.append("Layer-1 immutable git bundle_sha256 missing, non-64-hex, or mismatched at final stage")
+                b_tar = str(b_git.get("git_snapshot_tar_sha256") or "").strip()
+                t_tar = str(t_git.get("git_snapshot_tar_sha256") or "").strip()
+                if not HEX64_RE.match(b_tar) or b_tar != t_tar:
+                    gaps.append("Layer-1 immutable .git snapshot tar sha256 missing, non-64-hex, or mismatched at final stage")
+            else:
+                if b_git.get("bundle_sha256") and t_git.get("bundle_sha256") != b_git.get("bundle_sha256"):
+                    gaps.append("Layer-1 immutable git bundle_sha256 mismatch")
+                if b_git.get("git_snapshot_tar_sha256") and t_git.get("git_snapshot_tar_sha256") != b_git.get("git_snapshot_tar_sha256"):
+                    gaps.append("Layer-1 immutable .git snapshot tar sha256 mismatch")
             b_co = b_git.get("count_objects") or {}
             t_co = t_git.get("count_objects") or {}
             if b_co:
@@ -1104,7 +1126,7 @@ def check_parity(
         gaps.append(f"unexpected extra cron job on target not in baseline: {jid!r}")
 
     # Mandatory post-cutover typed cron execution receipts keyed by (job, execution_host), bound to run_id,
-    # post-cutover timestamp, and canonical receipt_sha256 (distinguishing exit 10/drift from gating failures).
+    # explicit cutover/activation boundary, validated envelope capture timestamp, upper capture bound, and canonical receipt_sha256.
     if stage == "post-cutover" and cron_receipts is None:
         gaps.append("post-cutover parity REQUIRES typed cron execution receipts (--cron-receipts)")
     elif cron_receipts is not None:
@@ -1117,8 +1139,41 @@ def check_parity(
             rec_digest = str(cron_receipts.get("receipt_sha256") or "").strip()
             if not HEX64_RE.match(rec_digest) or rec_digest != compute_receipt_sha256(cron_receipts):
                 gaps.append("cron_receipts receipt_sha256 missing, invalid hex, or does not match canonical body")
-            rec_map = cron_receipts.get("jobs") if isinstance(cron_receipts.get("jobs"), dict) else {}
+
             b_ts_ref = _parse_iso_utc(baseline.get("collected_at_utc"))
+            t_ts_ref = _parse_iso_utc(target.get("collected_at_utc"))
+            now_ref = dt.datetime.now(dt.timezone.utc)
+
+            # 1. Validate sealed envelope collected_at_utc (valid, fresh, order-bound, not future)
+            env_ts = _parse_iso_utc(cron_receipts.get("collected_at_utc"))
+            if env_ts is None:
+                gaps.append("cron_receipts missing or invalid collected_at_utc envelope timestamp")
+            else:
+                if b_ts_ref is not None and env_ts <= b_ts_ref:
+                    gaps.append(f"cron_receipts collected_at_utc ({cron_receipts.get('collected_at_utc')}) does not postdate pre-release baseline")
+                if enforce_freshness and (now_ref - env_ts).total_seconds() > max_age_minutes * 60:
+                    gaps.append(f"cron_receipts collected_at_utc is stale ({cron_receipts.get('collected_at_utc')}, > {max_age_minutes}m)")
+                if (env_ts - now_ref).total_seconds() > 60:
+                    gaps.append(f"cron_receipts collected_at_utc is in the future ({cron_receipts.get('collected_at_utc')})")
+
+            # 2. Require explicit cutover/activation boundary at post-cutover (strictly after baseline, <= envelope & target)
+            raw_cutover = (
+                cutover_started_at_utc
+                or cron_receipts.get("cutover_started_at_utc")
+                or target.get("cutover_started_at_utc")
+            )
+            cutover_ts = _parse_iso_utc(raw_cutover)
+            if stage == "post-cutover" and cutover_ts is None:
+                gaps.append("post-cutover cron receipts REQUIRE explicit cutover_started_at_utc activation boundary")
+            elif cutover_ts is not None:
+                if b_ts_ref is not None and cutover_ts <= b_ts_ref:
+                    gaps.append("cutover_started_at_utc MUST be strictly after pre-release baseline collected_at_utc")
+                if env_ts is not None and env_ts < cutover_ts:
+                    gaps.append("cron_receipts collected_at_utc predates cutover_started_at_utc activation boundary")
+                if t_ts_ref is not None and cutover_ts > t_ts_ref:
+                    gaps.append("cutover_started_at_utc is after target post-cutover capture collected_at_utc")
+
+            rec_map = cron_receipts.get("jobs") if isinstance(cron_receipts.get("jobs"), dict) else {}
             for jid, bjob in sorted(b_jobs.items()):
                 spec = CRON_JOB_CLASSIFICATIONS.get(jid)
                 if not spec:
@@ -1141,9 +1196,15 @@ def check_parity(
                         if ts_dt is None:
                             gaps.append(f"cron receipt for ({jid}, {exp_host}) missing/invalid timestamp_utc")
                         else:
-                            if b_ts_ref is not None and ts_dt < b_ts_ref:
-                                gaps.append(f"cron receipt for ({jid}, {exp_host}) timestamp_utc predates baseline")
-                            if enforce_freshness and (dt.datetime.now(dt.timezone.utc) - ts_dt).total_seconds() > max_age_minutes * 60:
+                            if b_ts_ref is not None and ts_dt <= b_ts_ref:
+                                gaps.append(f"cron receipt for ({jid}, {exp_host}) timestamp_utc predates or equals pre-release baseline")
+                            if cutover_ts is not None and ts_dt < cutover_ts:
+                                gaps.append(f"cron receipt for ({jid}, {exp_host}) timestamp_utc predates cutover_started_at_utc activation boundary")
+                            if env_ts is not None and ts_dt > env_ts:
+                                gaps.append(f"cron receipt for ({jid}, {exp_host}) timestamp_utc is after cron_receipts collected_at_utc capture")
+                            if (ts_dt - now_ref).total_seconds() > 60:
+                                gaps.append(f"cron receipt for ({jid}, {exp_host}) timestamp_utc is in the future")
+                            if enforce_freshness and (now_ref - ts_dt).total_seconds() > max_age_minutes * 60:
                                 gaps.append(f"cron receipt for ({jid}, {exp_host}) timestamp_utc is stale")
                         out_sha = str(rec.get("stdout_sha256") or "").strip()
                         if not HEX64_RE.match(out_sha):
@@ -1430,9 +1491,12 @@ def check_parity(
             if inv_ts is None:
                 gaps.append(f"{label} missing or invalid collected_at_utc")
                 return False
+            now_ext = dt.datetime.now(dt.timezone.utc)
+            if (inv_ts - now_ext).total_seconds() > 60:
+                gaps.append(f"{label} collected_at_utc is in the future ({inv.get('collected_at_utc')})")
+                return False
             if enforce_freshness:
-                now = dt.datetime.now(dt.timezone.utc)
-                if (now - inv_ts).total_seconds() > max_age_minutes * 60:
+                if (now_ext - inv_ts).total_seconds() > max_age_minutes * 60:
                     gaps.append(f"{label} is stale ({inv.get('collected_at_utc')}, > {max_age_minutes}m)")
                 b_ts = _parse_iso_utc(baseline.get("collected_at_utc"))
                 if require_after_baseline and b_ts is not None and inv_ts < b_ts:
@@ -1503,13 +1567,16 @@ def check_parity(
                 s1_ts = _parse_iso_utc(s1_boundary_receipt.get("collected_at_utc"))
                 if s1_ts is None:
                     gaps.append("S1 receipt missing or invalid collected_at_utc")
-                elif enforce_freshness:
-                    now = dt.datetime.now(dt.timezone.utc)
-                    if (now - s1_ts).total_seconds() > max_age_minutes * 60:
-                        gaps.append(f"S1 receipt is stale ({s1_boundary_receipt.get('collected_at_utc')}, > {max_age_minutes}m)")
-                    b_ts = _parse_iso_utc(baseline.get("collected_at_utc"))
-                    if b_ts is not None and s1_ts < b_ts:
-                        gaps.append(f"S1 receipt collected_at_utc ({s1_boundary_receipt.get('collected_at_utc')}) predates baseline")
+                else:
+                    now_s1 = dt.datetime.now(dt.timezone.utc)
+                    if (s1_ts - now_s1).total_seconds() > 60:
+                        gaps.append(f"S1 receipt collected_at_utc is in the future ({s1_boundary_receipt.get('collected_at_utc')})")
+                    if enforce_freshness:
+                        if (now_s1 - s1_ts).total_seconds() > max_age_minutes * 60:
+                            gaps.append(f"S1 receipt is stale ({s1_boundary_receipt.get('collected_at_utc')}, > {max_age_minutes}m)")
+                        b_ts = _parse_iso_utc(baseline.get("collected_at_utc"))
+                        if b_ts is not None and s1_ts < b_ts:
+                            gaps.append(f"S1 receipt collected_at_utc ({s1_boundary_receipt.get('collected_at_utc')}) predates baseline")
                 s1_digest = str(s1_boundary_receipt.get("receipt_sha256") or "").strip()
                 if not HEX64_RE.match(s1_digest) or s1_digest != compute_receipt_sha256(s1_boundary_receipt):
                     gaps.append("S1 receipt receipt_sha256 missing, invalid 64-hex, or does not match canonical body")
@@ -1589,11 +1656,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--s1-min-checkpoint-id", type=int, default=296825)
     parser.add_argument("--s1-receipt", type=Path, default=None, help="JSON receipt proving S1 legacy URI, replay, advancement, and bad-stream safety")
     parser.add_argument("--cron-receipts", type=Path, default=None, help="JSON typed execution receipts for enabled cron jobs (timestamp_utc, host, exit_code, stdout_sha256, run_id)")
+    parser.add_argument("--cutover-started-at-utc", default=None, help="Explicit ISO-8601 UTC activation boundary timestamp for post-cutover cron receipt phase binding")
     parser.add_argument("--allow-absent-source-surface", action="append", default=[], help="Explicitly waive a required source surface")
     parser.add_argument("--skip-external-inventory-check", action="store_true", help="Waive mandatory external-state.json v2 input in offline fixtures")
     args = parser.parse_args(argv)
 
-    # M-c: Final stages (pre-release, post-cutover) MUST reject any bypass/skip flag with exit 2!
+    # M-c & N3: Final stages (pre-release, post-cutover) MUST reject any bypass/skip/cap-weakening flag with exit 2!
     if args.stage in ("pre-release", "post-cutover"):
         forbidden: list[str] = []
         if args.skip_external_parity:
@@ -1608,6 +1676,12 @@ def main(argv: list[str] | None = None) -> int:
             forbidden.append("--allow-non-nixos-target")
         if args.allow_absent_source_surface:
             forbidden.append("--allow-absent-source-surface")
+        if args.retire_command:
+            forbidden.append("--retire-command")
+        if args.max_age_minutes <= 0 or args.max_age_minutes > 240:
+            forbidden.append(f"--max-age-minutes={args.max_age_minutes} (must be 1..240)")
+        if args.s1_min_checkpoint_id < 296825:
+            forbidden.append(f"--s1-min-checkpoint-id={args.s1_min_checkpoint_id} (must be >= 296825)")
         if forbidden:
             print(json.dumps({
                 "ok": False,
@@ -1734,6 +1808,7 @@ def main(argv: list[str] | None = None) -> int:
             require_source_surfaces=req_surfaces,
             require_external_inventory=not args.skip_external_inventory_check,
             cron_receipts=cron_rec,
+            cutover_started_at_utc=args.cutover_started_at_utc,
         )
     except Exception as exc:
         print(json.dumps({"ok": False, "unverifiable": [f"parity internal error: {type(exc).__name__}: {exc}"], "gaps": []}))

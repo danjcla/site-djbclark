@@ -6,8 +6,9 @@
 #   $RUN               private mode-0700 sibling run directory directly under [run].base
 #   $RUN_ID            unique run identifier shared across all baseline/target/receipt captures
 #   $PG_DUMP_SHA256    SHA-256 of the exported LiteLLM custom-format pg_dump snapshot
-#   $GIT_BUNDLE_SHA256 SHA-256 of the Layer-1 immutable ~/.hermes git bundle
+#   $GIT_BUNDLE_PATH   path to the Layer-1 immutable ~/.hermes git bundle (digested directly)
 #   $GIT_SNAPSHOT_TAR  path to the Layer-1 immutable ~/.hermes/.git snapshot tarball
+#   $CUTOVER_STARTED_AT_UTC ISO-8601 UTC activation timestamp recorded when target holds are released
 #   $BIGMAC_BASELINE   path to the day-of bigmac baseline JSON copied into $RUN
 #   $MAC_BASELINE      path to the day-of mac baseline JSON copied into $RUN
 #   $VPS_BASELINE      path to the day-of vps-hub baseline JSON in $RUN
@@ -173,7 +174,7 @@ readiness = { kind = "command", timeout_s = 300, poll_s = 5, warn_s = 120, fail_
 id = "baseline"
 phase = "baseline"
 platforms = ["nixos", "macos"]
-run = 'bin/hermes-migrate-baseline --json --run-id "$RUN_ID" --pg-dump-sha256 "$PG_DUMP_SHA256" --git-bundle-sha256 "$GIT_BUNDLE_SHA256" --git-snapshot-tar "$GIT_SNAPSHOT_TAR" > "$RUN/baseline.json"'
+run = 'bin/hermes-migrate-baseline --json --run-id "$RUN_ID" --pg-dump-sha256 "$PG_DUMP_SHA256" --git-bundle-path "$GIT_BUNDLE_PATH" --git-snapshot-tar "$GIT_SNAPSHOT_TAR" > "$RUN/baseline.json"'
 describe = "Read-only day-of schema-v4 baseline on vps-hub, bigmac, and mac bound to $RUN_ID, $PG_DUMP_SHA256, $GIT_BUNDLE_SHA256, and $GIT_SNAPSHOT_TAR: whole-tree ~/.hermes manifest with closed top-level exclusion allowlist, top-level ~/.hermes/.git worktree (HEAD/remote/porcelain/index/refs/fsck + recursive .git internal manifest covering index, ALL loose/packed/unreachable objects, ALL reflogs, refs, redacted config, and immutable snapshot tar receipt), deep auth.json (including credential_pool & suppressed_sources), full allowlist-sanitized config.yaml (including scrypt password_hash SHA-256), all 36 cron jobs + interpreter/tool dependencies, live sudo-secretspec broker presence booleans, recursive sensitive-file mode scan (~/.hermes, Signal, Basic Memory DB/WAL/SHM, Bailian), ALL SQLite DBs, LiteLLM PostgreSQL :5433 (102 tables + all-table & selected non-secret row counts + dump_sha256), Basic Memory + ~/kb/md + ~/hermes-memory, arXiv papers, skill-everywhere resolving skills, Bailian + bl CLI, Paseo Hermes provider + unmanaged com.nousresearch.hermes.runtime.*, xAI refresher (200 vs 502 + all xAI-capable processes), /proc/<MainPID>/environ TZ + host_timezone, listeners_probe_ok, and Tailscale Serve :443/:7263."
 on_fail = "hold"
 
@@ -289,7 +290,7 @@ on_fail = "rollback"
 id = "parity-post-cutover"
 phase = "post"
 hosts = ["vps-hub"]
-run = 'bin/hermes-migrate-parity --baseline "$RUN/bigmac-final-baseline.json" --target "$RUN/vps-after.json" --platform-transforms "$RUN/platform-transforms.json" --external-inventory "$RUN/external-state-pre.json" --post-external-inventory "$RUN/external-state-post.json" --doctor-json "$RUN/vps-doctor.json" --mcp-test-output "$RUN/vps-mcp-test.txt" --shortwave-deliveries 2 --s1-receipt "$RUN/s1-boundary-receipt.json" --cron-receipts "$RUN/cron-receipts.json" --stage post-cutover --expect-tz America/New_York --expect-cron-count 36'
+run = 'bin/hermes-migrate-parity --baseline "$RUN/bigmac-final-baseline.json" --target "$RUN/vps-after.json" --platform-transforms "$RUN/platform-transforms.json" --external-inventory "$RUN/external-state-pre.json" --post-external-inventory "$RUN/external-state-post.json" --doctor-json "$RUN/vps-doctor.json" --mcp-test-output "$RUN/vps-mcp-test.txt" --shortwave-deliveries 2 --s1-receipt "$RUN/s1-boundary-receipt.json" --cron-receipts "$RUN/cron-receipts.json" --cutover-started-at-utc "$CUTOVER_STARTED_AT_UTC" --stage post-cutover --expect-tz America/New_York --expect-cron-count 36'
 describe = "Cutover step C4 (mandatory read-only executable post-cutover gate; rejects any --skip-*/--allow-* bypass flag with exit 2): verifies active gateway + replacement timers, target host_timezone==UTC, Paseo provider disabled, doctor green/red split, MCP tool counts, Shortwave >=2, canonically sealed external-state v2 + S1 boundary receipt + typed (job, execution_host) cron receipts."
 on_fail = "rollback"
 

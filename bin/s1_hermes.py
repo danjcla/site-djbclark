@@ -34,6 +34,7 @@ import socket
 import sqlite3
 import subprocess
 import sys
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable
@@ -206,6 +207,7 @@ def sink_stream(
     allow_non_legacy_uri: bool = False,
     batch: str | None = None,
     dry_run: bool = False,
+    require_boundary: bool = False,
 ) -> dict[str, Any]:
     """Validate an entire framed export stream BEFORE ingesting/advancing the checkpoint.
 
@@ -274,6 +276,21 @@ def sink_stream(
             f"stream first row id={parsed_rows[0]['id']} predates checkpoint {last_id}"
         )
 
+    # N1: With require_boundary=True (--include-boundary), the stream MUST start at the
+    # committed checkpoint id, match an existing S1 event, and pass exact raw_sha256 check!
+    boundary_verified = False
+    boundary_verified_count = 0
+    if require_boundary:
+        if last_id <= 0:
+            raise StreamProtocolError("--include-boundary requires an existing committed checkpoint (last_id > 0)")
+        if not parsed_rows:
+            raise StreamProtocolError(f"--include-boundary stream is empty; expected boundary row messages:{last_id}")
+        first_id = int(parsed_rows[0]["id"])
+        if first_id != last_id:
+            raise StreamProtocolError(
+                f"--include-boundary requires first streamed row id == checkpoint {last_id} (got {first_id})"
+            )
+
     # Pre-verify any boundary row already committed in S1 BEFORE writing any post-boundary event!
     for payload in parsed_rows:
         rid = int(payload["id"])
@@ -282,15 +299,30 @@ def sink_stream(
                 "SELECT raw_sha256 FROM event WHERE producer=? AND source_uri=? AND source_locator=?",
                 (PRODUCER, source_uri, f"messages:{rid}"),
             ).fetchone()
-            if existing is not None:
+            if existing is None:
+                if require_boundary and rid == last_id:
+                    raise StreamProtocolError(
+                        f"--include-boundary requires existing S1 event for messages:{last_id} (not found)"
+                    )
+            else:
                 cand_sha = hashlib.sha256(row_bytes(payload)).hexdigest()
                 if existing["raw_sha256"] != cand_sha:
                     raise StreamProtocolError(
                         f"boundary row messages:{rid} raw hash mismatch (checkpoint preserved at messages:{last_id})"
                     )
+                if rid == last_id:
+                    boundary_verified_count += 1
+
+    if require_boundary:
+        if boundary_verified_count != 1:
+            raise StreamProtocolError(
+                f"--include-boundary requires exactly 1 verified boundary row for messages:{last_id} (got {boundary_verified_count})"
+            )
+        boundary_verified = True
 
     batch = batch or f"hermes-sink-remote:{now_iso()}"
     created = skipped = 0
+    boundary_created = False
     max_id = last_id
 
     for payload in parsed_rows:
@@ -299,6 +331,8 @@ def sink_stream(
         )
         if was_created:
             created += 1
+            if rid == last_id:
+                boundary_created = True
         if was_skipped:
             skipped += 1
         max_id = max(max_id, rid)
@@ -317,7 +351,60 @@ def sink_stream(
         "from_id": last_id,
         "to_id": max_id,
         "source_uri": source_uri,
+        "boundary_verified": boundary_verified,
+        "boundary_created": boundary_created,
     }
+
+
+def verify_bad_stream_preserved(
+    store: EvidenceStore,
+    *,
+    source_uri: str = LEGACY_SOURCE_URI,
+) -> bool:
+    """Run a real negative truncated-stream probe against a temporary backup copy of the S1 store.
+
+    Never mutates the live store. Returns True ONLY when a truncated stream raises
+    StreamProtocolError AND leaves both checkpoint and event count unchanged on the copy.
+    """
+    with tempfile.TemporaryDirectory(prefix="s1-neg-probe-") as td:
+        tmp_db = Path(td) / "s1.sqlite3"
+        tmp_cas = Path(td) / "cas"
+        dst = sqlite3.connect(str(tmp_db))
+        try:
+            store.db.backup(dst)
+        finally:
+            dst.close()
+        probe = EvidenceStore(db_path=tmp_db, cas_root=tmp_cas)
+        try:
+            before_cp = probe.checkpoint(PRODUCER, source_uri)
+            before_loc = before_cp["committed_locator"] if before_cp else None
+            before_cnt = probe.db.execute(
+                "SELECT COUNT(*) FROM event WHERE producer=? AND source_uri=?",
+                (PRODUCER, source_uri),
+            ).fetchone()[0]
+            last_id = _last_checkpoint_id(probe, source_uri)
+            truncated_payload = {
+                "id": last_id + 1,
+                "session_id": "neg-probe",
+                "role": "user",
+                "content": "truncated-probe",
+                "timestamp": 1.0,
+            }
+            truncated_stream = [json.dumps({"type": "row", "payload": truncated_payload})]
+            raised = False
+            try:
+                sink_stream(probe, truncated_stream, source_uri=source_uri)
+            except StreamProtocolError:
+                raised = True
+            after_cp = probe.checkpoint(PRODUCER, source_uri)
+            after_loc = after_cp["committed_locator"] if after_cp else None
+            after_cnt = probe.db.execute(
+                "SELECT COUNT(*) FROM event WHERE producer=? AND source_uri=?",
+                (PRODUCER, source_uri),
+            ).fetchone()[0]
+            return raised and after_loc == before_loc and after_cnt == before_cnt
+        finally:
+            probe.close()
 
 
 def sink_remote_ssh(
@@ -335,13 +422,15 @@ def sink_remote_ssh(
 ) -> dict[str, Any]:
     """Fetch a read-only framed NDJSON export over SSH and ingest into the local S1 store."""
     last_id = _last_checkpoint_id(store, source_uri)
-    remote_argv = [*shlex.split(remote_cmd), "export", "--after-id", str(last_id)]
+    # N6: --state-db is a top-level s1_hermes.py option and MUST precede the `export` subcommand!
+    remote_argv = [*shlex.split(remote_cmd)]
+    if remote_state_db:
+        remote_argv.extend(["--state-db", remote_state_db])
+    remote_argv.extend(["export", "--after-id", str(last_id)])
     if include_boundary:
         remote_argv.append("--include-boundary")
     if limit is not None:
         remote_argv.extend(["--limit", str(int(limit))])
-    if remote_state_db:
-        remote_argv.extend(["--state-db", remote_state_db])
 
     remote_shell_cmd = shlex.join(remote_argv)
     cmd = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", "--", ssh_host, remote_shell_cmd]
@@ -351,7 +440,14 @@ def sink_remote_ssh(
         raise StreamProtocolError(f"remote SSH export failed: {exc}") from exc
     if proc.returncode != 0:
         raise StreamProtocolError(f"remote SSH export exited {proc.returncode}")
-    return sink_stream(store, proc.stdout.splitlines(), source_uri=source_uri, batch=batch, dry_run=dry_run)
+    return sink_stream(
+        store,
+        proc.stdout.splitlines(),
+        source_uri=source_uri,
+        batch=batch,
+        dry_run=dry_run,
+        require_boundary=include_boundary,
+    )
 
 
 def sink(
@@ -494,14 +590,19 @@ def main(argv: list[str] | None = None) -> int:
             if args.emit_receipt is not None:
                 if not args.run_id:
                     raise StreamProtocolError("--emit-receipt requires --run-id")
+                if not result.get("boundary_verified"):
+                    raise StreamProtocolError(
+                        "--emit-receipt requires a verified boundary row (--include-boundary matching committed checkpoint)"
+                    )
+                neg_probe_ok = verify_bad_stream_preserved(store, source_uri=eff_uri)
                 receipt = build_s1_boundary_receipt(
                     store,
                     run_id=args.run_id,
                     host=args.receipt_host,
                     source_uri=eff_uri,
-                    replay_created=bool(args.include_boundary and result.get("created", 0) > 0 and result.get("to_id") == result.get("from_id")),
-                    replay_hash_match=bool(args.include_boundary),
-                    bad_stream_preserved=bool(args.bad_stream_preserved),
+                    replay_created=bool(result.get("boundary_created", False)),
+                    replay_hash_match=bool(result.get("boundary_verified", False)),
+                    bad_stream_preserved=neg_probe_ok,
                 )
                 args.emit_receipt.write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n", encoding="utf-8")
                 os.chmod(args.emit_receipt, 0o600)
