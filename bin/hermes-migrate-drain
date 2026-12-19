@@ -1,17 +1,18 @@
 #!/usr/bin/env python3
-"""Read-only Hermes drain check for .ade/rollout.toml.
+"""Read-only Hermes drain check for .ade/rollout.toml (B10-hardened).
 
 Exit codes:
-  0: idle (no active Hermes locks, pending restart requests, active CLI turns, or
-     in-flight SQLite sessions/queue items)
+  0: idle (hermes_home verified present, no active locks/restart requests, no recent
+     SQLite/WAL/SHM writes, no active/queued rows, no active Hermes CLI/change-hermes procs)
   1: active work detected (hold)
-  2: unverifiable (e.g., unreadable state.db while Hermes is present; hold)
+  2: unverifiable (hermes_home missing unless --allow-absent, unreadable DB, ps failure; hold)
 """
 from __future__ import annotations
 
 import argparse
 import json
 import os
+import re
 import sqlite3
 import subprocess
 import sys
@@ -21,6 +22,17 @@ from typing import Any
 
 
 ACTIVE_STATUSES = ("running", "in_progress", "pending", "queued", "streaming")
+DAEMON_IGNORE_SUBSTRINGS = (
+    "hermes-migrate-",
+    "hermes-wait-ready",
+    "xai-oauth-refresher-owner",
+    "litellm-gate-check",
+    "hermes_mcp_plus.py",
+    "xai_oauth_bridge.py",
+    "watchdogd.py",
+)
+DAEMON_COMMAND_RE = re.compile(r"\bhermes\s+(gateway|dashboard|mcp)\b")
+CLI_PYTHON_RE = re.compile(r"\b(hermes_cli|hermes\.cli|change-hermes)\b")
 
 
 def _pid_alive(pid: int) -> bool:
@@ -58,19 +70,39 @@ def check_locks(hermes_home: Path) -> list[str]:
     return blockers
 
 
-def check_sqlite_active(db_path: Path, recent_write_s: int) -> tuple[list[str], str | None]:
-    if not db_path.exists():
-        return [], None
-    try:
-        mtime_age = time.time() - db_path.stat().st_mtime
-    except OSError as exc:
-        return [], f"cannot stat state.db: {exc}"
+def check_sqlite_active(hermes_home: Path, recent_write_s: int) -> tuple[list[str], str | None]:
     blockers: list[str] = []
-    if recent_write_s > 0 and mtime_age < recent_write_s:
-        blockers.append(f"state.db modified {round(mtime_age, 1)}s ago (< {recent_write_s}s quiet window)")
+    now = time.time()
+
+    # Check mtime across state.db, state.db-wal, state.db-shm AND any other *.db / *.db-wal (B10)
+    db_files = sorted(
+        p for p in hermes_home.rglob("*")
+        if p.is_file() and (
+            p.name.endswith(".db")
+            or p.name.endswith(".db-wal")
+            or p.name.endswith(".db-shm")
+            or p.name.endswith(".sqlite")
+            or p.name.endswith(".sqlite-wal")
+        )
+        and "tools" not in p.parts
+        and "node_modules" not in p.parts
+        and ".git" not in p.parts
+    )
+    for p in db_files:
+        try:
+            age = now - p.stat().st_mtime
+        except OSError as exc:
+            return [], f"cannot stat {p.name}: {exc}"
+        if recent_write_s > 0 and age < recent_write_s:
+            rel = str(p.relative_to(hermes_home))
+            blockers.append(f"{rel} modified {round(age, 1)}s ago (< {recent_write_s}s quiet window)")
+
+    state_db = hermes_home / "state.db"
+    if not state_db.is_file():
+        return blockers, None
 
     try:
-        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5.0)
+        conn = sqlite3.connect(f"file:{state_db}?mode=ro", uri=True, timeout=5.0)
         try:
             tables = [
                 r[0]
@@ -98,6 +130,23 @@ def check_sqlite_active(db_path: Path, recent_write_s: int) -> tuple[list[str], 
     return blockers, None
 
 
+def _is_active_hermes_cli_cmd(cmd: str) -> bool:
+    if any(tok in cmd for tok in DAEMON_IGNORE_SUBSTRINGS):
+        return False
+    if DAEMON_COMMAND_RE.search(cmd):
+        return False
+    if CLI_PYTHON_RE.search(cmd):
+        return True
+    tokens = cmd.split()
+    if not tokens:
+        return False
+    for tok in tokens[:4]:
+        base = os.path.basename(tok)
+        if base == "hermes":
+            return True
+    return False
+
+
 def check_active_cli_processes() -> tuple[list[str], str | None]:
     try:
         proc = subprocess.run(["ps", "-eo", "pid=,args="], capture_output=True, text=True, timeout=10, check=False)
@@ -108,16 +157,6 @@ def check_active_cli_processes() -> tuple[list[str], str | None]:
 
     me = os.getpid()
     blockers: list[str] = []
-    ignore_substrings = (
-        "hermes-migrate-",
-        "hermes-wait-ready",
-        "hermes gateway",
-        "hermes dashboard",
-        "hermes mcp",
-        "hermes_mcp_plus.py",
-        "xai_oauth_bridge.py",
-        "watchdogd.py",
-    )
     for line in proc.stdout.splitlines():
         parts = line.strip().split(None, 1)
         if len(parts) != 2 or not parts[0].isdigit():
@@ -125,31 +164,30 @@ def check_active_cli_processes() -> tuple[list[str], str | None]:
         pid = int(parts[0])
         if pid == me:
             continue
-        cmd = parts[1]
-        if any(tok in cmd for tok in ignore_substrings):
-            continue
-        # Match interactive or subagent hermes invocations (e.g. `hermes chat`, `hermes run`, `hermes send`).
-        tokens = cmd.split()
-        exe = os.path.basename(tokens[0]) if tokens else ""
-        if exe == "hermes" or (len(tokens) > 1 and os.path.basename(tokens[1]) == "hermes"):
-            blockers.append(f"active hermes CLI process pid {pid}")
+        if _is_active_hermes_cli_cmd(parts[1]):
+            blockers.append(f"active hermes CLI/mutation process pid {pid}")
     return blockers, None
 
 
 def main(argv: list[str] | None = None) -> int:
+    os.umask(0o077)
     parser = argparse.ArgumentParser(description="Read-only Hermes drain check")
     parser.add_argument("--hermes-home", type=Path, default=Path.home() / ".hermes")
-    parser.add_argument("--recent-write-s", type=int, default=60, help="Treat state.db writes newer than N seconds as active")
-    parser.add_argument("--skip-process-check", action="store_true", help="Skip live ps scan (for offline fixture tests)")
+    parser.add_argument("--recent-write-s", type=int, default=60)
+    parser.add_argument("--allow-absent", action="store_true", help="Allow absent hermes_home (e.g. mac LiteLLM-only host)")
+    parser.add_argument("--skip-process-check", action="store_true")
     args = parser.parse_args(argv)
 
     hermes_home = args.hermes_home.expanduser()
     if not hermes_home.is_dir():
-        print(json.dumps({"ok": True, "idle": True, "note": "hermes_home absent", "blockers": []}))
-        return 0
+        if args.allow_absent:
+            print(json.dumps({"ok": True, "idle": True, "note": "hermes_home absent (explicitly allowed)", "blockers": []}))
+            return 0
+        print(json.dumps({"ok": False, "unverifiable": True, "error": f"hermes_home missing: {hermes_home}", "blockers": []}))
+        return 2
 
     blockers = check_locks(hermes_home)
-    db_blockers, db_err = check_sqlite_active(hermes_home / "state.db", args.recent_write_s)
+    db_blockers, db_err = check_sqlite_active(hermes_home, args.recent_write_s)
     if db_err:
         print(json.dumps({"ok": False, "unverifiable": True, "error": db_err, "blockers": blockers}))
         return 2

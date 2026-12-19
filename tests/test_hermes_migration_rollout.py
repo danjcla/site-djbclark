@@ -1,12 +1,12 @@
-"""Tests for the Hermes migration rollout hook (.ade/rollout.toml) and bin/ helpers."""
+"""Unit & adversarial-fixture tests for the Hermes migration rollout kit (.ade/rollout.toml)."""
 from __future__ import annotations
 
+import base64
 import http.server
 import importlib.machinery
 import importlib.util
 import json
 import os
-import socket
 import sqlite3
 import subprocess
 import threading
@@ -23,7 +23,7 @@ BIN_DIR = REPO_ROOT / "bin"
 
 def _load_script(name: str):
     path = BIN_DIR / name
-    loader = importlib.machinery.SourceFileLoader(name.replace("-", "_"), str(path))
+    loader = importlib.machinery.SourceFileLoader(f"test_{name.replace('-', '_')}", str(path))
     spec = importlib.util.spec_from_loader(loader.name, loader)
     assert spec is not None
     mod = importlib.util.module_from_spec(spec)
@@ -31,16 +31,30 @@ def _load_script(name: str):
     return mod
 
 
-def test_rollout_toml_schema_and_all_helpers_exist():
+def test_rollout_toml_schema_three_hosts_no_internal_ids_and_validator():
     hook = REPO_ROOT / ".ade" / "rollout.toml"
     assert hook.is_file()
-    data = tomllib.loads(hook.read_text(encoding="utf-8"))
+    raw = hook.read_text(encoding="utf-8")
+    # B16: no internal agent short IDs or Paseo srv_ IDs in public hook
+    for forbidden in ("18069c53", "62c08694", "bbc83c3f", "srv_N-kMZYxz7uv1", "srv_3QHQeiJniWBD", "srv_Tx7RCZhoP1fs"):
+        assert forbidden not in raw, f"internal id leaked in public .ade/rollout.toml: {forbidden}"
+
+    data = tomllib.loads(raw)
     assert data["schema"] == 1
     assert data["repo"] == "frdminc/site-djbclark"
     assert (REPO_ROOT / data["runbook"]).is_file()
     assert (REPO_ROOT / data["lessons"]).is_file()
 
-    expected_helpers = (
+    hosts = {h["name"]: h for h in data["hosts"]}
+    assert list(hosts.keys()) == ["vps-hub", "bigmac", "mac"]
+    # C5: vps-hub apply readiness uses held-staged + xai hold + stopped units
+    vps_run = hosts["vps-hub"]["readiness"]["run"]
+    assert "--mode held-staged" in vps_run
+    assert "--xai-hold-file" in vps_run
+    assert "--require-stopped-unit xai-oauth-bridge.service" in vps_run
+    assert "--require-stopped-unit signal-cli-hermes.service" in vps_run
+
+    for helper in (
         "hermes-wait-ready",
         "hermes-migrate-baseline",
         "hermes-migrate-drain",
@@ -48,320 +62,480 @@ def test_rollout_toml_schema_and_all_helpers_exist():
         "hermes-migrate-endpoints",
         "litellm-gate-check",
         "xai-oauth-refresher-owner",
-    )
-    for helper in expected_helpers:
+    ):
         p = BIN_DIR / helper
-        assert p.is_file(), f"missing helper {p}"
-        assert os.access(p, os.X_OK), f"helper not executable: {p}"
-
-    check_ids = {c["id"] for c in data["checks"]}
-    assert {"baseline", "refresher-owner", "drain", "deploy-vps-hub", "parity", "endpoints",
-            "out-of-scope-stay", "bigmac-untouched", "cutover", "litellm-gate",
-            "disable-bigmac", "rollback-vps-hub", "rollback-bigmac"}.issubset(check_ids)
+        assert p.is_file() and os.access(p, os.X_OK), f"missing/non-exec {p}"
 
     validator = Path.home() / "src" / "djbclark-ade" / "bin" / "ade-rollout-check"
     if validator.is_file() and os.access(validator, os.X_OK):
-        proc = subprocess.run(
-            [str(validator), "--repo", str(REPO_ROOT), "--json"],
-            capture_output=True,
-            text=True,
-            timeout=30,
-            check=False,
-        )
+        proc = subprocess.run([str(validator), "--repo", str(REPO_ROOT), "--json"], capture_output=True, text=True, timeout=30, check=False)
         assert proc.returncode == 0, f"ade-rollout-check failed: {proc.stdout}\n{proc.stderr}"
-        report = json.loads(proc.stdout)
-        assert report["ok"] is True
-        assert report["errors"] == []
-        assert report["warnings"] == []
-        assert report["order"] == ["vps-hub", "bigmac"]
+        parsed = json.loads(proc.stdout)
+        assert parsed["ok"] is True
+        assert parsed["order"] == ["vps-hub", "bigmac", "mac"]
 
 
-def _start_loop_tick_server(sock_path: Path, reply: bytes = b"1") -> tuple[socket.socket, threading.Event]:
-    sock_path.parent.mkdir(parents=True, exist_ok=True)
-    if sock_path.exists():
-        sock_path.unlink()
-    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    srv.bind(str(sock_path))
-    srv.listen(5)
-    srv.settimeout(0.2)
-    stop = threading.Event()
+def test_drain_fails_closed_on_missing_home_wal_mtime_and_python_cli(tmp_path: Path):
+    mod = _load_script("hermes-migrate-drain")
+    # B10: missing hermes_home -> exit 2 (NEVER exit 0 idle!)
+    assert mod.main(["--hermes-home", str(tmp_path / "does-not-exist"), "--skip-process-check"]) == 2
+    assert mod.main(["--hermes-home", str(tmp_path / "does-not-exist"), "--allow-absent", "--skip-process-check"]) == 0
 
-    def _serve() -> None:
-        while not stop.is_set():
-            try:
-                conn, _ = srv.accept()
-            except socket.timeout:
-                continue
-            except OSError:
-                break
-            with conn:
-                conn.sendall(reply)
-
-    threading.Thread(target=_serve, daemon=True).start()
-    return srv, stop
-
-
-def test_hermes_wait_ready_two_phase_systemd_and_rejects_old_pid(tmp_path: Path):
-    mod = _load_script("hermes-wait-ready")
-    hermes_home = tmp_path / "hermes"
-    hold_file = tmp_path / "gateway.hold"
-    before_file = tmp_path / "before.json"
-
-    sock100 = hermes_home / "state" / "gateway.loop-tick.100.sock"
-    srv100, stop100 = _start_loop_tick_server(sock100)
-    try:
-        old_info = {
-            "load_state": "loaded", "active_state": "active", "sub_state": "running",
-            "result": "success", "running": True, "pid": 100, "start_token": "mono:1000", "restarts": 0,
-        }
-        with mock.patch.object(mod, "inspect_systemd_unit", return_value=old_info):
-            snap = mod.capture_snapshot("systemd", "hermes-gateway.service", hermes_home, hold_file)
-            assert snap["running"] is True and snap["loop_tick_ready"] is True
-            before_file.write_text(json.dumps(snap), encoding="utf-8")
-
-            rc, res = mod.wait_gateway_ready(
-                snap, "systemd", "hermes-gateway.service", hermes_home, hold_file, [], 1, 1, 120
-            )
-            assert rc == 1 and "never restarted" in res["reason"]
-    finally:
-        stop100.set()
-        srv100.close()
-
-    sock200 = hermes_home / "state" / "gateway.loop-tick.200.sock"
-    srv200, stop200 = _start_loop_tick_server(sock200)
-    try:
-        new_info = {
-            "load_state": "loaded", "active_state": "active", "sub_state": "running",
-            "result": "success", "running": True, "pid": 200, "start_token": "mono:2000", "restarts": 0,
-            "tz": "America/New_York",
-        }
-        before = json.loads(before_file.read_text(encoding="utf-8"))
-        with mock.patch.object(mod, "inspect_systemd_unit", return_value=new_info):
-            rc, res = mod.wait_gateway_ready(
-                before, "systemd", "hermes-gateway.service", hermes_home, hold_file, [], 5, 1, 120,
-                expect_tz="America/New_York",
-            )
-            assert rc == 0 and res["ok"] is True and res["after"]["pid"] == 200
-
-        # Missing or wrong TZ must fail readiness when --expect-tz is set
-        wrong_tz = {**new_info, "tz": "UTC"}
-        with mock.patch.object(mod, "inspect_systemd_unit", return_value=wrong_tz):
-            rc, res = mod.wait_gateway_ready(
-                before, "systemd", "hermes-gateway.service", hermes_home, hold_file, [], 5, 1, 120,
-                expect_tz="America/New_York",
-            )
-            assert rc == 1 and "TZ mismatch" in res["reason"]
-
-        restarted_info = {**new_info, "restarts": 1}
-        with mock.patch.object(mod, "inspect_systemd_unit", return_value=restarted_info):
-            rc, res = mod.wait_gateway_ready(
-                before, "systemd", "hermes-gateway.service", hermes_home, hold_file, [], 5, 1, 120
-            )
-            assert rc == 1 and "NRestarts=1" in res["reason"]
-    finally:
-        stop200.set()
-        srv200.close()
-
-
-def test_hermes_wait_ready_launchd_rejects_runs_jump(tmp_path: Path):
-    mod = _load_script("hermes-wait-ready")
-    hermes_home = tmp_path / "hermes"
-    hold_file = tmp_path / "gateway.hold"
-    before = {
-        "schema": 1, "platform": "launchd", "target": "com.stayturgid.hermes-gateway",
-        "running": True, "pid": 100, "start_token": "lstart:old", "runs": 1,
-    }
-    jumped = {
-        "loaded": True, "state": "running", "running": True, "pid": 300,
-        "start_token": "lstart:new", "restarts": 0, "runs": 3,
-    }
-    with mock.patch.object(mod, "inspect_launchd_job", return_value=jumped):
-        rc, res = mod.wait_gateway_ready(
-            before, "launchd", "com.stayturgid.hermes-gateway", hermes_home, hold_file, [], 5, 1, 120
-        )
-        assert rc == 1
-        assert "runs jumped 1 -> 3" in res["reason"]
-
-
-def test_hermes_wait_ready_held_staged_mode(tmp_path: Path):
-    mod = _load_script("hermes-wait-ready")
-    hermes_home = tmp_path / "hermes"
-    hold_file = tmp_path / "gateway.hold"
-    hold_file.write_text("held\n", encoding="utf-8")
-
-    stopped = {
-        "load_state": "loaded", "active_state": "inactive", "sub_state": "dead",
-        "result": "success", "running": False, "pid": None, "start_token": None, "restarts": 0,
-    }
-    dash_ok = {
-        "load_state": "loaded", "active_state": "active", "sub_state": "running",
-        "result": "success", "running": True, "pid": 300, "start_token": "mono:3000", "restarts": 0,
-    }
-
-    with mock.patch.object(mod, "inspect_systemd_unit", side_effect=lambda n: dash_ok if n == "hermes-dashboard.service" else stopped):
-        before = mod.capture_snapshot("systemd", "hermes-gateway.service", hermes_home, hold_file)
-        rc, res = mod.wait_held_staged(
-            before, "systemd", "hermes-gateway.service", hermes_home, hold_file,
-            ["hermes-dashboard.service"], None, 5, 1, 120,
-        )
-        assert rc == 0 and res["ok"] is True
-
-    with mock.patch.object(mod, "inspect_systemd_unit", return_value={**dash_ok, "pid": 400}):
-        rc, res = mod.wait_held_staged(
-            before, "systemd", "hermes-gateway.service", hermes_home, hold_file, [], None, 5, 1, 120,
-        )
-        assert rc == 1 and "running while hold" in res["reason"]
-
-
-def _make_fake_hermes_home(root: Path, secret_canary: str = "SUPER_SECRET_CANARY_987654321") -> None:
-    root.mkdir(parents=True, exist_ok=True)
-    (root / ".env").write_text(
-        f"TELEGRAM_BOT_TOKEN={secret_canary}\nHERMES_MCP_TOKEN={secret_canary}\nHERMES_CLINE_API_KEY={secret_canary}\n",
-        encoding="utf-8",
-    )
-    (root / "auth.json").write_text(
-        json.dumps({"providers": {"xai": {"access_token": secret_canary, "refresh_token": secret_canary}}}),
-        encoding="utf-8",
-    )
-    (root / "config.yaml").write_text(
-        "model:\n  default: deepseek-v4\n  provider: openrouter\nmcp_servers:\n  basic-memory:\n    url: http://127.0.0.1:18796\n",
-        encoding="utf-8",
-    )
-    (root / "SOUL.md").write_text("Hermes soul\n", encoding="utf-8")
-    (root / "memories").mkdir()
-    (root / "memories" / "MEMORY.md").write_text("mem\n", encoding="utf-8")
-    (root / "cron").mkdir()
-    (root / "cron" / "jobs.json").write_text(
-        json.dumps({"jobs": [{"id": "job-1", "cmd": "/Users/djbclark/bin/x"}]}),
-        encoding="utf-8",
-    )
-    conn = sqlite3.connect(root / "state.db")
+    h = tmp_path / ".hermes"
+    h.mkdir()
+    db = h / "state.db"
+    conn = sqlite3.connect(db)
     conn.execute("CREATE TABLE sessions (id TEXT PRIMARY KEY, status TEXT)")
-    conn.execute("INSERT INTO sessions VALUES ('s1', 'idle')")
+    conn.execute("INSERT INTO sessions VALUES ('s1', 'completed')")
     conn.commit()
     conn.close()
     old = time.time() - 300
-    os.utime(root / "state.db", (old, old))
+    os.utime(db, (old, old))
+    assert mod.main(["--hermes-home", str(h), "--recent-write-s", "60", "--skip-process-check"]) == 0
+
+    # B10: recent write in state.db-wal MUST trigger exit 1 even when state.db mtime is old!
+    wal = h / "state.db-wal"
+    wal.write_bytes(b"wal")
+    assert mod.main(["--hermes-home", str(h), "--recent-write-s", "60", "--skip-process-check"]) == 1
+    wal.unlink()
+
+    # B10: python-launched CLI detected, daemons ignored
+    assert mod._is_active_hermes_cli_cmd("/usr/bin/python3 -m hermes_cli chat") is True
+    assert mod._is_active_hermes_cli_cmd("/home/djbclark/.local/bin/hermes gateway run") is False
+    assert mod._is_active_hermes_cli_cmd("/home/djbclark/.local/bin/hermes chat") is True
 
 
-def test_baseline_never_leaks_secrets_only_compare_and_parity(tmp_path: Path):
+def test_wait_ready_loadstate_xai_hold_proc_tz_and_launchd_crash_loop(tmp_path: Path):
+    mod = _load_script("hermes-wait-ready")
+    gw_hold = tmp_path / "gateway.hold"
+    xai_hold = tmp_path / "xai-refresher.hold"
+    gw_hold.write_text("held\n")
+    xai_hold.write_text("held\n")
+    before = {"schema": 1, "platform": "systemd", "target": "hermes-gateway.service", "running": False, "pid": None, "start_token": None}
+
+    # B4/B13: LoadState=not-found -> exit 2 (never pass held-staged!)
+    not_found_snap = {"schema": 1, "platform": "systemd", "target": "hermes-gateway.service", "held": True, "load_state": "not-found", "running": False, "error": None}
+    with mock.patch.object(mod, "capture_snapshot", return_value=not_found_snap):
+        rc, _ = mod.wait_held_staged(before, "systemd", "hermes-gateway.service", tmp_path, gw_hold, xai_hold, [], [], None, 2, 1, 120)
+        assert rc == 2
+
+    # Missing xai_hold -> exit 1
+    loaded_stopped = {"schema": 1, "platform": "systemd", "target": "hermes-gateway.service", "held": True, "load_state": "loaded", "running": False, "error": None}
+    xai_hold.unlink()
+    with mock.patch.object(mod, "capture_snapshot", return_value=loaded_stopped):
+        rc, res = mod.wait_held_staged(before, "systemd", "hermes-gateway.service", tmp_path, gw_hold, xai_hold, [], [], None, 2, 1, 120)
+        assert rc == 1 and "xAI refresher hold" in res["reason"]
+    xai_hold.write_text("held\n")
+
+    # Held-staged passes when loaded, both holds present, required unit running, stopped unit stopped
+    def fake_unit(u):
+        if u == "hermes-dashboard.service":
+            return {"load_state": "loaded", "running": True, "restarts": 0}
+        return {"load_state": "loaded", "running": False, "restarts": 0}
+
+    with mock.patch.object(mod, "capture_snapshot", return_value=loaded_stopped), mock.patch.object(mod, "inspect_systemd_unit", side_effect=fake_unit):
+        rc, res = mod.wait_held_staged(
+            before, "systemd", "hermes-gateway.service", tmp_path, gw_hold, xai_hold,
+            ["hermes-dashboard.service"], ["xai-oauth-bridge.service", "signal-cli-hermes.service"], None, 2, 1, 120
+        )
+        assert rc == 0 and res["ok"] is True
+
+    # B8: gateway-ready rejects TZ not from /proc/<pid>/environ
+    cfg_only_snap = {
+        "schema": 1, "platform": "systemd", "target": "hermes-gateway.service", "held": False,
+        "load_state": "loaded", "running": True, "pid": 999, "start_token": "mono:99", "restarts": 0,
+        "tz": "America/New_York", "tz_source": "unit_config", "loop_tick_ready": True, "error": None,
+    }
+    with mock.patch.object(mod, "capture_snapshot", return_value=cfg_only_snap):
+        rc, res = mod.wait_gateway_ready(before, "systemd", "hermes-gateway.service", tmp_path, gw_hold, [], 2, 1, 120, expect_tz="America/New_York")
+        assert rc == 1 and "proc" in res["reason"]
+
+    # B8: _read_proc_environ_last_tz takes LAST TZ= assignment
+    fake_env = b"PATH=/bin\x00TZ=UTC\x00SECRET=do_not_expose\x00TZ=America/New_York\x00"
+    with mock.patch.object(Path, "read_bytes", return_value=fake_env):
+        assert mod._read_proc_environ_last_tz(12345) == "America/New_York"
+
+    # B13: launchd crash-loop finished before first poll (runs incremented + non-zero last_exit_code)
+    assert mod._check_launchd_crash_loop({"runs": 1}, {"runs": 2, "last_exit_code": 1, "running": False}) is not None
+
+
+def test_xai_three_host_mac_502_broken_vs_post_cutover_and_loadstate():
+    mod = _load_script("xai-oauth-refresher-owner")
+    bm_ok = {"process_active": True, "auth_json_present": True, "models_http_status": 200, "functional": True, "broken_running": False, "xai_capable_processes": []}
+    mac_502 = {"process_active": True, "auth_json_present": False, "models_http_status": 502, "functional": False, "broken_running": True, "xai_capable_processes": []}
+    mac_off = {"process_active": False, "auth_json_present": False, "models_http_status": None, "functional": False, "broken_running": False, "xai_capable_processes": []}
+    vps_off_loaded = {"process_active": False, "unit_load_state": "loaded", "auth_json_present": False, "models_http_status": None, "functional": False, "broken_running": False, "xai_capable_processes": []}
+    vps_off_notfound = {**vps_off_loaded, "unit_load_state": "not-found"}
+    vps_ok = {"process_active": True, "unit_load_state": "loaded", "auth_json_present": True, "models_http_status": 200, "functional": True, "broken_running": False, "xai_capable_processes": []}
+    bm_off = {"process_active": False, "auth_json_present": True, "models_http_status": None, "functional": False, "broken_running": False, "xai_capable_processes": []}
+
+    # Pre-cutover: bigmac functional (200) + mac broken-running (502) + vps off -> PASS with explicit warning!
+    rc, res = mod.evaluate_ownership(bm_ok, mac_502, vps_off_loaded, expect="bigmac", require_vps_units_loaded=True)
+    assert rc == 0 and res["owner"] == "bigmac" and "mac" in res["broken_running_hosts"] and res["warnings"]
+
+    # B4: vps LoadState=not-found with require_vps_units_loaded -> exit 2!
+    rc, _ = mod.evaluate_ownership(bm_ok, mac_502, vps_off_notfound, expect="bigmac", require_vps_units_loaded=True)
+    assert rc == 2
+
+    # Missing mac -> exit 2 (C4)
+    rc, _ = mod.evaluate_ownership(bm_ok, None, vps_off_loaded, expect="bigmac")
+    assert rc == 2
+
+    # 27b3f2fb: active vps hermes_gateway process during staging -> exit 1!
+    vps_gw = {**vps_off_loaded, "xai_capable_processes": [{"pid": 555, "kind": "hermes_gateway"}]}
+    rc, _ = mod.evaluate_ownership(bm_ok, mac_502, vps_gw, expect="bigmac")
+    assert rc == 1
+
+    # Post-cutover: mac broken bridge STILL running -> MUST FAIL (exit 1)!
+    rc, _ = mod.evaluate_ownership(bm_off, mac_502, vps_ok, expect="vps-hub", require_vps_units_loaded=True)
+    assert rc == 1
+
+    # Post-cutover clean: both Macs stopped + vps functional -> exit 0!
+    rc, res = mod.evaluate_ownership(bm_off, mac_off, vps_ok, expect="vps-hub", require_vps_units_loaded=True)
+    assert rc == 0 and res["owner"] == "vps-hub"
+
+
+def _make_full_hermes_fixture(
+    root: Path,
+    canary: str,
+    home_prefix: str,
+    *,
+    permissive: bool,
+    vps_mode: bool,
+    bailian_dir: Path,
+):
+    root.mkdir(parents=True, exist_ok=True)
+    os.chmod(root, 0o700)
+    (root / "SOUL.md").write_text("Hermes soul\n", encoding="utf-8")
+    (root / "extra_unenumerated_file.txt").write_text("must not be missed\n", encoding="utf-8")
+    (root / ".env").write_text(f"OPENROUTER_API_KEY={canary}\nHERMES_CLINE_API_KEY={canary}\nOMLX_API_KEY={canary}\n", encoding="utf-8")
+    os.chmod(root / ".env", 0o600)
+
+    (root / "config.yaml").write_text(
+        f"model:\n  default: grok-4\n  provider: xai\n"
+        f"dashboard:\n  public_url: {'http://100.82.208.87:9119' if vps_mode else 'http://100.97.8.124:9119'}\n"
+        f"  basic_auth:\n    username: djbclark\n    password_hash: scrypt$32768$8$1${canary}\n"
+        f"platforms:\n  signal:\n    enabled: false\n"
+        f"mcp_servers:\n  arxiv: {{}}\n  basic-memory: {{}}\n",
+        encoding="utf-8",
+    )
+    os.chmod(root / "config.yaml", 0o600)
+    (root / "config.yaml.bak.20261201").write_text("api_key: secret\n", encoding="utf-8")
+    os.chmod(root / "config.yaml.bak.20261201", 0o644 if permissive else 0o600)
+    (root / "google_client_secret.json").write_text(json.dumps({"client_secret": canary}), encoding="utf-8")
+    os.chmod(root / "google_client_secret.json", 0o644 if permissive else 0o600)
+
+    (root / "auth.json").write_text(
+        json.dumps({
+            "active_provider": "xai",
+            "suppressed_sources": ["legacy_env"],
+            "providers": {"xai": {"oauth": {"access_token": canary, "refresh_token": canary}}},
+            "credential_pool": {
+                "openai_codex": [{"id": "acct-1", "label": "codex-sub", "status": "ok", "access_token": canary}],
+                "alibaba_coding_plan": [{"id": "ali-1", "region": "global", "api_key": canary}],
+            },
+        }),
+        encoding="utf-8",
+    )
+    os.chmod(root / "auth.json", 0o600)
+
+    # Tracked Bailian skill symlink (G1 two-layer test!)
+    (root / "skills").mkdir(exist_ok=True)
+    os.symlink(f"{home_prefix}/.bailian/skills/bailian-docs-llm-wiki", root / "skills" / "bailian-docs-llm-wiki")
+
+    (root / "cron" / "scripts").mkdir(parents=True, exist_ok=True)
+    sh_hdr = "#!/usr/bin/env bash\n" if vps_mode else "#!/bin/bash\n"
+    (root / "cron" / "scripts" / "portable.sh").write_text(f"{sh_hdr}echo ok\n", encoding="utf-8")
+    jobs = [
+        {"id": "job-1", "name": "Daily", "enabled": True, "schedule": "0 8 * * *", "script": f"{home_prefix}/.hermes/cron/scripts/portable.sh"},
+        {"id": "d57379d219a6", "name": "launchd loops", "enabled": not vps_mode, "schedule": "every 360m", "cmd": "check-launchd-loops.sh"},
+        {"id": "27f41da1b93a", "name": "Weekly mo", "enabled": not vps_mode, "schedule": "Sat 03:14", "cmd": "mo cleanup"},
+        {"id": "9d3c911fc0c5", "name": "Shortwave Todos", "enabled": not vps_mode, "schedule": "every 30m", "cmd": "shortwave.py"},
+        {"id": "ac5b83ee2df8", "name": "Gateway Fork Invariants", "enabled": not vps_mode, "schedule": "every 360m", "cmd": "check-gateway-fork-invariants.sh"},
+        {"id": "062d7913eeb1", "name": "Plocate Reindex", "enabled": not vps_mode, "schedule": "every 360m", "cmd": "plocate foo"},
+    ]
+    (root / "cron" / "jobs.json").write_text(json.dumps({"jobs": jobs}), encoding="utf-8")
+    os.chmod(root / "cron" / "jobs.json", 0o600)
+
+    for dbname in ("state.db", "projects.db", "usage.db", "gmail_index_v2.db"):
+        conn = sqlite3.connect(root / dbname)
+        conn.execute("CREATE TABLE items (id TEXT PRIMARY KEY)")
+        conn.execute("INSERT INTO items VALUES ('r1')")
+        conn.commit()
+        conn.close()
+
+
+def test_full_parity_blocks_every_adversary_candidate(tmp_path: Path):
     base_mod = _load_script("hermes-migrate-baseline")
     parity_mod = _load_script("hermes-migrate-parity")
 
     canary = "SUPER_SECRET_CANARY_987654321"
-    src_home = tmp_path / "bigmac-hermes"
-    tgt_home = tmp_path / "vps-hermes"
-    _make_fake_hermes_home(src_home, canary)
-    _make_fake_hermes_home(tgt_home, canary)
-    # Remove HERMES_CLINE_API_KEY from target .env to prove CLINE_API_KEY alias in manifest covers it.
-    (tgt_home / ".env").write_text(f"TELEGRAM_BOT_TOKEN={canary}\nHERMES_MCP_TOKEN={canary}\n", encoding="utf-8")
-    (tgt_home / "cron" / "jobs.json").write_text(
-        json.dumps({"jobs": [{"id": "job-1", "cmd": "/home/djbclark/bin/x"}]}),
-        encoding="utf-8",
-    )
+    src_h = tmp_path / "src_hermes"
+    tgt_h = tmp_path / "tgt_hermes"
+    src_sig, tgt_sig = tmp_path / "src_sig", tmp_path / "tgt_sig"
+    src_bm, tgt_bm = tmp_path / "src_bm", tmp_path / "tgt_bm"
+    src_kb, tgt_kb = tmp_path / "src_kb", tmp_path / "tgt_kb"
+    src_hm, tgt_hm = tmp_path / "src_hm", tmp_path / "tgt_hm"
+    src_ax, tgt_ax = tmp_path / "src_ax", tmp_path / "tgt_ax"
+    src_sk, tgt_sk = tmp_path / "src_sk", tmp_path / "tgt_sk"
+    src_bl, tgt_bl = tmp_path / "src_bl", tmp_path / "tgt_bl"
+    src_pc, tgt_pc = tmp_path / "src_paseo.json", tmp_path / "tgt_paseo.json"
 
-    mac_svcs = {
-        "com.djbclark.saner-mcp-bridge": {"running": True, "pid": 50, "plist_sha256": "aaa"},
-        "com.djbclark.saner-mcp-auth": {"running": True, "pid": 51, "plist_sha256": "bbb"},
-        "com.djbclark.claude-mcp-bridge": {"running": True, "pid": 52, "plist_sha256": "ccc"},
-        "com.djbclark.claude-mcp-auth": {"running": True, "pid": 53, "plist_sha256": "ddd"},
+    for d in (src_sig, tgt_sig, src_bm, tgt_bm, src_kb, tgt_kb, src_hm, tgt_hm, src_ax, tgt_ax, src_sk, tgt_sk, src_bl, tgt_bl):
+        d.mkdir(parents=True)
+    for d in (src_sig, tgt_sig, src_bm, tgt_bm, src_bl, tgt_bl):
+        os.chmod(d, 0o700)
+
+    (src_sig / "account.json").write_text('{"n":1}\n')
+    (tgt_sig / "account.json").write_text('{"n":1}\n')
+    os.chmod(tgt_sig / "account.json", 0o600)
+
+    # Basic Memory (source memory.db 0644 -> target hardened 0600)
+    for bm_d, pfx, mode in ((src_bm, "/Users/djbclark", 0o644), (tgt_bm, "/home/djbclark", 0o600)):
+        (bm_d / "config.json").write_text(json.dumps({"projects": {"books": f"{pfx}/kb/md"}}))
+        os.chmod(bm_d / "config.json", 0o600)
+        c = sqlite3.connect(bm_d / "memory.db")
+        c.execute("CREATE TABLE notes (id INT)")
+        c.execute("INSERT INTO notes VALUES (1)")
+        c.commit()
+        c.close()
+        os.chmod(bm_d / "memory.db", mode)
+    (src_kb / "doc1.md").write_text("hi")
+    (tgt_kb / "doc1.md").write_text("hi")
+    (src_hm / "m1.md").write_text("hi")
+    (tgt_hm / "m1.md").write_text("hi")
+    (src_ax / "paper1.pdf").write_bytes(b"pdf")
+    (tgt_ax / "paper1.pdf").write_bytes(b"pdf")
+
+    # External skills (source has 1 valid + 1 broken; target has the 1 valid)
+    (src_sk / "core").mkdir()
+    (src_sk / "core" / "SKILL.md").write_text("# core\n")
+    os.symlink("/nonexistent/broken", src_sk / "broken-old")
+    (tgt_sk / "core").mkdir()
+    (tgt_sk / "core" / "SKILL.md").write_text("# core\n")
+
+    # External Bailian
+    for bl_d in (src_bl, tgt_bl):
+        (bl_d / "skills" / "bailian-docs-llm-wiki").mkdir(parents=True)
+        (bl_d / "config.json").write_text(json.dumps({"workspace": "ws1", "access_token": canary}))
+        os.chmod(bl_d / "config.json", 0o600)
+
+    src_pc.write_text(json.dumps({"agents": {"providers": {}}}))
+    tgt_pc.write_text(json.dumps({"agents": {"providers": {"hermes": {"enabled": False}}}}))
+
+    _make_full_hermes_fixture(src_h, canary, "/Users/djbclark", permissive=True, vps_mode=False, bailian_dir=src_bl)
+    _make_full_hermes_fixture(tgt_h, canary, "/home/djbclark", permissive=False, vps_mode=True, bailian_dir=tgt_bl)
+
+    src_git = {
+        "is_git_repo": True, "head_sha": "6017ae00", "branch": "master",
+        "remote_url_sha256": "rem1", "refs_sha256": "refs1", "fsck_ok": True,
+        "porcelain_entries": [{"status": " M", "path": "config.yaml"}], "porcelain_total": 1,
+        "porcelain_digests": {"config.yaml": {"type": "file", "sha256": "a", "canonical_sha256": "c"}},
     }
-    with mock.patch.object(base_mod, "inspect_services", return_value=(mac_svcs, {"active": True, "mechanism": "launchd", "pid": 11})):
-        src_snap = base_mod.collect_baseline("macos", src_home, REPO_ROOT, tmp_path)
+    # G1 two-layer: target adds ' M' ONLY for enumerated skills/bailian-docs-llm-wiki!
+    tgt_git = {
+        **src_git,
+        "porcelain_entries": [
+            {"status": " M", "path": "config.yaml"},
+            {"status": " M", "path": "skills/bailian-docs-llm-wiki"},
+        ],
+        "porcelain_total": 2,
+    }
+
+    good_staged_listeners = {
+        "applicable": True, "ok": True,
+        "ports": {
+            "9119": ["100.82.208.87"],
+            "4000": ["127.0.0.1"], "5433": ["127.0.0.1"], "8890": ["127.0.0.1"],
+            "18790": ["127.0.0.1"], "18791": ["127.0.0.1"], "18796": ["127.0.0.1"],
+            "18800": ["127.0.0.1"], "18802": ["127.0.0.1"], "18805": ["127.0.0.1"],
+        },
+    }
+    good_serve = {"applicable": True, "ok": True, "routes": {"443": {"/": "http://127.0.0.1:8642"}, "7263": {"/": "http://127.0.0.1:7263"}}}
+    good_pg = {"reachable": True, "public_table_count": 102, "public_tables_sha256": "pgsha", "selected_row_counts": {"LiteLLM_VerificationToken": 12}}
+    good_broker = {
+        "ok": True,
+        "present": {
+            "HERMES_MCP_TOKEN": True, "HERMES_DASHBOARD_BASIC_AUTH_SECRET": True, "XAI_OAUTH_BRIDGE_TOKEN": True,
+            "CLINE_PASS_KEY_2_TE": True, "CLINE_API_KEY": True, "OPENROUTER_API_KEY": True,
+            "LITELLM_MASTER_KEY": True, "LITELLM_SALT_KEY": True,
+        },
+        "unset": [],
+    }
+    good_vps_svcs = {
+        u: {
+            "probe_ok": True, "load_state": "loaded",
+            "running": u not in ("hermes-gateway.service", "xai-oauth-bridge.service", "xai-oauth-auth.service", "signal-cli-hermes.service"),
+            "tz": "America/New_York", "tz_source": "proc_environ",
+        }
+        for u in parity_mod.REQUIRED_LOADED_NIXOS_UNITS
+    }
+
+    with mock.patch.object(base_mod, "inspect_services", return_value=({}, {"active": True, "functional": True})), \
+         mock.patch.object(base_mod, "inspect_hermes_git", return_value=src_git), \
+         mock.patch.object(base_mod, "inspect_litellm_pg", return_value=good_pg), \
+         mock.patch.object(base_mod, "inspect_paseo_and_unmanaged_runtime", return_value={"paseo_hermes_provider": {"explicit_enabled": None}, "unmanaged_runtime_jobs": []}), \
+         mock.patch.object(base_mod.shutil, "which", return_value="/usr/bin/bl"):
+        src_snap = base_mod.collect_baseline(
+            "macos", src_h, REPO_ROOT, tmp_path, signal_dir=src_sig, bm_dir=src_bm, kb_md_dir=src_kb,
+            hermes_mem_dir=src_hm, arxiv_dir=src_ax, ext_skills_dir=src_sk, bailian_dir=src_bl, paseo_config=src_pc, skip_broker=True,
+        )
     assert canary not in json.dumps(src_snap)
-    assert base_mod.compare_baselines(src_snap, src_snap, only_groups=["saner-mcp", "claude-mcp"]) == []
 
-    # Stopping saner-mcp must trigger diff under --only saner-mcp,claude-mcp
-    changed = json.loads(json.dumps(src_snap))
-    changed["services"]["com.djbclark.saner-mcp-bridge"]["running"] = False
-    diffs = base_mod.compare_baselines(src_snap, changed, only_groups=["saner-mcp", "claude-mcp"])
-    assert any("saner-mcp-bridge" in d for d in diffs)
+    with mock.patch.object(base_mod, "inspect_services", return_value=(good_vps_svcs, {"active": False, "functional": False})), \
+         mock.patch.object(base_mod, "inspect_hermes_git", return_value=tgt_git), \
+         mock.patch.object(base_mod, "inspect_listeners_linux", return_value=good_staged_listeners), \
+         mock.patch.object(base_mod, "inspect_tailscale_serve_linux", return_value=good_serve), \
+         mock.patch.object(base_mod, "inspect_bot_screen_linux", return_value={"applicable": True, "ok": True, "missing": []}), \
+         mock.patch.object(base_mod, "inspect_litellm_pg", return_value=good_pg), \
+         mock.patch.object(base_mod, "inspect_broker_keys", return_value=good_broker), \
+         mock.patch.object(base_mod, "inspect_paseo_and_unmanaged_runtime", return_value={"paseo_hermes_provider": {"explicit_enabled": False}, "unmanaged_runtime_jobs": []}), \
+         mock.patch.object(base_mod.shutil, "which", return_value="/usr/bin/bl"):
+        tgt_snap = base_mod.collect_baseline(
+            "nixos", tgt_h, REPO_ROOT, tmp_path, signal_dir=tgt_sig, bm_dir=tgt_bm, kb_md_dir=tgt_kb,
+            hermes_mem_dir=tgt_hm, arxiv_dir=tgt_ax, ext_skills_dir=tgt_sk, bailian_dir=tgt_bl, paseo_config=tgt_pc,
+        )
+    assert canary not in json.dumps(tgt_snap)
 
-    with mock.patch.object(base_mod, "inspect_services", return_value=({"hermes-gateway.service": {"tz": "America/New_York"}}, {"active": False, "mechanism": None, "pid": None})):
-        with mock.patch.object(base_mod, "inspect_listeners_linux", return_value={"9119": ["100.82.208.87"], "14012": ["100.82.208.87"], "18790": ["127.0.0.1"], "14011": ["127.0.0.1"]}):
-            tgt_snap = base_mod.collect_baseline("nixos", tgt_home, REPO_ROOT, tmp_path)
+    manifest_keys = set(good_broker["present"].keys())
+    transforms = set(parity_mod.DEFAULT_PLATFORM_TRANSFORMS)
+    # Without cron/scripts/portable.sh in platform_transforms, changing its shebang MUST fail closed!
+    unlisted_res = parity_mod.check_parity(src_snap, tgt_snap, manifest_keys, transforms, stage="staged", expect_cron_count=6, require_bot_screen=True)
+    assert unlisted_res["ok"] is False and any("portable.sh" in g for g in unlisted_res["gaps"])
+    # Once explicitly listed in Layer-2 platform_transforms, parity passes!
+    transforms.add("cron/scripts/portable.sh")
+    ok_res = parity_mod.check_parity(src_snap, tgt_snap, manifest_keys, transforms, stage="staged", expect_cron_count=6, require_bot_screen=True)
+    assert ok_res["ok"] is True, ok_res
 
-    report = parity_mod.check_parity(src_snap, tgt_snap, {"CLINE_API_KEY"}, set(), set(), allow_home_remap=True)
-    assert report["ok"] is True, report
+    # Adversary A1 test: missing unenumerated file MUST fail!
+    miss_file = json.loads(json.dumps(tgt_snap))
+    del miss_file["tree_manifest"]["extra_unenumerated_file.txt"]
+    r = parity_mod.check_parity(src_snap, miss_file, manifest_keys, transforms)
+    assert r["ok"] is False and any("extra_unenumerated_file.txt" in g for g in r["gaps"])
 
-    # Wrong TZ on vps-hub must fail parity
-    utc_snap = json.loads(json.dumps(tgt_snap))
-    utc_snap["gateway_tz"] = "UTC"
-    utc_report = parity_mod.check_parity(src_snap, utc_snap, {"CLINE_API_KEY"}, set(), set(), allow_home_remap=True)
-    assert utc_report["ok"] is False and any("TZ=" in g for g in utc_report["gaps"])
+    # Adversary G1 test: identical files with NO .git MUST fail!
+    no_git = json.loads(json.dumps(tgt_snap))
+    no_git["git_worktree"] = {"is_git_repo": False}
+    r = parity_mod.check_parity(src_snap, no_git, manifest_keys, transforms)
+    assert r["ok"] is False and any("Git worktree" in g for g in r["gaps"])
 
-    # Disallowed listener binds (0.0.0.0 on 9119, tailnet IP on loopback-only 18790) must fail parity
-    bad_bind = json.loads(json.dumps(tgt_snap))
-    bad_bind["listeners"]["9119"] = ["0.0.0.0"]
-    bad_bind["listeners"]["18790"] = ["100.82.208.87"]
-    bind_report = parity_mod.check_parity(src_snap, bad_bind, {"CLINE_API_KEY"}, set(), set(), allow_home_remap=True)
-    assert bind_report["ok"] is False
-    assert any("port 9119" in g for g in bind_report["gaps"])
-    assert any("port 18790" in g for g in bind_report["gaps"])
+    # Adversary G1 two-layer test: unexpected new porcelain ' M' NOT in platform_transforms MUST fail!
+    bad_porc = json.loads(json.dumps(tgt_snap))
+    bad_porc["git_worktree"]["porcelain_entries"].append({"status": " M", "path": "SOUL.md"})
+    r = parity_mod.check_parity(src_snap, bad_porc, manifest_keys, transforms)
+    assert r["ok"] is False and any("SOUL.md" in g for g in r["gaps"])
 
-    tgt_snap["user_files"].pop("memories/MEMORY.md")
-    bad_report = parity_mod.check_parity(src_snap, tgt_snap, {"CLINE_API_KEY"}, set(), set(), allow_home_remap=True)
-    assert bad_report["ok"] is False
-    assert any("memories/MEMORY.md" in g for g in bad_report["gaps"])
+    # Adversary C1 test: empty listeners MUST fail; ss failure -> unverifiable; non-nixos target MUST NOT skip gates!
+    empty_l = json.loads(json.dumps(tgt_snap))
+    empty_l["listeners_meta"]["ports"] = {}
+    assert parity_mod.check_parity(src_snap, empty_l, manifest_keys, transforms)["ok"] is False
+    ss_fail = json.loads(json.dumps(tgt_snap))
+    ss_fail["listeners_probe_ok"] = False
+    assert parity_mod.check_parity(src_snap, ss_fail, manifest_keys, transforms)["unverifiable"]
+    macos_tgt = json.loads(json.dumps(tgt_snap))
+    macos_tgt["platform"] = "macos"
+    assert parity_mod.check_parity(src_snap, macos_tgt, manifest_keys, transforms)["ok"] is False
+
+    # Adversary B5 test: key in manifest but NOT seeded in live broker MUST fail!
+    unseeded = json.loads(json.dumps(tgt_snap))
+    unseeded["broker_keys"]["present"]["HERMES_MCP_TOKEN"] = False
+    r = parity_mod.check_parity(src_snap, unseeded, manifest_keys, transforms)
+    assert r["ok"] is False and any("NOT seeded" in g for g in r["gaps"])
+
+    # Auth credential_pool loss MUST fail!
+    lost_pool = json.loads(json.dumps(tgt_snap))
+    lost_pool["auth"]["credential_pool"] = {}
+    r = parity_mod.check_parity(src_snap, lost_pool, manifest_keys, transforms)
+    assert r["ok"] is False and any("credential_pool" in g for g in r["gaps"])
+
+    # Signal 18765 running during staging MUST fail; Signal stopped post-cutover MUST fail!
+    sig_staged = json.loads(json.dumps(tgt_snap))
+    sig_staged["listeners_meta"]["ports"]["18765"] = ["127.0.0.1"]
+    assert parity_mod.check_parity(src_snap, sig_staged, manifest_keys, transforms, stage="staged")["ok"] is False
+    assert parity_mod.check_parity(src_snap, tgt_snap, manifest_keys, transforms, stage="post-cutover")["ok"] is False
+
+    # Paseo Hermes provider not explicitly enabled=false during staging MUST fail!
+    bad_paseo = json.loads(json.dumps(tgt_snap))
+    bad_paseo["paseo_hermes_provider"]["explicit_enabled"] = None
+    assert parity_mod.check_parity(src_snap, bad_paseo, manifest_keys, transforms, stage="staged")["ok"] is False
+
+    # Missing source-valid external skill MUST fail!
+    miss_sk = json.loads(json.dumps(tgt_snap))
+    miss_sk["external_skills"]["resolving"] = {}
+    r = parity_mod.check_parity(src_snap, miss_sk, manifest_keys, transforms)
+    assert r["ok"] is False and any("external skill" in g for g in r["gaps"])
+
+    # Basic Memory permissive 0644 memory.db on target MUST fail!
+    perm_bm = json.loads(json.dumps(tgt_snap))
+    perm_bm["sensitive_file_modes"]["basic-memory/memory.db"]["mode"] = "0644"
+    r = parity_mod.check_parity(src_snap, perm_bm, manifest_keys, transforms)
+    assert r["ok"] is False and any("basic-memory/memory.db" in g for g in r["gaps"])
+
+    # B14: baseline with auth parse_error -> unverifiable!
+    bad_base = json.loads(json.dumps(src_snap))
+    bad_base["auth"]["parse_error"] = "broken json"
+    assert parity_mod.check_parity(bad_base, tgt_snap, manifest_keys, transforms)["unverifiable"]
 
 
-def test_drain_check_idle_and_active(tmp_path: Path):
-    drain_mod = _load_script("hermes-migrate-drain")
-    h = tmp_path / "hermes"
-    _make_fake_hermes_home(h)
-    assert drain_mod.main(["--hermes-home", str(h), "--skip-process-check"]) == 0
-
-    conn = sqlite3.connect(h / "state.db")
-    conn.execute("INSERT INTO sessions VALUES ('s2', 'running')")
-    conn.commit()
-    conn.close()
-    old = time.time() - 300
-    os.utime(h / "state.db", (old, old))
-    assert drain_mod.main(["--hermes-home", str(h), "--skip-process-check"]) == 1
-
-
-def test_xai_oauth_refresher_owner_matrix():
-    mod = _load_script("xai-oauth-refresher-owner")
-    b_on, b_off = {"host": "bigmac", "active": True}, {"host": "bigmac", "active": False}
-    v_on, v_off = {"host": "vps-hub", "active": True}, {"host": "vps-hub", "active": False}
-
-    assert mod.evaluate_ownership(b_on, v_off, expect="bigmac")[0] == 0
-    assert mod.evaluate_ownership(b_off, v_on, expect="vps-hub")[0] == 0
-    assert mod.evaluate_ownership(b_on, v_on)[0] == 1
-    assert mod.evaluate_ownership(b_off, v_off)[0] == 1
-    assert mod.evaluate_ownership(b_on, None)[0] == 2
+def test_baseline_compare_only_non_vacuous():
+    mod = _load_script("hermes-migrate-baseline")
+    good = {"services": {
+        "com.djbclark.saner-mcp-bridge": {"probe_ok": True, "running": True, "pid": 10},
+        "com.djbclark.saner-mcp-auth": {"probe_ok": True, "running": True, "pid": 11},
+    }}
+    rc, _ = mod.compare_baselines(good, good, ["saner-mcp"])
+    assert rc == 0
+    # B9: stopped label fails (1); probe_ok=False or unknown group -> exit 2!
+    stopped = json.loads(json.dumps(good))
+    stopped["services"]["com.djbclark.saner-mcp-auth"]["running"] = False
+    assert mod.compare_baselines(good, stopped, ["saner-mcp"])[0] == 1
+    probe_fail = json.loads(json.dumps(good))
+    probe_fail["services"]["com.djbclark.saner-mcp-auth"]["probe_ok"] = False
+    assert mod.compare_baselines(good, probe_fail, ["saner-mcp"])[0] == 2
+    assert mod.compare_baselines(good, good, ["typo-group"])[0] == 2
 
 
-def test_endpoints_and_litellm_gate_checks_with_local_mock_http(tmp_path: Path):
+def test_endpoints_dashboard_signing_secret_status_and_litellm_gate(tmp_path: Path):
     ep_mod = _load_script("hermes-migrate-endpoints")
     gate_mod = _load_script("litellm-gate-check")
-    mcp_tok = "TEST_MCP_TOKEN_NEVER_PRINT_123"
-    gate_tok = "TEST_GATE_TOKEN_NEVER_PRINT_456"
+    mcp_tok = "MCP_CANARY_TOKEN_111"
+    # 48 decoded bytes valid base64 signing key (NOT a basic-auth password!)
+    signing_sec = base64.b64encode(b"S" * 48).decode("ascii")
+    gate_tok = "GATE_CANARY_TOKEN_333"
 
     class Handler(http.server.BaseHTTPRequestHandler):
-        def log_message(self, *args):
-            return
+        def log_message(self, fmt, *args):
+            pass
 
         def do_GET(self):
+            port = self.server.server_address[1]
             if self.path == "/api/status":
                 self.send_response(200)
                 self.end_headers()
-                self.wfile.write(b'{"status":"ok"}')
+                self.wfile.write(json.dumps({
+                    "auth_required": True,
+                    "auth_providers": ["basic", "nous"],
+                    "auth_flows": ["cookie", "native_pkce"],
+                    "nous_session_valid": "terminal",
+                }).encode())
+            elif self.path == "/api/sessions":
+                self.send_response(401)
+                self.end_headers()
+            elif self.path == "/api/auth/oauth/login":
+                self.send_response(302)
+                self.send_header("Location", f"https://portal.nousresearch.com/auth?redirect_uri=http://127.0.0.1:{port}/cb")
+                self.end_headers()
             elif self.path == "/v1/models":
-                if self.headers.get("Authorization") == f"Bearer {gate_tok}":
-                    self.send_response(200)
-                    self.end_headers()
-                    self.wfile.write(b'{"data":[]}')
-                else:
+                if self.headers.get("Authorization") != f"Bearer {gate_tok}":
                     self.send_response(401)
                     self.end_headers()
-            else:
-                self.send_response(404)
+                    return
+                self.send_response(200)
                 self.end_headers()
+                self.wfile.write(json.dumps({"data": [{"id": "grok-4-fast"}]}).encode())
 
         def do_POST(self):
-            length = int(self.headers.get("Content-Length", "0"))
-            raw = self.rfile.read(length)
+            raw = self.rfile.read(int(self.headers.get("Content-Length", "0")))
             if self.path == "/hermes-mcp/mcp":
                 if self.headers.get("Authorization") != f"Bearer {mcp_tok}":
                     self.send_response(401)
@@ -369,37 +543,45 @@ def test_endpoints_and_litellm_gate_checks_with_local_mock_http(tmp_path: Path):
                     return
                 req = json.loads(raw.decode("utf-8"))
                 self.send_response(200)
-                self.send_header("Content-Type", "application/json")
                 self.end_headers()
-                if req["method"] == "initialize":
-                    self.wfile.write(json.dumps({"jsonrpc": "2.0", "id": 1, "result": {"serverInfo": {}}}).encode())
-                else:
-                    self.wfile.write(json.dumps({"jsonrpc": "2.0", "id": 2, "result": {"tools": [{"name": "ask_hermes"}]}}).encode())
+                body = {"jsonrpc": "2.0", "id": req["id"], "result": {"serverInfo": {}} if req["method"] == "initialize" else {"tools": [{"name": "ask_hermes"}]}}
+                self.wfile.write(json.dumps(body).encode())
+            elif self.path == "/v1/chat/completions":
+                if self.headers.get("Authorization") != f"Bearer {gate_tok}":
+                    self.send_response(401)
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(json.dumps({"choices": [{"message": {"content": "ok"}}]}).encode())
 
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     port = server.server_address[1]
-    t = threading.Thread(target=server.serve_forever, daemon=True)
-    t.start()
+    threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
         mcp_res = ep_mod.check_mcp_endpoint(f"http://127.0.0.1:{port}/hermes-mcp/mcp", mcp_tok)
-        assert mcp_res["ok"] is True and mcp_res["tools_count"] == 1
-        assert mcp_tok not in json.dumps(mcp_res)
+        assert mcp_res["ok"] is True and mcp_tok not in json.dumps(mcp_res)
 
-        dash_res = ep_mod.check_dashboard_endpoint(f"http://127.0.0.1:{port}/api/status")
-        assert dash_res["ok"] is True
+        dash_res = ep_mod.check_dashboard_endpoint(f"http://127.0.0.1:{port}", signing_sec, expected_public_url=f"http://127.0.0.1:{port}")
+        assert dash_res["ok"] is True and dash_res["manual_login_receipt_required"] is True
+        assert signing_sec not in json.dumps(dash_res)
 
-        # LiteLLM gate check: pass when config points to gate and auth works
+        # Short signing secret (<48B) fails!
+        short_res = ep_mod.check_dashboard_endpoint(f"http://127.0.0.1:{port}", base64.b64encode(b"short").decode(), expected_public_url=f"http://127.0.0.1:{port}")
+        assert short_res["ok"] is False and short_res["signing_secret_ok"] is False
+
+        # B12: transient connection error -> unverifiable!
+        err_res = ep_mod.check_mcp_endpoint("http://127.0.0.1:1/hermes-mcp/mcp", mcp_tok, timeout_s=1.0)
+        assert err_res.get("unverifiable") is True
+
+        # LiteLLM YAML structural route check + authenticated inference smoke
         cfg = tmp_path / "litellm.yaml"
-        cfg.write_text(f"model_list:\n  - model_name: grok-sub\n    litellm_params:\n      api_base: http://127.0.0.1:{port}/v1\n", encoding="utf-8")
-        cfg_res = gate_mod.check_litellm_config(cfg, f"http://127.0.0.1:{port}/v1")
-        assert cfg_res["ok"] is True
-        gate_res = gate_mod.check_gate_auth(f"http://127.0.0.1:{port}/v1", gate_tok)
-        assert gate_res["ok"] is True
-        assert gate_tok not in json.dumps(gate_res)
-
-        # Fail if LiteLLM config still references local 127.0.0.1:14011
-        cfg.write_text(f"api_base: http://127.0.0.1:{port}/v1\nlegacy: http://127.0.0.1:14011/v1\n", encoding="utf-8")
+        cfg.write_text(f"# http://127.0.0.1:{port}/v1\nmodel_list:\n  - model_name: grok-sub\n    litellm_params:\n      api_base: http://127.0.0.1:14011/v1\n")
         assert gate_mod.check_litellm_config(cfg, f"http://127.0.0.1:{port}/v1")["ok"] is False
+        cfg.write_text(f"model_list:\n  - model_name: grok-sub\n    litellm_params:\n      api_base: http://127.0.0.1:{port}/v1\n")
+        assert gate_mod.check_litellm_config(cfg, f"http://127.0.0.1:{port}/v1")["ok"] is True
+        gate_res = gate_mod.check_gate_auth(f"http://127.0.0.1:{port}/v1", gate_tok, inference_smoke=True)
+        assert gate_res["ok"] is True and gate_res["inference_ok"] is True and gate_tok not in json.dumps(gate_res)
     finally:
         server.shutdown()
         server.server_close()
