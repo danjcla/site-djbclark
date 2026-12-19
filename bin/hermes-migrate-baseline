@@ -72,8 +72,10 @@ NIXOS_SYSTEMD_UNITS = [
 ]
 
 USER_DATA_SINGLE_FILES = ("SOUL.md", "cron/jobs.json")
-USER_DATA_DIRS = ("memories", "skills", "hooks", "tools")
-SKIP_NAMES = {".git", "__pycache__", ".DS_Store"}
+# tools/ holds arch/OS-specific downloaded runtimes (node/python/ffmpeg darwin-arm64 vs linux-x64)
+# and must not be byte-hashed across macOS -> Linux migration.
+USER_DATA_DIRS = ("memories", "skills", "hooks")
+SKIP_NAMES = {".git", "__pycache__", ".DS_Store", "node_modules", ".venv", "venv"}
 
 
 def now_utc() -> str:
