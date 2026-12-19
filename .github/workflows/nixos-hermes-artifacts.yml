@@ -1,0 +1,61 @@
+name: Hermes staged runtime artifacts
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/nixos-hermes-artifacts.yml
+      - nixos/flake.nix
+      - nixos/flake.lock
+      - nixos/tests/hermes-bot-screen.nix
+      - nixos/vps-hub/hermes.nix
+      - nixos/vps-hub/signal-cli-0_14_11.nix
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  bot-screen:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: cachix/install-nix-action@v31
+      - name: Check packaged Signal and the private RFB socket
+        run: nix build --no-link --print-build-logs ./nixos#checks.x86_64-linux.hermes-bot-screen
+
+  hermes-x86_64-linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      HERMES_REVISION: 63816035561b3e703a3bed7169d19f410e08c728
+    steps:
+      - uses: cachix/install-nix-action@v31
+      - name: Build and verify the pinned Hermes release
+        run: |
+          set -euo pipefail
+          out=$(nix build --no-link --print-out-paths --print-build-logs "github:frdminc/hermes-agent/$HERMES_REVISION#packages.x86_64-linux.default")
+          test "$(jq -er .ref "$out/manifest.json")" = "$HERMES_REVISION"
+          python=$(jq -er .runtime.storePython "$out/manifest.json")
+          web=$(jq -er .env.HERMES_WEB_DIST "$out/command-map.json")
+          test -x "$python"
+          test -s "$web/index.html"
+          mkdir -p "$RUNNER_TEMP/hermes-receipt"
+          "$out/bin/hermes" --version | tee "$RUNNER_TEMP/hermes-receipt/hermes-version.txt"
+          "$python" --version | tee "$RUNNER_TEMP/hermes-receipt/python-version.txt"
+          sha256sum "$out/manifest.json" "$out/command-map.json" "$web/index.html" > "$RUNNER_TEMP/hermes-receipt/digests.txt"
+          nix path-info -r "$out" > "$RUNNER_TEMP/hermes-receipt/closure.txt"
+          jq -n --arg ref "$HERMES_REVISION" --arg package "$out" --arg python "$python" --arg web "$web" \
+            '{ref:$ref,package:$package,python:$python,web:$web}' > "$RUNNER_TEMP/hermes-receipt/runtime.json"
+          nix copy --to "file://$RUNNER_TEMP/hermes-cache" "$out"
+      - uses: actions/upload-artifact@v6
+        with:
+          name: hermes-linux-closure-and-receipt
+          path: |
+            ${{ runner.temp }}/hermes-cache/
+            ${{ runner.temp }}/hermes-receipt/
+          compression-level: 0
+          retention-days: 7
