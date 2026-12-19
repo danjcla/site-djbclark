@@ -29,6 +29,7 @@ def test_reconcile_restores_only_the_dedicated_https_path(monkeypatch):
     config = iter([before, after])
     calls = []
     scope = MODULE["reconcile"].__globals__
+    monkeypatch.setitem(scope, "require_cutover_permits", lambda: None)
     monkeypatch.setitem(scope, "verify_auth_listener", lambda: None)
     monkeypatch.setitem(
         scope,
