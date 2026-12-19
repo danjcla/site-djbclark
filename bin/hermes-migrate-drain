@@ -299,10 +299,12 @@ def check_ports_closed(ports: set[int], platform: str) -> tuple[list[str], str |
 
 def main(argv: list[str] | None = None) -> int:
     os.umask(0o077)
+    canonical_paseo = Path.home() / ".paseo" / "config.json"
+    canonical_hermes = Path.home() / ".hermes"
     parser = argparse.ArgumentParser(description="Read-only Hermes drain & final-quiescence gate")
     parser.add_argument("--mode", choices=["active-turn", "final-cutover", "rollback-vps"], default="active-turn")
-    parser.add_argument("--hermes-home", type=Path, default=Path.home() / ".hermes")
-    parser.add_argument("--paseo-config", type=Path, default=Path.home() / ".paseo" / "config.json")
+    parser.add_argument("--hermes-home", type=Path, default=canonical_hermes)
+    parser.add_argument("--paseo-config", type=Path, default=canonical_paseo)
     parser.add_argument("--recent-write-s", type=int, default=60)
     parser.add_argument("--allow-absent", action="store_true")
     parser.add_argument("--skip-process-check", action="store_true")
@@ -315,6 +317,17 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps({
             "ok": False, "unverifiable": True, "mode": args.mode,
             "error": "--skip-*-check and --allow-absent are forbidden in final-cutover/rollback-vps modes",
+            "blockers": [],
+        }))
+        return 2
+    if final_mode and (
+        args.recent_write_s < 60
+        or args.paseo_config.expanduser() != canonical_paseo
+        or args.hermes_home.expanduser() != canonical_hermes
+    ):
+        print(json.dumps({
+            "ok": False, "unverifiable": True, "mode": args.mode,
+            "error": "final drain requires the canonical Hermes home and Paseo config and a quiet window of at least 60 seconds",
             "blockers": [],
         }))
         return 2

@@ -62,6 +62,9 @@ def test_rollout_toml_schema_three_hosts_no_internal_ids_and_validator():
     checks_by_id = {c["id"]: c for c in data["checks"]}
     assert "--stage pre-release" in checks_by_id["parity-pre-release"]["run"]
     assert "--stage post-cutover" in checks_by_id["parity-post-cutover"]["run"]
+    assert "--shortwave-delivery-receipts" in checks_by_id["parity-post-cutover"]["run"]
+    assert "--shortwave-deliveries" not in checks_by_id["parity-post-cutover"]["run"]
+    assert check_ids.index("parity-post-cutover") < check_ids.index("resume-s1-ingest")
     # M-e: Basic Memory hold strictly bound to cleared 58cffb98 / 88829d69 & verification artifact SHA-256
     holds_by_id = {h["id"]: h["describe"] for h in data["hold"]["conditions"]}
     bm_hold = holds_by_id["site-private-memory-reconciled"]
@@ -413,6 +416,7 @@ def test_full_parity_blocks_every_adversary_candidate(tmp_path: Path):
         u: {
             "probe_ok": True, "load_state": "loaded", "user": "djbclark",
             "running": u not in parity_mod.STAGED_HELD_NIXOS_UNITS,
+            "active_state": "inactive" if u in parity_mod.STAGED_HELD_NIXOS_UNITS else "active",
             "tz": "America/New_York", "tz_source": "proc_environ",
         }
         for u in parity_mod.REQUIRED_LOADED_NIXOS_UNITS
@@ -451,18 +455,25 @@ def test_full_parity_blocks_every_adversary_candidate(tmp_path: Path):
     tgt_snap["host_timezone"] = "UTC"
     assert canary not in json.dumps(tgt_snap)
 
-    good_ext = base_mod.seal_external_inventory(
-        {
-            "schema_version": 2,
-            "collected_at_utc": tgt_snap["collected_at_utc"],
-            "hosts": {
-                "bigmac": {"commands": {"python3": "/opt/homebrew/bin/python3"}, "hermes_absolute_mac_symlinks": []},
-                "mac": {"commands": {"python3": "/opt/homebrew/bin/python3"}, "hermes_absolute_mac_symlinks": []},
-                "vps-hub": {"commands": {"python3": "/run/current-system/sw/bin/python3"}, "hermes_absolute_mac_symlinks": []},
-            },
-        },
-        run_id=run_id,
-    )
+    from hermes_external_inventory_evidence import COMMANDS
+
+    def external_inventory(captured_at):
+        hosts = {
+            host: {
+                "schema_version": 2,
+                "hostname": host,
+                "captured_at_utc": captured_at,
+                "commands": dict.fromkeys(COMMANDS, "/usr/local/bin/fixture"),
+                "hermes_absolute_mac_symlinks": [],
+            }
+            for host in ("bigmac", "mac", "vps-hub")
+        }
+        return base_mod.seal_external_inventory(
+            {"schema_version": 2, "collected_at_utc": captured_at, "hosts": hosts},
+            run_id=run_id,
+        )
+
+    good_ext = external_inventory(tgt_snap["collected_at_utc"])
 
     def _cp(b, t, tf=None, **kw):
         kw.setdefault("external_inventory", good_ext)
@@ -511,7 +522,11 @@ def test_full_parity_blocks_every_adversary_candidate(tmp_path: Path):
     unk_job = {"id": "unclassified-xyz", "name": "Rogue", "enabled": True, "schedule": "every 5m", "canonical_payload_sha256": "x", "script_deps": {}}
     unk_src["cron"]["jobs"]["unclassified-xyz"] = unk_job
     unk_tgt["cron"]["jobs"]["unclassified-xyz"] = unk_job
-    r_unk_cron = _cp(unk_src, unk_tgt, stage="pre-release")
+    r_unk_cron = _cp(
+        base_mod.seal_receipt(dict(unk_src, phase="final-source")),
+        base_mod.seal_receipt(dict(unk_tgt, phase="pre-release")),
+        stage="pre-release",
+    )
     assert r_unk_cron["ok"] is False and any("unclassified cron job" in g for g in r_unk_cron["gaps"])
 
     # M-c: Final stages reject --skip-* and --allow-* bypass flags with exit 2!
@@ -775,23 +790,33 @@ def test_full_parity_blocks_every_adversary_candidate(tmp_path: Path):
 
     post_src = json.loads(json.dumps(src_snap))
     post_src["collected_at_utc"] = pre_ts
+    post_src["phase"] = "final-source"
     tailnet_ip = sorted(parity_mod.TAILNET_ONLY_PORTS["14012"])[0]
     post_tgt = json.loads(json.dumps(tgt_snap))
     post_tgt["collected_at_utc"] = post_ts
+    post_tgt["phase"] = "post-cutover"
     post_tgt["listeners_meta"]["ports"]["14011"] = ["127.0.0.1"]
     post_tgt["listeners_meta"]["ports"]["14012"] = [tailnet_ip]
     post_tgt["listeners_meta"]["ports"]["18765"] = ["127.0.0.1"]
     for u in parity_mod.POST_CUTOVER_ACTIVE_NIXOS_UNITS:
         post_tgt["services"][u]["running"] = True
+        post_tgt["services"][u]["active_state"] = "active"
     # Oneshot services may be idle between timer ticks while timers are active!
     post_tgt["services"]["hermes-memory-journal.service"]["running"] = False
     post_tgt["services"]["hermes-gateway-fork-invariants.service"]["running"] = False
-    r_post_missing = parity_mod.check_parity(post_src, post_tgt, manifest_keys, transforms, stage="post-cutover")
+    post_src["s1_evidence"]["scheduler_loaded"] = False
+    post_src["s1_evidence"]["hermes_checkpoint_id"] = 300000
+    post_src = base_mod.seal_receipt(post_src)
+    post_tgt = base_mod.seal_receipt(post_tgt)
+    r_post_missing = parity_mod.check_parity(
+        post_src, post_tgt, manifest_keys, transforms, stage="post-cutover",
+    )
     assert r_post_missing["ok"] is False and len(r_post_missing["gaps"]) >= 6
 
     full_doc = {p: True for p in parity_mod.BASELINE_GREEN_PROVIDERS}
     full_mcp = dict(parity_mod.DEFAULT_MIN_MCP_TOOLS)
     full_s1 = parity_mod.seal_receipt({
+        "schema_version": 2,
         "run_id": run_id,
         "host": "bigmac",
         "collected_at_utc": post_ts,
@@ -800,7 +825,12 @@ def test_full_parity_blocks_every_adversary_candidate(tmp_path: Path):
         "replay_hash_match": True,
         "hermes_uri_count": 1,
         "bad_stream_preserved": True,
-        "post_checkpoint_id": 296826,
+        "pre_checkpoint_id": 300000,
+        "boundary_id": 300000,
+        "post_checkpoint_id": 300001,
+        "created_events": 1,
+        "cutover_started_at_utc": cutover_ts,
+        "post_activation_event_at_utc": item_ts,
     })
     cron_jobs_map = {}
     for jid, bjob in post_src["cron"]["jobs"].items():
@@ -811,60 +841,109 @@ def test_full_parity_blocks_every_adversary_candidate(tmp_path: Path):
                     "host": host,
                     "run_id": run_id,
                     "timestamp_utc": item_ts,
-                    "exit_code": 0,
+                    "exit_code": 2 if jid == "9d3c911fc0c5" else 0,
                     "stdout_sha256": "c" * 64,
+                    "execution_record_sha256": "d" * 64,
                 }
     full_cron_rec = base_mod.seal_cron_receipts(
         cron_jobs_map, run_id=run_id, cutover_started_at_utc=cutover_ts, collected_at_utc=env_ts,
     )
 
-    r_post_ok = _cp(
-        post_src, post_tgt, stage="post-cutover",
-        doctor_green_map=full_doc, mcp_tool_counts=full_mcp, shortwave_deliveries=2,
+    bridge = parity_mod.shortwave_bridge
+    bridge_root = tmp_path / "shortwave"
+    bridge_root.mkdir(mode=0o700)
+    source_snapshot = tmp_path / "shortwave-latest.json"
+    source_snapshot.write_text(json.dumps({"received_at": pre_ts, "todos": []}))
+    with mock.patch.object(bridge, "now", return_value=item_ts):
+        bridge.receive(bridge_root, run_id, cutover_ts, bridge.package(source_snapshot, run_id))
+    with mock.patch.object(bridge, "now", return_value=env_ts):
+        bridge.receive(bridge_root, run_id, cutover_ts, bridge.package(source_snapshot, run_id))
+    shortwave = bridge.evidence(bridge_root, run_id, cutover_ts, env_ts)
+    readiness_snapshot = {"platform": "systemd", "target": "hermes-gateway.service"}
+    ready = base_mod.seal_receipt({
+        "ok": True, "mode": "gateway-ready", "run_id": run_id, "hostname": "vps-hub",
+        "before": dict(readiness_snapshot, held=True, running=False, captured_at_utc=pre_ts),
+        "after": dict(readiness_snapshot, held=False, running=True, loop_tick_ready=True, captured_at_utc=cutover_ts),
+    })
+    pre_target = base_mod.seal_receipt(dict(
+        tgt_snap, phase="pre-release",
+        collected_at_utc=(now_dt - _dt.timedelta(minutes=7)).isoformat(),
+    ))
+    post_inputs = dict(
+        stage="post-cutover", doctor_green_map=full_doc, mcp_tool_counts=full_mcp,
+        shortwave_receipts=shortwave, shortwave_receipt_root=bridge_root,
         s1_boundary_receipt=full_s1, cron_receipts=full_cron_rec,
-        cutover_started_at_utc=cutover_ts, enforce_freshness=True,
+        cutover_started_at_utc=cutover_ts, activation_evidence=ready,
+        pre_release_target=pre_target, enforce_freshness=True,
+        post_external_inventory=external_inventory(env_ts),
     )
+
+    def post_check(baseline=post_src, target=post_tgt, **overrides):
+        return _cp(baseline, target, **{**post_inputs, **overrides})
+
+    r_post_ok = post_check()
     assert r_post_ok["ok"] is True, r_post_ok
+    assert any("source collection remains baseline red" in warning for warning in r_post_ok["warnings"])
+    assert post_check(shortwave_receipts=None)["ok"] is False
+    latest = shortwave["receipts"][-1]
+    target_payload = bridge_root / "generations" / latest["generation_id"] / "latest.json"
+    target_payload.chmod(0o644)
+    assert any("mode 0600" in gap for gap in post_check()["gaps"])
+    target_payload.chmod(0o600)
+    assert post_check()["ok"]
+    assert any(
+        "must match the verified readiness evidence" in gap
+        for gap in post_check(cutover_started_at_utc=None)["gaps"]
+    )
+    assert any(
+        "checkpoint advancement" in gap
+        for gap in post_check(s1_boundary_receipt=base_mod.seal_receipt(dict(full_s1, created_events=0)))["gaps"]
+    )
+    assert any(
+        "snapshot receipt_sha256" in gap for gap in post_check(baseline={
+            key: value for key, value in post_src.items() if key != "receipt_sha256"
+        })["unverifiable"]
+    )
 
     # M-b phase-binding regressions (cases A-E + future S1/external receipts):
     future_ts = (now_dt + _dt.timedelta(days=1)).isoformat().replace("+00:00", "Z")
     # 1. Missing cron_receipts -> FAIL
-    assert _cp(post_src, post_tgt, stage="post-cutover", doctor_green_map=full_doc, mcp_tool_counts=full_mcp, shortwave_deliveries=2, s1_boundary_receipt=full_s1, cutover_started_at_utc=cutover_ts)["ok"] is False
+    assert post_check(cron_receipts=None)["ok"] is False
     # 2. Case A: Stale envelope collected_at_utc=2020-01-01 + item equal to pre-release baseline -> FAIL!
     stale_phase_jobs = {k: dict(v, timestamp_utc=pre_ts) for k, v in cron_jobs_map.items()}
     stale_phase_rec = base_mod.seal_cron_receipts(stale_phase_jobs, run_id=run_id, collected_at_utc="2020-01-01T00:00:00Z")
-    r_stale_phase = _cp(post_src, post_tgt, stage="post-cutover", doctor_green_map=full_doc, mcp_tool_counts=full_mcp, shortwave_deliveries=2, s1_boundary_receipt=full_s1, cron_receipts=stale_phase_rec, enforce_freshness=True)
+    r_stale_phase = post_check(cron_receipts=stale_phase_rec)
     assert r_stale_phase["ok"] is False and len(r_stale_phase["gaps"]) >= 3
     # 3. Case B: Item timestamp equal to baseline with fresh envelope -> FAIL!
     eq_base_rec = base_mod.seal_cron_receipts(stale_phase_jobs, run_id=run_id, cutover_started_at_utc=cutover_ts, collected_at_utc=env_ts)
-    assert _cp(post_src, post_tgt, stage="post-cutover", doctor_green_map=full_doc, mcp_tool_counts=full_mcp, shortwave_deliveries=2, s1_boundary_receipt=full_s1, cron_receipts=eq_base_rec, cutover_started_at_utc=cutover_ts, enforce_freshness=True)["ok"] is False
+    assert post_check(cron_receipts=eq_base_rec)["ok"] is False
     # 4. Case C: Item timestamp +1d in the future -> FAIL!
     fut_item_jobs = {k: dict(v, timestamp_utc=future_ts) for k, v in cron_jobs_map.items()}
     fut_item_rec = base_mod.seal_cron_receipts(fut_item_jobs, run_id=run_id, cutover_started_at_utc=cutover_ts, collected_at_utc=env_ts)
-    assert _cp(post_src, post_tgt, stage="post-cutover", doctor_green_map=full_doc, mcp_tool_counts=full_mcp, shortwave_deliveries=2, s1_boundary_receipt=full_s1, cron_receipts=fut_item_rec, cutover_started_at_utc=cutover_ts, enforce_freshness=True)["ok"] is False
+    assert post_check(cron_receipts=fut_item_rec)["ok"] is False
     # 5. Case D: Envelope collected_at_utc +1d in the future -> FAIL!
     fut_env_rec = base_mod.seal_cron_receipts(cron_jobs_map, run_id=run_id, cutover_started_at_utc=cutover_ts, collected_at_utc=future_ts)
-    assert _cp(post_src, post_tgt, stage="post-cutover", doctor_green_map=full_doc, mcp_tool_counts=full_mcp, shortwave_deliveries=2, s1_boundary_receipt=full_s1, cron_receipts=fut_env_rec, cutover_started_at_utc=cutover_ts, enforce_freshness=True)["ok"] is False
+    assert post_check(cron_receipts=fut_env_rec)["ok"] is False
     # 6. Case E: Envelope collected_at_utc garbage string -> FAIL!
     garb_env_rec = base_mod.seal_cron_receipts(cron_jobs_map, run_id=run_id, cutover_started_at_utc=cutover_ts, collected_at_utc="not-a-time")
-    assert _cp(post_src, post_tgt, stage="post-cutover", doctor_green_map=full_doc, mcp_tool_counts=full_mcp, shortwave_deliveries=2, s1_boundary_receipt=full_s1, cron_receipts=garb_env_rec, cutover_started_at_utc=cutover_ts, enforce_freshness=True)["ok"] is False
+    assert post_check(cron_receipts=garb_env_rec)["ok"] is False
     # 7. Future S1 receipt AND future external inventory -> FAIL!
     fut_s1 = parity_mod.seal_receipt({**full_s1, "collected_at_utc": future_ts})
-    assert _cp(post_src, post_tgt, stage="post-cutover", doctor_green_map=full_doc, mcp_tool_counts=full_mcp, shortwave_deliveries=2, s1_boundary_receipt=fut_s1, cron_receipts=full_cron_rec, cutover_started_at_utc=cutover_ts, enforce_freshness=True)["ok"] is False
+    assert post_check(s1_boundary_receipt=fut_s1)["ok"] is False
     fut_ext = parity_mod.seal_receipt({**good_ext, "collected_at_utc": future_ts})
-    assert _cp(post_src, post_tgt, stage="post-cutover", doctor_green_map=full_doc, mcp_tool_counts=full_mcp, shortwave_deliveries=2, external_inventory=fut_ext, post_external_inventory=fut_ext, s1_boundary_receipt=full_s1, cron_receipts=full_cron_rec, cutover_started_at_utc=cutover_ts, enforce_freshness=True)["ok"] is False
+    assert post_check(external_inventory=fut_ext, post_external_inventory=fut_ext)["ok"] is False
     # 8. Missing explicit cutover_started_at_utc -> FAIL!
     no_cutover_rec = base_mod.seal_cron_receipts(cron_jobs_map, run_id=run_id, collected_at_utc=env_ts)
-    assert _cp(post_src, post_tgt, stage="post-cutover", doctor_green_map=full_doc, mcp_tool_counts=full_mcp, shortwave_deliveries=2, s1_boundary_receipt=full_s1, cron_receipts=no_cutover_rec)["ok"] is False
+    assert post_check(cron_receipts=no_cutover_rec)["ok"] is False
     # 9. Item timestamp AFTER envelope collected_at_utc capture -> FAIL!
     after_cap_jobs = {k: dict(v, timestamp_utc=post_ts) for k, v in cron_jobs_map.items()}
     after_cap_rec = base_mod.seal_cron_receipts(after_cap_jobs, run_id=run_id, cutover_started_at_utc=cutover_ts, collected_at_utc=env_ts)
-    assert _cp(post_src, post_tgt, stage="post-cutover", doctor_green_map=full_doc, mcp_tool_counts=full_mcp, shortwave_deliveries=2, s1_boundary_receipt=full_s1, cron_receipts=after_cap_rec)["ok"] is False
+    assert post_check(cron_receipts=after_cap_rec)["ok"] is False
     # 10. Missing one (job, host) -> FAIL!
     partial_cron_jobs = dict(cron_jobs_map)
-    partial_cron_jobs.pop("062d7913eeb1@vps-hub")
+    partial_cron_jobs.pop(next(iter(partial_cron_jobs)))
     partial_cron_rec = base_mod.seal_cron_receipts(partial_cron_jobs, run_id=run_id, cutover_started_at_utc=cutover_ts, collected_at_utc=env_ts)
-    assert _cp(post_src, post_tgt, stage="post-cutover", doctor_green_map=full_doc, mcp_tool_counts=full_mcp, shortwave_deliveries=2, s1_boundary_receipt=full_s1, cron_receipts=partial_cron_rec)["ok"] is False
+    assert post_check(cron_receipts=partial_cron_rec)["ok"] is False
 
     # N3 & N7: Final stages reject --max-age-minutes 99999999 / --s1-min-checkpoint-id 0 / --retire-command; tampered baseline receipt_sha256 fails!
     assert parity_mod.main(["--baseline", str(b_path), "--target", str(t_path), "--stage", "post-cutover", "--max-age-minutes", "99999999"]) == 2
@@ -886,14 +965,15 @@ def test_full_parity_blocks_every_adversary_candidate(tmp_path: Path):
     for stopped_u in ("hermes-gateway.service", "hermes-memory-journal.timer", "hermes-gateway-fork-invariants.timer"):
         bad_p = json.loads(json.dumps(post_tgt))
         bad_p["services"][stopped_u]["running"] = False
-        assert _cp(post_src, bad_p, stage="post-cutover", doctor_green_map=full_doc, mcp_tool_counts=full_mcp, shortwave_deliveries=2, s1_boundary_receipt=full_s1, cron_receipts=full_cron_rec, cutover_started_at_utc=cutover_ts)["ok"] is False
+        bad_p["services"][stopped_u]["active_state"] = "inactive"
+        assert post_check(target=base_mod.seal_receipt(bad_p))["ok"] is False
 
     dup_owner = json.loads(json.dumps(post_tgt))
     dup_owner["paseo_hermes_provider"]["explicit_enabled"] = True
-    assert _cp(post_src, dup_owner, stage="post-cutover", doctor_green_map=full_doc, mcp_tool_counts=full_mcp, shortwave_deliveries=2, s1_boundary_receipt=full_s1, cron_receipts=full_cron_rec, cutover_started_at_utc=cutover_ts)["ok"] is False
+    assert post_check(target=base_mod.seal_receipt(dup_owner))["ok"] is False
 
     tampered_s1 = dict(full_s1, post_checkpoint_id=296827)
-    assert _cp(post_src, post_tgt, stage="post-cutover", doctor_green_map=full_doc, mcp_tool_counts=full_mcp, shortwave_deliveries=2, s1_boundary_receipt=tampered_s1, cron_receipts=full_cron_rec, cutover_started_at_utc=cutover_ts)["ok"] is False
+    assert post_check(s1_boundary_receipt=tampered_s1)["ok"] is False
 
     # LOW #7: VPS_ROLLBACK_STOP_UNITS includes dashboard + MCP units so rollback drain cannot deadlock!
     drain_mod_check = _load_script("hermes-migrate-drain")
@@ -911,14 +991,16 @@ def test_final_cutover_and_rollback_drain_and_funnel_probe(tmp_path: Path):
 
     h = tmp_path / ".hermes"
     h.mkdir()
-    paseo_cfg = tmp_path / "paseo.json"
+    paseo_cfg = tmp_path / ".paseo" / "config.json"
+    paseo_cfg.parent.mkdir()
     paseo_cfg.write_text(json.dumps({"agents": {"providers": {}}}))
     # Final modes MUST reject --skip-*-check and --allow-absent with exit 2!
     assert drain_mod.main(["--mode", "final-cutover", "--hermes-home", str(h), "--skip-process-check"]) == 2
     assert drain_mod.main(["--mode", "rollback-vps", "--hermes-home", str(h), "--allow-absent"]) == 2
 
     # Final cutover rejects Paseo Hermes provider lacking explicit enabled=false (using mocks, no --skip flags!)
-    with mock.patch.object(drain_mod, "check_processes", return_value=([], None)), \
+    with mock.patch.object(drain_mod.Path, "home", return_value=tmp_path), \
+         mock.patch.object(drain_mod, "check_processes", return_value=([], None)), \
          mock.patch.object(drain_mod, "check_launchd_final_stopped", return_value=([], None)), \
          mock.patch.object(drain_mod, "check_ports_closed", return_value=([], None)):
         rc = drain_mod.main(["--mode", "final-cutover", "--hermes-home", str(h), "--paseo-config", str(paseo_cfg)])
@@ -933,7 +1015,8 @@ def test_final_cutover_and_rollback_drain_and_funnel_probe(tmp_path: Path):
 
     # Probe error in final-cutover returns exit 2 (hold)!
     paseo_cfg.write_text(json.dumps({"agents": {"providers": {"hermes": {"enabled": False}}}}))
-    with mock.patch.object(drain_mod, "check_processes", return_value=([], None)), \
+    with mock.patch.object(drain_mod.Path, "home", return_value=tmp_path), \
+         mock.patch.object(drain_mod, "check_processes", return_value=([], None)), \
          mock.patch.object(drain_mod, "check_launchd_final_stopped", return_value=([], "launchctl failed")):
         rc = drain_mod.main(["--mode", "final-cutover", "--hermes-home", str(h), "--paseo-config", str(paseo_cfg)])
         assert rc == 2

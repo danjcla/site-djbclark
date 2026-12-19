@@ -21,9 +21,11 @@ Sets umask 077. Read-only.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import datetime as dt
 import json
 import os
+import socket
 import re
 import socket
 import subprocess
@@ -484,11 +486,16 @@ def main(argv: list[str] | None = None) -> int:
         parser.add_argument("--require-stopped-unit", action="append", default=[])
         parser.add_argument("--expect-revision", default=None)
         parser.add_argument("--expect-tz", default=None)
+        parser.add_argument("--run-id", help="Bind successful gateway readiness to a rollout run")
         parser.add_argument("--litellm-url", default=DEFAULT_LITELLM_HEALTH_URL)
         parser.add_argument("--timeout-s", type=int, default=300)
         parser.add_argument("--poll-s", type=int, default=5)
         parser.add_argument("--warn-s", type=int, default=120)
         args = parser.parse_args(argv)
+        if args.run_id is not None and (
+            not args.run_id.strip() or args.capture or args.mode != "gateway-ready"
+        ):
+            parser.error("--run-id requires a non-empty ID and a gateway-ready wait")
 
         platform = detect_platform(args.platform)
         target = args.unit if platform == "systemd" else args.label
@@ -533,6 +540,11 @@ def main(argv: list[str] | None = None) -> int:
                 args.require_unit, args.timeout_s, args.poll_s, args.warn_s,
                 expect_tz=args.expect_tz,
             )
+        if rc == 0 and args.run_id:
+            result["run_id"] = args.run_id.strip()
+            result["hostname"] = socket.gethostname().split(".")[0].lower()
+            canonical = json.dumps(result, sort_keys=True, separators=(",", ":")).encode()
+            result["receipt_sha256"] = hashlib.sha256(canonical).hexdigest()
         print(json.dumps(result, indent=2, sort_keys=True))
         return rc
     except Exception as exc:

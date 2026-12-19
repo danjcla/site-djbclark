@@ -50,6 +50,27 @@ def _make_hermes_state_db(path: Path, rows: list[tuple[int, str, str, str, float
     con.close()
 
 
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [("id", True), ("session_id", None), ("role", []), ("tool_name", {}), ("timestamp", [])],
+)
+def test_s1_stream_payload_rejects_fields_that_cannot_be_ingested(field, value):
+    payload = {
+        "id": 1,
+        "session_id": "test",
+        "role": "user",
+        "tool_name": None,
+        "tool_call_id": None,
+        "timestamp": 1.0,
+    }
+    assert s1_hermes._validate_stream_payload(payload) == 1
+    with pytest.raises(s1_hermes.StreamProtocolError, match=field):
+        s1_hermes._validate_stream_payload({**payload, field: value})
+    del payload["tool_name"]
+    with pytest.raises(s1_hermes.StreamProtocolError, match="tool_name"):
+        s1_hermes._validate_stream_payload(payload)
+
+
 def test_s1_remote_preserves_legacy_uri_replays_boundary_and_ingests_once(tmp_path: Path):
     """S1 remote export/sink continuity:
     - Preserves literal logical source_uri file:///Users/djbclark/.hermes/state.db
@@ -206,32 +227,11 @@ def test_s1_remote_mutated_boundary_and_malformed_checkpoint_and_cycle_wiring(tm
     assert remote_steps["hermes-sink"] == ["sink", "--remote-ssh", "vps-hub"]
     assert remote_steps["claude-scan"] == ["scan", "--quiet"]
 
-    # M-d: Real S1 boundary receipt producer emits canonically sealed SHA-256 verified by parity!
-    store2 = s1_evidence.EvidenceStore(db_path=tmp_path / "s1_rec.sqlite3", cas_root=tmp_path / "cas2")
-    try:
-        s1_hermes.sink(store2, src_db, source_uri=s1_hermes.LEGACY_SOURCE_URI)
-        rec = s1_hermes.build_s1_boundary_receipt(
-            store2,
-            run_id="run-rec-1",
-            host="bigmac",
-            replay_created=False,
-            replay_hash_match=True,
-            bad_stream_preserved=True,
-        )
-        assert rec["run_id"] == "run-rec-1"
-        assert rec["host"] == "bigmac"
-        assert rec["hermes_uri_count"] == 1
-        assert rec["post_checkpoint_id"] == 296825
-        import hashlib, json
-        body = {k: v for k, v in rec.items() if k != "receipt_sha256"}
-        assert rec["receipt_sha256"] == hashlib.sha256(json.dumps(body, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-    finally:
-        store2.close()
-
-
 def test_s1_cli_emit_receipt_rejects_missing_boundary_and_foreign_corpus(tmp_path: Path):
     """N1 regression: --include-boundary --emit-receipt MUST reject missing boundary and foreign corpus."""
-    import os, subprocess
+    import hashlib
+    import os
+    import subprocess
 
     fake_bin = tmp_path / "fakebin"
     fake_bin.mkdir()
@@ -264,6 +264,8 @@ def test_s1_cli_emit_receipt_rejects_missing_boundary_and_foreign_corpus(tmp_pat
                 "--remote-state-db", str(vdb),
                 "--include-boundary", "--emit-receipt", str(rec_path),
                 "--run-id", "RUN-N1", "--receipt-host", "bigmac",
+                "--drained-checkpoint-id", "296825",
+                "--cutover-started-at-utc", "1970-01-01T00:00:02Z",
             ],
             env=env, capture_output=True, text=True, timeout=30, check=False,
         )
@@ -273,8 +275,16 @@ def test_s1_cli_emit_receipt_rejects_missing_boundary_and_foreign_corpus(tmp_pat
             assert rec["replay_created"] is False
             assert rec["replay_hash_match"] is True
             assert rec["bad_stream_preserved"] is True
+            assert rec["run_id"] == "RUN-N1"
+            assert rec["host"] == "bigmac"
+            assert rec["pre_checkpoint_id"] == rec["boundary_id"] == 296825
             assert rec["post_checkpoint_id"] == 296826
+            assert rec["created_events"] == 1
+            assert rec["post_activation_event_at_utc"] == "1970-01-01T00:00:03Z"
             assert rec["hermes_uri_count"] == 1
+            seal = rec.pop("receipt_sha256")
+            canonical = json.dumps(rec, sort_keys=True, separators=(",", ":")).encode()
+            assert seal == hashlib.sha256(canonical).hexdigest()
         else:
             assert not rec_path.exists(), f"{case} must not emit a receipt"
             st_chk = s1_evidence.EvidenceStore(db_path=d / "s1.sqlite3", cas_root=d / "cas")

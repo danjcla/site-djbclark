@@ -60,6 +60,9 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from hermes_external_inventory_evidence import HOSTS, validate_hosts  # noqa: E402
+
 try:
     import yaml  # type: ignore
 except ImportError:
@@ -67,6 +70,7 @@ except ImportError:
 
 
 SCHEMA = 4
+S1_LEGACY_SOURCE_URI = "file:///Users/djbclark/.hermes/state.db"
 
 # Closed exclusion allowlist for the ~/.hermes whole-tree manifest (A1 / M3).
 # Top-level exclusions are anchored strictly to ~/.hermes/<name> (NEVER matched inside skills/plugins!).
@@ -1665,12 +1669,30 @@ def inspect_s1_evidence(platform: str, s1_dir: Path, repo_dir: Path, hermes_home
         except sqlite3.Error:
             pass
 
+    checkpoint_id = None
+    evidence_db = s1_dir / "candidates.sqlite3"
+    if evidence_db.is_file():
+        try:
+            conn = sqlite3.connect(f"{evidence_db.resolve().as_uri()}?mode=ro", uri=True, timeout=5.0)
+            try:
+                row = conn.execute(
+                    "SELECT committed_locator FROM ingest_checkpoint WHERE producer = ? AND source_uri = ?",
+                    ("hermes", S1_LEGACY_SOURCE_URI),
+                ).fetchone()
+                if row and re.fullmatch(r"messages:[1-9][0-9]*", row[0] or ""):
+                    checkpoint_id = int(row[0].removeprefix("messages:"))
+            finally:
+                conn.close()
+        except sqlite3.Error:
+            pass
+
     return {
         "store_present": s1_dir.is_dir(),
         "scheduler_loaded": scheduler_loaded,
         "adapter_sha256": _sha256_file(adapter) if adapter.is_file() else None,
         "cycle_sha256": _sha256_file(cycle) if cycle.is_file() else None,
         "local_hermes_max_message_id": max_msg_id,
+        "hermes_checkpoint_id": checkpoint_id,
     }
 
 
@@ -1876,14 +1898,13 @@ def seal_external_inventory(raw: dict[str, Any], *, run_id: str) -> dict[str, An
 
 def assemble_external_inventory(host_files: dict[str, Path], *, run_id: str) -> dict[str, Any]:
     """Assemble per-host external inventory captures (bigmac, mac, vps-hub) into one sealed schema-v2 receipt."""
-    missing = [h for h in ("bigmac", "mac", "vps-hub") if h not in host_files]
-    if missing:
-        raise ValueError(f"missing required host file(s): {missing}")
-    hosts_map: dict[str, Any] = {}
-    for h in ("bigmac", "mac", "vps-hub"):
-        raw = json.loads(host_files[h].read_text(encoding="utf-8"))
-        hosts_map[h] = raw.get("hosts", {}).get(h, raw) if isinstance(raw, dict) else {}
-    return seal_external_inventory({"schema_version": 2, "hosts": hosts_map}, run_id=run_id)
+    if set(host_files) != HOSTS:
+        raise ValueError("exactly one capture from bigmac, mac, and vps-hub is required")
+    hosts_map = {host: json.loads(path.read_text(encoding="utf-8")) for host, path in host_files.items()}
+    captured = validate_hosts(hosts_map, now=dt.datetime.now(dt.timezone.utc), max_age_minutes=240)
+    return seal_external_inventory(
+        {"schema_version": 2, "hosts": hosts_map, "collected_at_utc": captured}, run_id=run_id,
+    )
 
 
 def seal_cron_receipts(
@@ -1920,7 +1941,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--git-bundle-sha256", default=None, help="Deprecated fallback SHA-256 of Layer-1 git bundle (prefer --git-bundle-path)")
     parser.add_argument("--git-snapshot-tar", type=Path, default=None, help="Layer-1 immutable .git snapshot tar to digest-bind")
     parser.add_argument("--run-id", default=None, help="Rollout run identifier binding baseline/target captures")
-    parser.add_argument("--phase", default=None, help="Rollout phase label (baseline, staged, pre-release, post-cutover)")
+    parser.add_argument("--phase", default=None, help="Rollout phase label (baseline, staged, final-source, pre-release, post-cutover)")
     parser.add_argument("--cutover-started-at-utc", default=None, help="Explicit UTC activation boundary when sealing post-cutover cron receipts")
     parser.add_argument("--skip-broker", action="store_true", help="Skip live sudo-secretspec check (offline fixture tests only)")
     parser.add_argument("--seal-external-inventory", type=Path, default=None, help="Seal a raw schema-v2 external-state JSON with run_id and canonical receipt_sha256")
@@ -1935,7 +1956,10 @@ def main(argv: list[str] | None = None) -> int:
                 if "=" not in item:
                     raise ValueError(f"expected HOST=PATH, got {item!r}")
                 h, p = item.split("=", 1)
-                mapping[h.strip()] = Path(p.strip())
+                h = h.strip()
+                if h in mapping:
+                    raise ValueError(f"duplicate inventory host {h!r}")
+                mapping[h] = Path(p.strip())
             sealed = assemble_external_inventory(mapping, run_id=args.run_id or "")
         except Exception as exc:
             print(json.dumps({"ok": False, "unverifiable": [f"cannot assemble external inventory: {exc}"]}))
@@ -1946,6 +1970,10 @@ def main(argv: list[str] | None = None) -> int:
     if args.seal_external_inventory is not None:
         try:
             raw = json.loads(args.seal_external_inventory.read_text(encoding="utf-8"))
+            captured = validate_hosts(raw.get("hosts"), now=dt.datetime.now(dt.timezone.utc), max_age_minutes=240)
+            if raw.get("collected_at_utc") not in (None, captured):
+                raise ValueError("external capture time differs from the newest host observation")
+            raw["collected_at_utc"] = captured
             sealed = seal_external_inventory(raw, run_id=args.run_id or "")
         except Exception as exc:
             print(json.dumps({"ok": False, "unverifiable": [f"cannot seal external inventory: {exc}"]}))
@@ -1980,8 +2008,8 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps({"ok": False, "unverifiable": [f"--git-bundle-path not found: {args.git_bundle_path}"]}))
             return 2
         bundle_sha = _sha256_file(args.git_bundle_path)
-    if args.phase in ("pre-release", "post-cutover") and (args.hermes_home.expanduser() / ".git").exists():
-        if args.git_snapshot_tar is None or not bundle_sha:
+    if args.phase in ("final-source", "pre-release", "post-cutover") and (args.hermes_home.expanduser() / ".git").exists():
+        if args.git_snapshot_tar is None or args.git_bundle_path is None:
             print(json.dumps({"ok": False, "unverifiable": [f"--phase {args.phase} on a git ~/.hermes REQUIRES --git-snapshot-tar and --git-bundle-path"]}))
             return 2
 

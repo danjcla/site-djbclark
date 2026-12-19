@@ -13,7 +13,7 @@ Eliminates every false-green bypass and enforces strict stage-gated machine evid
       * LiteLLM PostgreSQL :5433 same-snapshot dump_sha256 + exact selected & all-table row counts.
   - Full declarative NixOS unit coverage (Hermes, LiteLLM, PG, Basic Memory, arXiv, Paper Search,
     Firecrawl, SIPB proxy, Bot Screen/VNC) with LoadState==loaded + User check + /proc/<pid>/environ TZ.
-  - Mandatory post-cutover evidence (never optional CLI bypasses): Paseo provider enabled=true,
+  - Mandatory post-cutover evidence: Paseo provider disabled,
     doctor green/red map, MCP tool counts, Shortwave >= 2 deliveries, Bot Screen, recaptured
     external-state.json v2 diff, and S1 logical-URI boundary/replay receipt.
   - Closed ALLOWED_RETIRED_COMMANDS manifest (no arbitrary --retire-command bypass).
@@ -37,6 +37,10 @@ import subprocess
 import sys
 from pathlib import Path
 from typing import Any
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import hermes_shortwave_bridge as shortwave_bridge  # noqa: E402
+from hermes_external_inventory_evidence import validate_hosts  # noqa: E402
 
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 
@@ -195,7 +199,7 @@ CRON_JOB_CLASSIFICATIONS: dict[str, dict[str, Any]] = {
         "commands": ["shortwave-todos-sync"],
         "delivery_route": "mac_atomic_push_bridge",
         "cadence": "every 30m",
-        "baseline_health": "green",
+        "baseline_health": "baseline_red_drift",
         "vps_enabled": False,
     },
     "ac5b83ee2df8": {
@@ -491,10 +495,12 @@ def classify_cron_run_outcome(job_id: str, exit_code: int, *, transport_error: b
     """Distinguish intentional exit-10/drift baseline alerts from gating transport/interpreter failures."""
     if transport_error or exit_code in (126, 127, 255):
         return "gating_transport_or_interpreter_failure"
-    if exit_code == 0:
-        return "ok"
     spec = CRON_JOB_CLASSIFICATIONS.get(job_id, {})
     bh = spec.get("baseline_health", "green")
+    if job_id in MAC_BRIDGED_CRONS:
+        return "baseline_red_drift_preserved" if exit_code == 2 else "gating_job_failure"
+    if exit_code == 0:
+        return "ok"
     if exit_code == 10 and bh == "baseline_alert_exit_10":
         return "baseline_alert_preserved"
     if bh == "baseline_red_drift":
@@ -630,7 +636,8 @@ def _parse_iso_utc(val: Any) -> dt.datetime | None:
         s = val.strip()
         if s.endswith("Z"):
             s = s[:-1] + "+00:00"
-        return dt.datetime.fromisoformat(s)
+        parsed = dt.datetime.fromisoformat(s)
+        return parsed if parsed.tzinfo is not None else None
     except ValueError:
         return None
 
@@ -755,6 +762,109 @@ def _verify_file_transform(rel: str, bent: dict[str, Any], tent: dict[str, Any],
     return False, f"target file {rel} changed arbitrary bytes without verified before_sha256/after_sha256 transform receipt"
 
 
+def _validated_activation(
+    readiness: Any,
+    pre_release: Any,
+    baseline: dict[str, Any],
+    target: dict[str, Any],
+    expected_target: str,
+    gaps: list[str],
+) -> dt.datetime | None:
+    if not isinstance(readiness, dict) or not isinstance(pre_release, dict):
+        gaps.append("post-cutover parity requires readiness and pre-release target evidence")
+        return None
+    run_id = baseline.get("run_id")
+    for label, item in (("readiness", readiness), ("pre-release target", pre_release)):
+        if (
+            item.get("run_id") != run_id
+            or _short_host(item.get("hostname")) != expected_target
+            or item.get("receipt_sha256") != compute_receipt_sha256(item)
+        ):
+            gaps.append(f"{label} evidence has an invalid seal, host, or run ID")
+            return None
+    before = readiness.get("before")
+    after = readiness.get("after")
+    if (
+        readiness.get("ok") is not True
+        or readiness.get("mode") != "gateway-ready"
+        or pre_release.get("phase") != "pre-release"
+        or not isinstance(before, dict)
+        or not isinstance(after, dict)
+        or before.get("running") is not False
+        or before.get("held") is not True
+        or after.get("held") is not False
+        or after.get("running") is not True
+        or after.get("loop_tick_ready") is not True
+        or any(
+            snapshot.get("platform") != "systemd"
+            or snapshot.get("target") != "hermes-gateway.service"
+            for snapshot in (before, after)
+        )
+    ):
+        gaps.append("readiness evidence must observe the held gateway transition to ready")
+        return None
+    activation = _parse_iso_utc(after.get("captured_at_utc"))
+    held = _parse_iso_utc(before.get("captured_at_utc"))
+    captured_pre = _parse_iso_utc(pre_release.get("collected_at_utc"))
+    captured_post = _parse_iso_utc(target.get("collected_at_utc"))
+    source = _parse_iso_utc(baseline.get("collected_at_utc"))
+    if (
+        activation is None or held is None or captured_pre is None
+        or captured_post is None or source is None
+        or not source < captured_pre
+        or not held <= captured_pre < activation <= captured_post
+    ):
+        gaps.append("readiness evidence must follow the sealed pre-release capture and precede the final target capture")
+        return None
+    return activation
+
+
+def _complete_git_manifest(manifest: Any) -> bool:
+    if not isinstance(manifest, dict):
+        return False
+    if any(not isinstance(manifest.get(key), dict) for key in ("meta_files", "objects", "reflogs", "refs_files")):
+        return False
+    return (
+        {"HEAD", "index", "config"} <= manifest["meta_files"].keys()
+        and bool(manifest["objects"])
+        and bool(manifest["refs_files"] or "packed-refs" in manifest["meta_files"])
+    )
+
+
+def _validate_shortwave_receipts(
+    receipt: Any,
+    root: Path | None,
+    run_id: str,
+    activation: dt.datetime | None,
+    target_capture: dt.datetime | None,
+    gaps: list[str],
+    warnings: list[str],
+) -> None:
+    if root is None or not shortwave_bridge.valid_seal(receipt):
+        gaps.append("post-cutover parity requires a sealed run-bound Shortwave delivery artifact")
+        return
+    captured = _parse_iso_utc(receipt.get("captured_at_utc"))
+    if (
+        activation is None or target_capture is None or captured is None
+        or not activation <= captured <= target_capture
+    ):
+        gaps.append("Shortwave evidence capture must follow verified activation and precede the final target capture")
+        return
+    boundary = receipt.get("cutover_started_at_utc")
+    if _parse_iso_utc(boundary) != activation:
+        gaps.append("Shortwave evidence cutover boundary differs from verified activation")
+        return
+    try:
+        observed = shortwave_bridge.evidence(root, run_id, boundary, receipt["captured_at_utc"])
+    except (OSError, ValueError, TypeError) as exc:
+        gaps.append(f"Shortwave target evidence failed verification: {exc}")
+        return
+    if receipt != observed:
+        gaps.append("Shortwave envelope differs from the exact target receipt set")
+        return
+    warnings.append("Shortwave delivery proved; source collection remains baseline red")
+
+
 def check_parity(
     baseline: dict[str, Any],
     target: dict[str, Any],
@@ -784,6 +894,10 @@ def check_parity(
     require_external_inventory: bool = True,
     cron_receipts: dict[str, Any] | None = None,
     cutover_started_at_utc: str | None = None,
+    activation_evidence: dict[str, Any] | None = None,
+    pre_release_target: dict[str, Any] | None = None,
+    shortwave_receipts: dict[str, Any] | None = None,
+    shortwave_receipt_root: Path | None = None,
 ) -> dict[str, Any]:
     gaps: list[str] = []
     unverifiable: list[str] = []
@@ -792,12 +906,16 @@ def check_parity(
     if not _validate_snapshot(baseline, "baseline", unverifiable) or not _validate_snapshot(target, "target", unverifiable):
         return {"ok": False, "unverifiable": unverifiable, "gaps": gaps, "warnings": warnings}
 
-    # N7: Verify canonical auto-seal on baseline/target snapshots whenever present
+    # Final rollout captures must carry the collector's seal.
     for label_s, snap_s in (("baseline", baseline), ("target", target)):
-        if "receipt_sha256" in snap_s:
+        if stage in ("pre-release", "post-cutover") or "receipt_sha256" in snap_s:
             s_dig = str(snap_s.get("receipt_sha256") or "").strip()
             if not HEX64_RE.match(s_dig) or s_dig != compute_receipt_sha256(snap_s):
                 unverifiable.append(f"{label_s} snapshot receipt_sha256 invalid or tampered")
+    if stage in ("pre-release", "post-cutover") and (
+        baseline.get("phase") != "final-source" or target.get("phase") != stage
+    ):
+        unverifiable.append(f"{stage} parity needs a final-source baseline and a {stage} target capture")
 
     # R2 H1: Refuse vacuous source baselines where ALL optional external surfaces are absent (or required ones missing)!
     surface_present = {
@@ -831,6 +949,12 @@ def check_parity(
         unverifiable.append(f"both baseline and target snapshots MUST include a non-empty run_id (baseline={b_run_id!r}, target={t_run_id!r})")
     elif b_run_id != t_run_id:
         unverifiable.append(f"run_id mismatch: baseline={b_run_id!r} target={t_run_id!r}")
+    activation_ts = None
+    if stage == "post-cutover":
+        activation_ts = _validated_activation(
+            activation_evidence, pre_release_target, baseline, target,
+            (expect_target_host or "vps-hub").lower(), gaps,
+        )
     if enforce_freshness:
         b_ts = _parse_iso_utc(baseline.get("collected_at_utc"))
         t_ts = _parse_iso_utc(target.get("collected_at_utc"))
@@ -951,6 +1075,10 @@ def check_parity(
                 gaps.append("baseline ~/.hermes missing recursive git_internal_manifest (index/objects/reflogs)")
             elif not isinstance(t_im, dict) or not t_im:
                 gaps.append("target ~/.hermes missing recursive git_internal_manifest (index/objects/reflogs)")
+            elif stage in ("pre-release", "post-cutover") and not (
+                _complete_git_manifest(b_im) and _complete_git_manifest(t_im)
+            ):
+                gaps.append("final Git capture must include metadata, object files, refs, and reflog inventory")
             else:
                 for mf_name, b_ent in sorted((b_im.get("meta_files") or {}).items()):
                     t_ent = (t_im.get("meta_files") or {}).get(mf_name)
@@ -1155,17 +1283,18 @@ def check_parity(
                     gaps.append(f"cron_receipts collected_at_utc is stale ({cron_receipts.get('collected_at_utc')}, > {max_age_minutes}m)")
                 if (env_ts - now_ref).total_seconds() > 60:
                     gaps.append(f"cron_receipts collected_at_utc is in the future ({cron_receipts.get('collected_at_utc')})")
+                if stage == "post-cutover" and (t_ts_ref is None or env_ts > t_ts_ref):
+                    gaps.append("cron_receipts must be collected before the final target capture")
 
-            # 2. Require explicit cutover/activation boundary at post-cutover (strictly after baseline, <= envelope & target)
-            raw_cutover = (
-                cutover_started_at_utc
-                or cron_receipts.get("cutover_started_at_utc")
-                or target.get("cutover_started_at_utc")
-            )
-            cutover_ts = _parse_iso_utc(raw_cutover)
-            if stage == "post-cutover" and cutover_ts is None:
-                gaps.append("post-cutover cron receipts REQUIRE explicit cutover_started_at_utc activation boundary")
-            elif cutover_ts is not None:
+            sealed_cutover = cron_receipts.get("cutover_started_at_utc")
+            cutover_ts = _parse_iso_utc(sealed_cutover)
+            if stage == "post-cutover" and (
+                activation_ts is None
+                or cutover_ts != activation_ts
+                or sealed_cutover != cutover_started_at_utc
+            ):
+                gaps.append("cron receipt and CLI cutover boundary must match the verified readiness evidence")
+            if cutover_ts is not None:
                 if b_ts_ref is not None and cutover_ts <= b_ts_ref:
                     gaps.append("cutover_started_at_utc MUST be strictly after pre-release baseline collected_at_utc")
                 if env_ts is not None and env_ts < cutover_ts:
@@ -1174,6 +1303,16 @@ def check_parity(
                     gaps.append("cutover_started_at_utc is after target post-cutover capture collected_at_utc")
 
             rec_map = cron_receipts.get("jobs") if isinstance(cron_receipts.get("jobs"), dict) else {}
+            if stage == "post-cutover":
+                expected_keys = {
+                    f"{jid}@{host}"
+                    for jid, job in b_jobs.items()
+                    if (spec := CRON_JOB_CLASSIFICATIONS.get(jid))
+                    and spec.get("receipt_required") and (job.get("enabled") or spec.get("vps_enabled"))
+                    for host in spec.get("execution_hosts", [])
+                }
+                if not isinstance(cron_receipts.get("jobs"), dict) or set(rec_map) != expected_keys:
+                    gaps.append("cron receipt keys must equal the required job and execution host set")
             for jid, bjob in sorted(b_jobs.items()):
                 spec = CRON_JOB_CLASSIFICATIONS.get(jid)
                 if not spec:
@@ -1182,14 +1321,14 @@ def check_parity(
                     for exp_host in spec.get("execution_hosts", []):
                         # Accept keyed by "jid@host" or nested jobs[jid][host]
                         rec = rec_map.get(f"{jid}@{exp_host}")
-                        if rec is None and isinstance(rec_map.get(jid), dict) and exp_host in rec_map[jid]:
+                        if stage != "post-cutover" and rec is None and isinstance(rec_map.get(jid), dict) and exp_host in rec_map[jid]:
                             rec = rec_map[jid][exp_host]
                         if not isinstance(rec, dict):
                             gaps.append(f"missing typed cron execution receipt for ({jid}, {exp_host})")
                             continue
                         if _short_host(rec.get("host")) != exp_host.lower():
                             gaps.append(f"cron receipt for ({jid}, {exp_host}) host mismatch: got {rec.get('host')!r}")
-                        item_run = str(rec.get("run_id") or rec_run).strip()
+                        item_run = str(rec.get("run_id") or (rec_run if stage != "post-cutover" else "")).strip()
                         if item_run != b_run_id:
                             gaps.append(f"cron receipt for ({jid}, {exp_host}) run_id mismatch: got {item_run!r}")
                         ts_dt = _parse_iso_utc(rec.get("timestamp_utc"))
@@ -1209,6 +1348,8 @@ def check_parity(
                         out_sha = str(rec.get("stdout_sha256") or "").strip()
                         if not HEX64_RE.match(out_sha):
                             gaps.append(f"cron receipt for ({jid}, {exp_host}) missing valid 64-hex stdout_sha256")
+                        if stage == "post-cutover" and not HEX64_RE.fullmatch(str(rec.get("execution_record_sha256") or "")):
+                            gaps.append(f"cron receipt for ({jid}, {exp_host}) is missing its execution record digest")
                         if "exit_code" not in rec or isinstance(rec["exit_code"], bool) or not isinstance(rec["exit_code"], int):
                             gaps.append(f"cron receipt for ({jid}, {exp_host}) missing integer exit_code")
                             continue
@@ -1218,8 +1359,10 @@ def check_parity(
 
     # Mandatory post-cutover Shortwave recurring delivery receipt (repro #6)
     if stage == "post-cutover":
-        if shortwave_deliveries is None or shortwave_deliveries < 2:
-            gaps.append(f"post-cutover parity REQUIRES >= 2 verified Shortwave recurring deliveries (got {shortwave_deliveries!r})")
+        _validate_shortwave_receipts(
+            shortwave_receipts, shortwave_receipt_root, b_run_id,
+            activation_ts, _parse_iso_utc(target.get("collected_at_utc")), gaps, warnings,
+        )
     elif shortwave_deliveries is not None and shortwave_deliveries < 2:
         gaps.append(f"Shortwave recurring bridge requires >= 2 verified deliveries (got {shortwave_deliveries})")
 
@@ -1263,7 +1406,7 @@ def check_parity(
         for u in STAGED_HELD_NIXOS_UNITS:
             ust = t_svcs.get(u) or {}
             act = str(ust.get("active_state") or "").strip().lower()
-            if ust.get("running") is True or (act and act not in ("inactive", "dead", "failed")):
+            if ust.get("running") is not False or act != "inactive":
                 gaps.append(f"held unit {u} MUST be stopped/inactive during stage={stage} (running={ust.get('running')!r}, active_state={act!r})")
     elif stage == "post-cutover":
         for u in POST_CUTOVER_ACTIVE_NIXOS_UNITS:
@@ -1506,6 +1649,25 @@ def check_parity(
                 gaps.append(f"{label} receipt_sha256 missing, invalid 64-hex, or does not match canonical body")
                 return False
             hosts_map = inv.get("hosts")
+            if stage in ("pre-release", "post-cutover"):
+                after = None
+                if require_after_baseline:
+                    after = activation_ts if stage == "post-cutover" else _parse_iso_utc(baseline.get("collected_at_utc"))
+                try:
+                    observed = validate_hosts(
+                        hosts_map, now=now_ext, max_age_minutes=max_age_minutes,
+                        after=after,
+                    )
+                except ValueError as exc:
+                    gaps.append(f"{label} host evidence invalid: {exc}")
+                    return False
+                if _parse_iso_utc(observed) != inv_ts:
+                    gaps.append(f"{label} cannot redate the newest host capture")
+                    return False
+                target_capture = _parse_iso_utc(target.get("collected_at_utc"))
+                if require_after_baseline and (target_capture is None or inv_ts > target_capture):
+                    gaps.append(f"{label} must precede the target snapshot")
+                    return False
             if not isinstance(hosts_map, dict):
                 gaps.append(f"{label} missing hosts mapping")
                 return False
@@ -1568,6 +1730,15 @@ def check_parity(
                 if s1_ts is None:
                     gaps.append("S1 receipt missing or invalid collected_at_utc")
                 else:
+                    target_ts = _parse_iso_utc(target.get("collected_at_utc"))
+                    if activation_ts is None or target_ts is None or not activation_ts <= s1_ts <= target_ts:
+                        gaps.append("S1 receipt must be collected between verified activation and the final target capture")
+                    observed = _parse_iso_utc(s1_boundary_receipt.get("post_activation_event_at_utc"))
+                    if (
+                        activation_ts is None or observed is None or not activation_ts <= observed <= s1_ts
+                        or _parse_iso_utc(s1_boundary_receipt.get("cutover_started_at_utc")) != activation_ts
+                    ):
+                        gaps.append("S1 receipt must prove an ingest from the verified activation window")
                     now_s1 = dt.datetime.now(dt.timezone.utc)
                     if (s1_ts - now_s1).total_seconds() > 60:
                         gaps.append(f"S1 receipt collected_at_utc is in the future ({s1_boundary_receipt.get('collected_at_utc')})")
@@ -1588,9 +1759,20 @@ def check_parity(
                     gaps.append(f"S1 receipt must prove exactly 1 producer=hermes URI (got {s1_boundary_receipt.get('hermes_uri_count')!r})")
                 if s1_boundary_receipt.get("bad_stream_preserved") is not True:
                     gaps.append("S1 receipt must prove failed/truncated stream preserved checkpoint unchanged")
+                baseline_s1 = baseline.get("s1_evidence") or {}
+                drained = baseline_s1.get("hermes_checkpoint_id")
+                before_id = s1_boundary_receipt.get("pre_checkpoint_id")
+                boundary_id = s1_boundary_receipt.get("boundary_id")
                 post_id = s1_boundary_receipt.get("post_checkpoint_id")
-                if not isinstance(post_id, int) or post_id <= s1_min_checkpoint_id:
-                    gaps.append(f"S1 receipt post_checkpoint_id={post_id!r} did not advance past {s1_min_checkpoint_id}")
+                created = s1_boundary_receipt.get("created_events")
+                if (
+                    s1_boundary_receipt.get("schema_version") != 2
+                    or baseline_s1.get("scheduler_loaded") is not False
+                    or any(type(value) is not int for value in (drained, before_id, boundary_id, post_id, created))
+                    or not s1_min_checkpoint_id <= drained == before_id == boundary_id < post_id
+                    or not 1 <= created <= post_id - before_id
+                ):
+                    gaps.append("S1 receipt must prove new events and checkpoint advancement from the drained source boundary")
         elif s1_post_checkpoint_id is not None and s1_post_checkpoint_id <= s1_min_checkpoint_id:
             gaps.append(f"S1 Hermes checkpoint {s1_post_checkpoint_id} did not advance past cutover baseline {s1_min_checkpoint_id}")
 
@@ -1646,6 +1828,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--mcp-test-output", type=Path, default=None)
     parser.add_argument("--doctor-json", type=Path, default=None)
     parser.add_argument("--shortwave-deliveries", type=int, default=None)
+    parser.add_argument("--shortwave-delivery-receipts", dest="shortwave_receipts", type=Path, help="Sealed Shortwave receiver evidence set alongside its target receipts and generations")
     parser.add_argument("--allow-non-nixos-target", action="store_true")
     parser.add_argument("--skip-pg-parity", action="store_true")
     parser.add_argument("--skip-external-parity", action="store_true")
@@ -1657,6 +1840,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--s1-receipt", type=Path, default=None, help="JSON receipt proving S1 legacy URI, replay, advancement, and bad-stream safety")
     parser.add_argument("--cron-receipts", type=Path, default=None, help="JSON typed execution receipts for enabled cron jobs (timestamp_utc, host, exit_code, stdout_sha256, run_id)")
     parser.add_argument("--cutover-started-at-utc", default=None, help="Explicit ISO-8601 UTC activation boundary timestamp for post-cutover cron receipt phase binding")
+    parser.add_argument("--activation-evidence", type=Path, help="Sealed gateway readiness receipt")
+    parser.add_argument("--pre-release-target", type=Path, help="Sealed target capture from pre-release parity")
     parser.add_argument("--allow-absent-source-surface", action="append", default=[], help="Explicitly waive a required source surface")
     parser.add_argument("--skip-external-inventory-check", action="store_true", help="Waive mandatory external-state.json v2 input in offline fixtures")
     args = parser.parse_args(argv)
@@ -1678,6 +1863,8 @@ def main(argv: list[str] | None = None) -> int:
             forbidden.append("--allow-absent-source-surface")
         if args.retire_command:
             forbidden.append("--retire-command")
+        if args.shortwave_deliveries is not None:
+            forbidden.append("--shortwave-deliveries")
         if args.max_age_minutes <= 0 or args.max_age_minutes > 240:
             forbidden.append(f"--max-age-minutes={args.max_age_minutes} (must be 1..240)")
         if args.s1_min_checkpoint_id < 296825:
@@ -1778,6 +1965,20 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps({"ok": False, "unverifiable": [f"cannot read cron-receipts: {exc}"], "gaps": []}))
             return 2
 
+    evidence = {}
+    for label in ("activation_evidence", "pre_release_target", "shortwave_receipts"):
+        path = getattr(args, label)
+        if path is not None:
+            try:
+                if label == "shortwave_receipts":
+                    evidence[label] = shortwave_bridge.read_evidence(path)
+                    evidence["shortwave_receipt_root"] = path.parent
+                else:
+                    evidence[label] = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError) as exc:
+                print(json.dumps({"ok": False, "unverifiable": [f"cannot read {label}: {exc}"], "gaps": []}))
+                return 2
+
     req_surfaces = {"signal_state", "litellm_pg", "basic_memory", "arxiv_papers", "external_skills", "bailian"} - set(args.allow_absent_source_surface)
     try:
         result = check_parity(
@@ -1809,6 +2010,7 @@ def main(argv: list[str] | None = None) -> int:
             require_external_inventory=not args.skip_external_inventory_check,
             cron_receipts=cron_rec,
             cutover_started_at_utc=args.cutover_started_at_utc,
+            **evidence,
         )
     except Exception as exc:
         print(json.dumps({"ok": False, "unverifiable": [f"parity internal error: {type(exc).__name__}: {exc}"], "gaps": []}))
