@@ -1,0 +1,452 @@
+#!/usr/bin/env python3
+"""Read-only Hermes migration baseline snapshot and drift comparator.
+
+Records host identity, deployment revision, Hermes version, SHA-256 digests of non-git
+config and user data, secret key NAMES only (never values), sanitized config structure,
+SQLite state.db integrity/counts, service/launchd states, and xAI OAuth refresher state.
+
+With `--compare FILE`, verifies the live host matches a prior baseline (e.g. to prove
+bigmac was untouched through vps-hub staging/verify). Exit codes: 0 ok, 1 drift, 2 error.
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import hashlib
+import json
+import os
+import re
+import shutil
+import socket
+import sqlite3
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+
+SCHEMA = 1
+ENV_KEY_RE = re.compile(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=")
+SENSITIVE_KEY_WORDS = ("token", "secret", "password", "passwd", "api_key", "apikey", "credential", "cookie", "private_key")
+
+MAC_OUT_OF_SCOPE_GROUPS = {
+    "saner-mcp": [
+        "com.djbclark.saner-mcp-bridge",
+        "com.djbclark.saner-mcp-auth",
+    ],
+    "claude-mcp": [
+        "com.djbclark.claude-mcp-bridge",
+        "com.djbclark.claude-mcp-auth",
+    ],
+}
+
+MAC_LAUNCHD_LABELS = [
+    "com.stayturgid.hermes-gateway",
+    "com.djbclark.hermes-dashboard",
+    "com.djbclark.hermes-mcp-bridge",
+    "com.djbclark.hermes-mcp-auth",
+    "com.djbclark.hermes-memory-journal",
+    "ai.hermes.signal-cli",
+    "com.djbclark.xai-oauth-bridge",
+    "com.djbclark.saner-mcp-bridge",
+    "com.djbclark.saner-mcp-auth",
+    "com.djbclark.claude-mcp-bridge",
+    "com.djbclark.claude-mcp-auth",
+]
+
+NIXOS_SYSTEMD_UNITS = [
+    "hermes-gateway.service",
+    "hermes-dashboard.service",
+    "hermes-mcp-bridge.service",
+    "hermes-mcp-auth.service",
+    "hermes-mcp-funnel.service",
+    "hermes-signal-cli.service",
+    "hermes-xai-oauth-bridge.service",
+    "hermes-xai-oauth-gate.service",
+    "litellm.service",
+    "sipb-llms-proxy.service",
+    "basic-memory-mcp.service",
+    "arxiv-mcp.service",
+    "paper-search-mcp.service",
+    "firecrawl-router-open.service",
+]
+
+USER_DATA_SINGLE_FILES = ("SOUL.md", "cron/jobs.json")
+USER_DATA_DIRS = ("memories", "skills", "hooks", "tools")
+SKIP_NAMES = {".git", "__pycache__", ".DS_Store"}
+
+
+def now_utc() -> str:
+    return dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _run_argv(argv: list[str], timeout_s: float = 15.0) -> subprocess.CompletedProcess[str] | None:
+    try:
+        return subprocess.run(argv, capture_output=True, text=True, timeout=timeout_s, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def parse_env_key_names(env_path: Path) -> list[str]:
+    if not env_path.is_file():
+        return []
+    keys: set[str] = set()
+    with env_path.open("r", encoding="utf-8", errors="replace") as f:
+        for line in f:
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            m = ENV_KEY_RE.match(line)
+            if m:
+                keys.add(m.group(1))
+    return sorted(keys)
+
+
+def _sanitize_auth_node(obj: Any, depth: int = 0) -> Any:
+    """Return structural key names and non-empty presence booleans only — never secret values."""
+    if depth > 4:
+        return "nested"
+    if isinstance(obj, dict):
+        out: dict[str, Any] = {}
+        for k in sorted(obj.keys()):
+            v = obj[k]
+            if isinstance(v, dict):
+                out[k] = _sanitize_auth_node(v, depth + 1)
+            elif isinstance(v, list):
+                out[k] = {"type": "list", "len": len(v)}
+            elif isinstance(v, bool):
+                out[k] = v
+            elif v is None:
+                out[k] = False
+            else:
+                out[k] = bool(str(v).strip())
+        return out
+    return bool(obj)
+
+
+def parse_auth_structure(auth_path: Path) -> dict[str, Any]:
+    if not auth_path.is_file():
+        return {"present": False, "providers": {}}
+    try:
+        raw = json.loads(auth_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {"present": True, "parse_error": True, "providers": {}}
+    if not isinstance(raw, dict):
+        return {"present": True, "parse_error": True, "providers": {}}
+    providers_src = raw.get("providers") if isinstance(raw.get("providers"), dict) else raw
+    return {
+        "present": True,
+        "top_keys": sorted(raw.keys()),
+        "providers": _sanitize_auth_node(providers_src),
+    }
+
+
+def parse_config_summary(config_path: Path) -> dict[str, Any]:
+    """Extract safe structural fields (top-level sections, model/provider/mcp names) without secrets."""
+    if not config_path.is_file():
+        return {"present": False}
+    top_keys: list[str] = []
+    mcp_servers: list[str] = []
+    model_fields: dict[str, str] = {}
+    section = ""
+    in_mcp = False
+    with config_path.open("r", encoding="utf-8", errors="replace") as f:
+        for raw_line in f:
+            line = raw_line.rstrip("\r\n")
+            if not line.strip() or line.lstrip().startswith("#"):
+                continue
+            indent = len(line) - len(line.lstrip(" "))
+            if indent == 0 and ":" in line and not line.startswith("-"):
+                key = line.split(":", 1)[0].strip()
+                if key:
+                    top_keys.append(key)
+                    section = key
+                    in_mcp = key == "mcp_servers"
+            elif in_mcp and indent == 2 and ":" in line and not line.lstrip().startswith("-"):
+                srv = line.strip().split(":", 1)[0].strip()
+                if srv and not any(w in srv.lower() for w in SENSITIVE_KEY_WORDS):
+                    mcp_servers.append(srv)
+            elif section == "model" and indent == 2 and ":" in line:
+                k, v = line.strip().split(":", 1)
+                k_clean = k.strip()
+                v_clean = v.strip().strip("'\"")
+                if k_clean in ("default", "provider", "base_url", "reasoning_effort") and not any(
+                    w in k_clean.lower() for w in SENSITIVE_KEY_WORDS
+                ):
+                    if "@" not in v_clean and "?" not in v_clean:
+                        model_fields[k_clean] = v_clean
+    return {
+        "present": True,
+        "sha256": sha256_file(config_path),
+        "top_keys": sorted(set(top_keys)),
+        "mcp_servers": sorted(set(mcp_servers)),
+        "model": model_fields,
+    }
+
+
+def scan_user_files(hermes_home: Path) -> dict[str, str]:
+    files: dict[str, str] = {}
+    for rel in USER_DATA_SINGLE_FILES:
+        p = hermes_home / rel
+        if p.is_file():
+            files[rel] = sha256_file(p)
+    for dname in USER_DATA_DIRS:
+        root = hermes_home / dname
+        if not root.is_dir():
+            continue
+        for dirpath, dirnames, filenames in os.walk(root):
+            dirnames[:] = sorted(d for d in dirnames if d not in SKIP_NAMES)
+            for fname in sorted(filenames):
+                if fname in SKIP_NAMES or fname.endswith((".pyc", ".lock")):
+                    continue
+                full = Path(dirpath) / fname
+                if full.is_file() and not full.is_symlink():
+                    rel = full.relative_to(hermes_home).as_posix()
+                    files[rel] = sha256_file(full)
+    return files
+
+
+def scan_cron_jobs(hermes_home: Path) -> dict[str, Any]:
+    p = hermes_home / "cron" / "jobs.json"
+    if not p.is_file():
+        return {"present": False, "count": 0, "job_ids": []}
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {"present": True, "parse_error": True}
+    jobs = data.get("jobs") if isinstance(data, dict) else data
+    if not isinstance(jobs, list):
+        return {"present": True, "count": 0, "job_ids": []}
+    ids = sorted(str(j.get("id") or j.get("name") or idx) for idx, j in enumerate(jobs) if isinstance(j, dict))
+    return {"present": True, "count": len(ids), "job_ids": ids, "sha256": sha256_file(p)}
+
+
+def inspect_sqlite(db_path: Path) -> dict[str, Any]:
+    if not db_path.is_file():
+        return {"present": False}
+    try:
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5.0)
+        try:
+            qc = conn.execute("PRAGMA quick_check").fetchone()
+            tables = [
+                r[0]
+                for r in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
+                ).fetchall()
+            ]
+            counts: dict[str, int] = {}
+            for tbl in tables:
+                safe_tbl = tbl.replace('"', '""')
+                counts[tbl] = int(conn.execute(f'SELECT COUNT(*) FROM "{safe_tbl}"').fetchone()[0])
+            return {
+                "present": True,
+                "quick_check": qc[0] if qc else "unknown",
+                "row_counts": counts,
+            }
+        finally:
+            conn.close()
+    except sqlite3.Error as exc:
+        return {"present": True, "error": f"{type(exc).__name__}: {exc}"}
+
+
+def detect_platform(requested: str) -> str:
+    if requested != "auto":
+        return requested
+    return "macos" if sys.platform == "darwin" else "nixos"
+
+
+def inspect_services(platform: str, home: Path) -> tuple[dict[str, Any], dict[str, Any]]:
+    services: dict[str, Any] = {}
+    xai_refresher: dict[str, Any] = {"active": False, "mechanism": None, "pid": None}
+
+    if platform == "macos":
+        uid = os.getuid()
+        plist_dir = home / "Library" / "LaunchAgents"
+        for label in MAC_LAUNCHD_LABELS:
+            proc = _run_argv(["launchctl", "print", f"gui/{uid}/{label}"])
+            plist = plist_dir / f"{label}.plist"
+            entry: dict[str, Any] = {
+                "plist_present": plist.is_file(),
+                "plist_sha256": sha256_file(plist) if plist.is_file() else None,
+                "loaded": False,
+                "running": False,
+                "pid": None,
+            }
+            if proc and proc.returncode == 0:
+                entry["loaded"] = True
+                st = re.search(r"^\s*state\s*=\s*(\S+)", proc.stdout, re.MULTILINE)
+                pm = re.search(r"^\s*pid\s*=\s*(\d+)", proc.stdout, re.MULTILINE)
+                pid = int(pm.group(1)) if pm else 0
+                entry["state"] = st.group(1) if st else "unknown"
+                entry["running"] = entry["state"] == "running" and pid > 0
+                entry["pid"] = pid if entry["running"] else None
+            services[label] = entry
+        xai_entry = services.get("com.djbclark.xai-oauth-bridge", {})
+        if xai_entry.get("running"):
+            xai_refresher = {"active": True, "mechanism": "launchd:com.djbclark.xai-oauth-bridge", "pid": xai_entry.get("pid")}
+    else:
+        for unit in NIXOS_SYSTEMD_UNITS:
+            proc = _run_argv([
+                "systemctl", "show", unit,
+                "--property=LoadState", "--property=ActiveState", "--property=SubState",
+                "--property=MainPID", "--property=NRestarts",
+            ])
+            entry = {"load_state": "unknown", "active_state": "unknown", "running": False, "pid": None}
+            if proc and proc.returncode == 0:
+                kv = dict(line.split("=", 1) for line in proc.stdout.splitlines() if "=" in line)
+                pid = int(kv.get("MainPID", "0") or "0")
+                running = kv.get("ActiveState") == "active" and kv.get("SubState") == "running" and pid > 0
+                entry = {
+                    "load_state": kv.get("LoadState", ""),
+                    "active_state": kv.get("ActiveState", ""),
+                    "sub_state": kv.get("SubState", ""),
+                    "running": running,
+                    "pid": pid if running else None,
+                    "restarts": int(kv.get("NRestarts", "0") or "0"),
+                }
+            services[unit] = entry
+        xai_entry = services.get("hermes-xai-oauth-bridge.service", {})
+        if xai_entry.get("running"):
+            xai_refresher = {"active": True, "mechanism": "systemd:hermes-xai-oauth-bridge.service", "pid": xai_entry.get("pid")}
+
+    # Fallback process check so an unmanaged xai_oauth_bridge.py is never missed.
+    if not xai_refresher["active"]:
+        ps = _run_argv(["ps", "-eo", "pid=,args="])
+        if ps and ps.returncode == 0:
+            for line in ps.stdout.splitlines():
+                if "xai_oauth_bridge.py" in line and "xai-oauth-refresher-owner" not in line:
+                    parts = line.strip().split(None, 1)
+                    if parts and parts[0].isdigit() and int(parts[0]) != os.getpid():
+                        xai_refresher = {"active": True, "mechanism": "process:xai_oauth_bridge.py", "pid": int(parts[0])}
+                        break
+    return services, xai_refresher
+
+
+def detect_deploy_ref(platform: str, repo_dir: Path) -> str | None:
+    if platform == "nixos":
+        proc = _run_argv(["nixos-version", "--configuration-revision"])
+        if proc and proc.returncode == 0 and proc.stdout.strip():
+            return proc.stdout.strip()
+    proc = _run_argv(["git", "-C", str(repo_dir), "rev-parse", "HEAD"])
+    if proc and proc.returncode == 0 and proc.stdout.strip():
+        return proc.stdout.strip()
+    return None
+
+
+def detect_hermes_version(hermes_home: Path) -> dict[str, Any]:
+    out: dict[str, Any] = {"cli": None, "checkout_head": None}
+    cli = shutil.which("hermes") or str(Path.home() / ".local" / "bin" / "hermes")
+    if os.path.isfile(cli) and os.access(cli, os.X_OK):
+        proc = _run_argv([cli, "--version"])
+        if proc and proc.returncode == 0:
+            out["cli"] = proc.stdout.strip().splitlines()[0] if proc.stdout.strip() else None
+    checkout = hermes_home / "hermes-agent"
+    if (checkout / ".git").exists():
+        proc = _run_argv(["git", "-C", str(checkout), "rev-parse", "HEAD"])
+        if proc and proc.returncode == 0:
+            out["checkout_head"] = proc.stdout.strip()
+    return out
+
+
+def collect_baseline(platform: str, hermes_home: Path, repo_dir: Path, home: Path) -> dict[str, Any]:
+    services, xai_refresher = inspect_services(platform, home)
+    return {
+        "schema": SCHEMA,
+        "captured_at_utc": now_utc(),
+        "hostname": socket.gethostname().split(".")[0].lower(),
+        "platform": platform,
+        "hermes_home": str(hermes_home),
+        "deploy_ref": detect_deploy_ref(platform, repo_dir),
+        "hermes_version": detect_hermes_version(hermes_home),
+        "env_keys": parse_env_key_names(hermes_home / ".env"),
+        "auth": parse_auth_structure(hermes_home / "auth.json"),
+        "config": parse_config_summary(hermes_home / "config.yaml"),
+        "cron": scan_cron_jobs(hermes_home),
+        "user_files": scan_user_files(hermes_home),
+        "sqlite": inspect_sqlite(hermes_home / "state.db"),
+        "services": services,
+        "xai_oauth_refresher": xai_refresher,
+    }
+
+
+def compare_baselines(expected: dict[str, Any], current: dict[str, Any], only_groups: list[str] | None = None) -> list[str]:
+    diffs: list[str] = []
+    if only_groups:
+        selected_labels: list[str] = []
+        for g in only_groups:
+            if g in MAC_OUT_OF_SCOPE_GROUPS:
+                selected_labels.extend(MAC_OUT_OF_SCOPE_GROUPS[g])
+            else:
+                selected_labels.append(g)
+        exp_svcs = expected.get("services", {})
+        cur_svcs = current.get("services", {})
+        for name in sorted(set(selected_labels)):
+            e = exp_svcs.get(name, {})
+            c = cur_svcs.get(name, {})
+            for field in ("running", "pid", "plist_sha256"):
+                if e.get(field) != c.get(field):
+                    diffs.append(f"service {name}.{field} changed ({e.get(field)} -> {c.get(field)})")
+        return diffs
+
+    for key in ("hostname", "platform", "deploy_ref", "env_keys", "auth", "user_files"):
+        if expected.get(key) != current.get(key):
+            diffs.append(f"field '{key}' changed")
+    if expected.get("config", {}).get("sha256") != current.get("config", {}).get("sha256"):
+        diffs.append("config.yaml sha256 changed")
+    if expected.get("xai_oauth_refresher", {}).get("active") != current.get("xai_oauth_refresher", {}).get("active"):
+        diffs.append("xai_oauth_refresher.active changed")
+    exp_svcs = expected.get("services", {})
+    cur_svcs = current.get("services", {})
+    for name in sorted(set(exp_svcs) | set(cur_svcs)):
+        e = exp_svcs.get(name, {})
+        c = cur_svcs.get(name, {})
+        for field in ("running", "pid", "plist_sha256"):
+            if e.get(field) != c.get(field):
+                diffs.append(f"service {name}.{field} changed ({e.get(field)} -> {c.get(field)})")
+    return diffs
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Capture or compare read-only Hermes migration baseline")
+    parser.add_argument("--json", action="store_true", help="Emit JSON output (always JSON)")
+    parser.add_argument("--platform", choices=["auto", "nixos", "macos"], default="auto")
+    parser.add_argument("--hermes-home", type=Path, default=Path.home() / ".hermes")
+    parser.add_argument("--repo", type=Path, default=Path(__file__).resolve().parents[1])
+    parser.add_argument("--only", default=None, help="Comma-separated service groups/labels to compare (e.g. saner-mcp,claude-mcp)")
+    parser.add_argument("--compare", type=Path, default=None, help="Compare live state against a saved baseline JSON")
+    args = parser.parse_args(argv)
+
+    platform = detect_platform(args.platform)
+    hermes_home = args.hermes_home.expanduser()
+    current = collect_baseline(platform, hermes_home, args.repo, Path.home())
+
+    if args.compare is None:
+        print(json.dumps(current, indent=2, sort_keys=True))
+        return 0
+
+    try:
+        expected = json.loads(args.compare.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        print(json.dumps({"ok": False, "error": f"could not read baseline {args.compare}: {exc}"}))
+        return 2
+    if not isinstance(expected, dict) or expected.get("schema") != SCHEMA:
+        print(json.dumps({"ok": False, "error": "invalid baseline schema"}))
+        return 2
+
+    only_groups = [x.strip() for x in args.only.split(",") if x.strip()] if args.only else None
+    diffs = compare_baselines(expected, current, only_groups=only_groups)
+    result = {"ok": len(diffs) == 0, "diffs": diffs, "hostname": current["hostname"], "only": only_groups}
+    print(json.dumps(result, indent=2, sort_keys=True))
+    return 0 if not diffs else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

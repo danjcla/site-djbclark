@@ -1,0 +1,171 @@
+#!/usr/bin/env python3
+"""Read-only Hermes drain check for .ade/rollout.toml.
+
+Exit codes:
+  0: idle (no active Hermes locks, pending restart requests, active CLI turns, or
+     in-flight SQLite sessions/queue items)
+  1: active work detected (hold)
+  2: unverifiable (e.g., unreadable state.db while Hermes is present; hold)
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sqlite3
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+
+ACTIVE_STATUSES = ("running", "in_progress", "pending", "queued", "streaming")
+
+
+def _pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def check_locks(hermes_home: Path) -> list[str]:
+    blockers: list[str] = []
+    ch_lock = hermes_home / "state" / "change-hermes.lock"
+    if ch_lock.exists():
+        owner_file = ch_lock / "owner.json"
+        if owner_file.is_file():
+            try:
+                owner = json.loads(owner_file.read_text(encoding="utf-8"))
+                pid = int(owner.get("pid", 0))
+                if _pid_alive(pid):
+                    blockers.append(f"change-hermes.lock held by live pid {pid}")
+            except (OSError, ValueError):
+                blockers.append("change-hermes.lock present with unreadable owner.json")
+        else:
+            blockers.append("change-hermes.lock present")
+
+    restart_req = hermes_home / "state" / "gateway_restart_request.json"
+    if restart_req.is_file():
+        blockers.append("pending gateway_restart_request.json present")
+
+    return blockers
+
+
+def check_sqlite_active(db_path: Path, recent_write_s: int) -> tuple[list[str], str | None]:
+    if not db_path.exists():
+        return [], None
+    try:
+        mtime_age = time.time() - db_path.stat().st_mtime
+    except OSError as exc:
+        return [], f"cannot stat state.db: {exc}"
+    blockers: list[str] = []
+    if recent_write_s > 0 and mtime_age < recent_write_s:
+        blockers.append(f"state.db modified {round(mtime_age, 1)}s ago (< {recent_write_s}s quiet window)")
+
+    try:
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5.0)
+        try:
+            tables = [
+                r[0]
+                for r in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+                ).fetchall()
+            ]
+            placeholders = ",".join("?" for _ in ACTIVE_STATUSES)
+            for tbl in tables:
+                safe_tbl = tbl.replace('"', '""')
+                cols = [r[1] for r in conn.execute(f'PRAGMA table_info("{safe_tbl}")').fetchall()]
+                if "status" in cols:
+                    cnt = int(
+                        conn.execute(
+                            f'SELECT COUNT(*) FROM "{safe_tbl}" WHERE LOWER(CAST(status AS TEXT)) IN ({placeholders})',
+                            ACTIVE_STATUSES,
+                        ).fetchone()[0]
+                    )
+                    if cnt > 0:
+                        blockers.append(f"table {tbl} has {cnt} active/queued row(s)")
+        finally:
+            conn.close()
+    except sqlite3.Error as exc:
+        return [], f"state.db unreadable: {type(exc).__name__}: {exc}"
+    return blockers, None
+
+
+def check_active_cli_processes() -> tuple[list[str], str | None]:
+    try:
+        proc = subprocess.run(["ps", "-eo", "pid=,args="], capture_output=True, text=True, timeout=10, check=False)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return [], f"ps failed: {exc}"
+    if proc.returncode != 0:
+        return [], f"ps exited {proc.returncode}"
+
+    me = os.getpid()
+    blockers: list[str] = []
+    ignore_substrings = (
+        "hermes-migrate-",
+        "hermes-wait-ready",
+        "hermes gateway",
+        "hermes dashboard",
+        "hermes mcp",
+        "hermes_mcp_plus.py",
+        "xai_oauth_bridge.py",
+        "watchdogd.py",
+    )
+    for line in proc.stdout.splitlines():
+        parts = line.strip().split(None, 1)
+        if len(parts) != 2 or not parts[0].isdigit():
+            continue
+        pid = int(parts[0])
+        if pid == me:
+            continue
+        cmd = parts[1]
+        if any(tok in cmd for tok in ignore_substrings):
+            continue
+        # Match interactive or subagent hermes invocations (e.g. `hermes chat`, `hermes run`, `hermes send`).
+        tokens = cmd.split()
+        exe = os.path.basename(tokens[0]) if tokens else ""
+        if exe == "hermes" or (len(tokens) > 1 and os.path.basename(tokens[1]) == "hermes"):
+            blockers.append(f"active hermes CLI process pid {pid}")
+    return blockers, None
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Read-only Hermes drain check")
+    parser.add_argument("--hermes-home", type=Path, default=Path.home() / ".hermes")
+    parser.add_argument("--recent-write-s", type=int, default=60, help="Treat state.db writes newer than N seconds as active")
+    parser.add_argument("--skip-process-check", action="store_true", help="Skip live ps scan (for offline fixture tests)")
+    args = parser.parse_args(argv)
+
+    hermes_home = args.hermes_home.expanduser()
+    if not hermes_home.is_dir():
+        print(json.dumps({"ok": True, "idle": True, "note": "hermes_home absent", "blockers": []}))
+        return 0
+
+    blockers = check_locks(hermes_home)
+    db_blockers, db_err = check_sqlite_active(hermes_home / "state.db", args.recent_write_s)
+    if db_err:
+        print(json.dumps({"ok": False, "unverifiable": True, "error": db_err, "blockers": blockers}))
+        return 2
+    blockers.extend(db_blockers)
+
+    if not args.skip_process_check:
+        ps_blockers, ps_err = check_active_cli_processes()
+        if ps_err:
+            print(json.dumps({"ok": False, "unverifiable": True, "error": ps_err, "blockers": blockers}))
+            return 2
+        blockers.extend(ps_blockers)
+
+    result: dict[str, Any] = {"ok": len(blockers) == 0, "idle": len(blockers) == 0, "blockers": blockers}
+    print(json.dumps(result, indent=2, sort_keys=True))
+    return 0 if not blockers else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

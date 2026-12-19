@@ -1,0 +1,225 @@
+#!/usr/bin/env python3
+"""Read-only endpoint verification helper for Hermes migration (.ade/rollout.toml).
+
+Verifies the fixed vps-hub target contract (migration lead 18069c53):
+  1. Hermes MCP Funnel route (https://vps-hub.greyhound-sidemirror.ts.net:8443/hermes-mcp/mcp):
+     - unauthenticated POST must be refused with HTTP 401 (auth gate enforced)
+     - authenticated JSON-RPC `initialize` + `tools/list` with Bearer HERMES_MCP_TOKEN
+       must succeed (HTTP 200, valid JSON-RPC result; never prints the token).
+  2. Hermes dashboard (http://100.82.208.87:9119): tailnet-only listener responds.
+  3. `bin/change-hermes`: resolves Hermes host target (`--expect-host`, default vps-hub).
+
+Never prints or logs any bearer token or credential. Exit 0 pass, 1 fail, 2 unverifiable.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+
+DEFAULT_MCP_URL = "https://vps-hub.greyhound-sidemirror.ts.net:8443/hermes-mcp/mcp"
+DEFAULT_DASHBOARD_URL = "http://100.82.208.87:9119/api/status"
+
+
+def _http_request(
+    url: str,
+    method: str = "GET",
+    headers: dict[str, str] | None = None,
+    body: bytes | None = None,
+    timeout_s: float = 15.0,
+) -> tuple[int | None, bytes, str | None]:
+    req = urllib.request.Request(url, data=body, headers=headers or {}, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            return resp.status, resp.read(262144), None
+    except urllib.error.HTTPError as exc:
+        data = b""
+        try:
+            data = exc.read(65536)
+        except Exception:
+            pass
+        return exc.code, data, None
+    except Exception as exc:
+        return None, b"", f"{type(exc).__name__}: {exc}"
+
+
+def _parse_mcp_json_body(raw: bytes) -> dict[str, Any] | None:
+    text = raw.decode("utf-8", errors="replace").strip()
+    if not text:
+        return None
+    if text.startswith("{"):
+        try:
+            obj = json.loads(text)
+            return obj if isinstance(obj, dict) else None
+        except ValueError:
+            return None
+    # Streamable HTTP may wrap JSON-RPC in SSE `data: {...}` lines.
+    for line in text.splitlines():
+        if line.startswith("data:"):
+            candidate = line[5:].strip()
+            if candidate.startswith("{"):
+                try:
+                    obj = json.loads(candidate)
+                    if isinstance(obj, dict):
+                        return obj
+                except ValueError:
+                    continue
+    return None
+
+
+def check_mcp_endpoint(url: str, bearer: str | None, timeout_s: float = 15.0) -> dict[str, Any]:
+    init_payload = json.dumps({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2024-11-05",
+            "capabilities": {},
+            "clientInfo": {"name": "hermes-migrate-endpoints", "version": "1.0"},
+        },
+    }).encode("utf-8")
+    base_headers = {
+        "Content-Type": "application/json",
+        "Accept": "application/json, text/event-stream",
+    }
+
+    unauth_code, _, unauth_err = _http_request(url, "POST", base_headers, init_payload, timeout_s)
+    unauth_ok = unauth_code in (401, 403)
+
+    if not bearer:
+        return {
+            "ok": False,
+            "unverifiable": True,
+            "url": url,
+            "unauth_status": unauth_code,
+            "unauth_ok": unauth_ok,
+            "error": "HERMES_MCP_TOKEN not present in environment (run via sudo-secretspec)",
+        }
+
+    auth_headers = {**base_headers, "Authorization": f"Bearer {bearer}"}
+    init_code, init_body, init_err = _http_request(url, "POST", auth_headers, init_payload, timeout_s)
+    init_obj = _parse_mcp_json_body(init_body) if init_code == 200 else None
+    init_ok = init_code == 200 and isinstance(init_obj, dict) and "result" in init_obj
+
+    tools_payload = json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}).encode("utf-8")
+    tools_code, tools_body, tools_err = _http_request(url, "POST", auth_headers, tools_payload, timeout_s)
+    tools_obj = _parse_mcp_json_body(tools_body) if tools_code == 200 else None
+    tools_list = (
+        tools_obj.get("result", {}).get("tools")
+        if isinstance(tools_obj, dict) and isinstance(tools_obj.get("result"), dict)
+        else None
+    )
+    tools_ok = tools_code == 200 and isinstance(tools_list, list) and len(tools_list) > 0
+
+    return {
+        "ok": bool(unauth_ok and init_ok and tools_ok),
+        "url": url,
+        "unauth_status": unauth_code,
+        "unauth_ok": unauth_ok,
+        "unauth_error": unauth_err,
+        "init_status": init_code,
+        "init_ok": init_ok,
+        "init_error": init_err,
+        "tools_status": tools_code,
+        "tools_count": len(tools_list) if isinstance(tools_list, list) else 0,
+        "tools_ok": tools_ok,
+        "tools_error": tools_err,
+    }
+
+
+def check_dashboard_endpoint(url: str, timeout_s: float = 10.0) -> dict[str, Any]:
+    code, _, err = _http_request(url, "GET", {}, None, timeout_s)
+    # 200 (status JSON) or 401 (basic-auth protected dashboard) both prove the tailnet listener answers.
+    return {
+        "ok": code in (200, 401),
+        "url": url,
+        "status": code,
+        "error": err,
+    }
+
+
+def check_change_hermes_target(repo_dir: Path, expect_host: str, skip_host_match: bool) -> dict[str, Any]:
+    script = repo_dir / "bin" / "change-hermes"
+    if not script.is_file():
+        return {"ok": False, "error": f"missing {script}"}
+    inv = repo_dir / "inventory" / "group_vars" / "all.yml"
+    configured = os.environ.get("HERMES_HOST", "").strip().lower()
+    if not configured and inv.is_file():
+        for line in inv.read_text(encoding="utf-8", errors="replace").splitlines():
+            if line.strip().startswith("site_hermes_host:"):
+                configured = line.split(":", 1)[1].strip().strip("'\"").lower()
+                break
+    ok = True if skip_host_match else (configured == expect_host.lower())
+    return {
+        "ok": ok,
+        "configured_host": configured or None,
+        "expected_host": expect_host.lower(),
+        "skipped_host_match": skip_host_match,
+    }
+
+
+def _reexec_with_secretspec(argv: list[str]) -> int | None:
+    if os.environ.get("HERMES_MCP_TOKEN", "").strip():
+        return None
+    if os.environ.get("HERMES_ENDPOINTS_NO_SECRETSPEC") == "1":
+        return None
+    broker = shutil.which("sudo-secretspec")
+    if not broker:
+        return None
+    env = dict(os.environ, HERMES_ENDPOINTS_NO_SECRETSPEC="1")
+    proc = subprocess.run(
+        [broker, "run", "--reason", "hermes-migrate-endpoints", "--", sys.executable, __file__, *argv],
+        env=env,
+        check=False,
+    )
+    return proc.returncode
+
+
+def main(argv: list[str] | None = None) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    parser = argparse.ArgumentParser(description="Verify Hermes target endpoints on vps-hub (read-only)")
+    parser.add_argument("--mcp-url", default=DEFAULT_MCP_URL)
+    parser.add_argument("--dashboard-url", default=DEFAULT_DASHBOARD_URL)
+    parser.add_argument("--expect-host", default="vps-hub")
+    parser.add_argument(
+        "--skip-host-match",
+        action="store_true",
+        help="Do not require inventory site_hermes_host to match --expect-host yet (staging before flip)",
+    )
+    parser.add_argument("--repo", type=Path, default=Path(__file__).resolve().parents[1])
+    parser.add_argument("--timeout-s", type=float, default=15.0)
+    args = parser.parse_args(raw_argv)
+
+    reexec_rc = _reexec_with_secretspec(raw_argv)
+    if reexec_rc is not None:
+        return reexec_rc
+
+    bearer = os.environ.get("HERMES_MCP_TOKEN", "").strip() or None
+    mcp = check_mcp_endpoint(args.mcp_url, bearer, args.timeout_s)
+    dash = check_dashboard_endpoint(args.dashboard_url, args.timeout_s)
+    ch = check_change_hermes_target(args.repo, args.expect_host, args.skip_host_match)
+
+    unverifiable = bool(mcp.get("unverifiable"))
+    ok = bool(mcp["ok"] and dash["ok"] and ch["ok"])
+    report = {
+        "ok": ok,
+        "mcp": mcp,
+        "dashboard": dash,
+        "change_hermes": ch,
+    }
+    print(json.dumps(report, indent=2, sort_keys=True))
+    if unverifiable:
+        return 2
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

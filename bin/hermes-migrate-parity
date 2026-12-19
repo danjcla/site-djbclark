@@ -1,0 +1,212 @@
+#!/usr/bin/env python3
+"""Read-only Hermes migration parity check (vps-hub vs bigmac baseline).
+
+Compares the target host's Hermes baseline (captured live or supplied via `--target`)
+against the saved source baseline JSON (`--baseline`). Never reads or prints secret values.
+
+Exit codes:
+  0: full parity
+  1: one or more parity gaps detected (on_fail = rollback)
+  2: unverifiable input or live capture failure (hold)
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+
+SCHEMA = 1
+MANIFEST_KEY_RE = re.compile(r"^\s*([A-Z][A-Z0-9_]*)\s*=\s*\{")
+
+
+def parse_secretspec_manifest_keys(path: Path | None) -> set[str]:
+    if path is None or not path.is_file():
+        return set()
+    keys: set[str] = set()
+    with path.open("r", encoding="utf-8", errors="replace") as f:
+        for line in f:
+            m = MANIFEST_KEY_RE.match(line)
+            if m:
+                keys.add(m.group(1))
+    return keys
+
+
+ENV_KEY_ALIASES = {
+    "HERMES_CLINE_API_KEY": "CLINE_API_KEY",
+}
+
+
+def check_parity(
+    baseline: dict[str, Any],
+    target: dict[str, Any],
+    manifest_keys: set[str],
+    ignore_env_keys: set[str],
+    allow_mac_only_mcp: set[str],
+    allow_home_remap: bool,
+) -> dict[str, Any]:
+    gaps: list[str] = []
+    warnings: list[str] = []
+
+    # 1. Secret key NAMES parity (.env + SecretSpec manifest coverage + documented aliases)
+    base_env = set(baseline.get("env_keys", [])) - ignore_env_keys
+    tgt_env = set(target.get("env_keys", [])) | manifest_keys
+    missing_env = sorted(
+        k for k in base_env if k not in tgt_env and ENV_KEY_ALIASES.get(k) not in tgt_env
+    )
+    if missing_env:
+        gaps.append(f"missing .env / SecretSpec keys on target: {', '.join(missing_env)}")
+
+    # 2. Auth provider structural parity (names and credential presence flags, never values)
+    base_providers = baseline.get("auth", {}).get("providers", {})
+    tgt_providers = target.get("auth", {}).get("providers", {})
+    if isinstance(base_providers, dict) and isinstance(tgt_providers, dict):
+        for prov, bval in sorted(base_providers.items()):
+            if prov not in tgt_providers:
+                gaps.append(f"missing auth provider on target: {prov}")
+                continue
+            tval = tgt_providers[prov]
+            if isinstance(bval, dict) and isinstance(tval, dict):
+                missing_fields = sorted(k for k, v in bval.items() if v and not tval.get(k))
+                if missing_fields:
+                    gaps.append(f"auth provider {prov} missing fields on target: {', '.join(missing_fields)}")
+
+    # 3. Config structure parity (model default/provider and MCP server names)
+    base_cfg = baseline.get("config", {})
+    tgt_cfg = target.get("config", {})
+    if not tgt_cfg.get("present"):
+        gaps.append("target config.yaml missing")
+    else:
+        for field in ("default", "provider"):
+            bv = base_cfg.get("model", {}).get(field)
+            tv = tgt_cfg.get("model", {}).get(field)
+            if bv and bv != tv:
+                gaps.append(f"config.yaml model.{field} mismatch: baseline={bv} target={tv}")
+        base_mcp = set(base_cfg.get("mcp_servers", [])) - allow_mac_only_mcp
+        tgt_mcp = set(tgt_cfg.get("mcp_servers", []))
+        missing_mcp = sorted(base_mcp - tgt_mcp)
+        if missing_mcp:
+            gaps.append(f"config.yaml missing mcp_servers on target: {', '.join(missing_mcp)}")
+
+    # 4. User data files (SOUL.md, memories/*, skills/*, hooks/*, tools/*, cron/jobs.json)
+    base_files = baseline.get("user_files", {})
+    tgt_files = target.get("user_files", {})
+    for rel, bhash in sorted(base_files.items()):
+        if rel == "cron/jobs.json" and allow_home_remap:
+            if rel not in tgt_files:
+                gaps.append("missing cron/jobs.json on target")
+            continue
+        thash = tgt_files.get(rel)
+        if thash is None:
+            gaps.append(f"missing user file on target: {rel}")
+        elif thash != bhash:
+            gaps.append(f"hash mismatch on user file: {rel}")
+
+    # 5. Cron job IDs continuity
+    base_jobs = set(baseline.get("cron", {}).get("job_ids", []))
+    tgt_jobs = set(target.get("cron", {}).get("job_ids", []))
+    missing_jobs = sorted(base_jobs - tgt_jobs)
+    if missing_jobs:
+        gaps.append(f"missing cron job ids on target: {', '.join(missing_jobs)}")
+
+    # 6. SQLite state.db integrity and subset/continuity row counts
+    base_db = baseline.get("sqlite", {})
+    tgt_db = target.get("sqlite", {})
+    if base_db.get("present"):
+        if not tgt_db.get("present"):
+            gaps.append("target state.db missing")
+        elif tgt_db.get("quick_check") != "ok":
+            gaps.append(f"target state.db quick_check={tgt_db.get('quick_check')}")
+        else:
+            bcounts = base_db.get("row_counts", {})
+            tcounts = tgt_db.get("row_counts", {})
+            for tbl, bcnt in sorted(bcounts.items()):
+                tcnt = tcounts.get(tbl, -1)
+                if tcnt < bcnt:
+                    gaps.append(f"state.db table {tbl} lost rows: baseline={bcnt} target={tcnt}")
+
+    return {
+        "ok": len(gaps) == 0,
+        "baseline_host": baseline.get("hostname"),
+        "target_host": target.get("hostname"),
+        "gaps": gaps,
+        "warnings": warnings,
+        "checked": {
+            "env_keys": len(base_env),
+            "auth_providers": len(base_providers) if isinstance(base_providers, dict) else 0,
+            "user_files": len(base_files),
+            "cron_jobs": len(base_jobs),
+            "sqlite_tables": len(base_db.get("row_counts", {})),
+        },
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Verify Hermes migration parity against a saved baseline")
+    parser.add_argument("--baseline", type=Path, required=True, help="Path to source (bigmac) baseline JSON")
+    parser.add_argument("--target", type=Path, default=None, help="Optional target baseline JSON (default: capture live)")
+    parser.add_argument(
+        "--secretspec-manifest",
+        type=Path,
+        default=Path(__file__).resolve().parents[1] / "nixos" / "vps-hub" / "secretspec-manifest.toml",
+    )
+    parser.add_argument("--ignore-env-key", action="append", default=[])
+    parser.add_argument("--allow-mac-only-mcp", action="append", default=[])
+    parser.add_argument(
+        "--allow-home-remap",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Allow /Users -> /home remap in cron/jobs.json (still checks job ID parity)",
+    )
+    args = parser.parse_args(argv)
+
+    try:
+        baseline = json.loads(args.baseline.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        print(json.dumps({"ok": False, "error": f"could not read --baseline: {exc}"}))
+        return 2
+    if not isinstance(baseline, dict) or baseline.get("schema") != SCHEMA:
+        print(json.dumps({"ok": False, "error": "invalid --baseline schema"}))
+        return 2
+
+    if args.target is not None:
+        try:
+            target = json.loads(args.target.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            print(json.dumps({"ok": False, "error": f"could not read --target: {exc}"}))
+            return 2
+    else:
+        helper = Path(__file__).resolve().parent / "hermes-migrate-baseline"
+        proc = subprocess.run([sys.executable, str(helper), "--json"], capture_output=True, text=True, timeout=60, check=False)
+        if proc.returncode != 0:
+            print(json.dumps({"ok": False, "error": f"live baseline capture failed (rc={proc.returncode})"}))
+            return 2
+        try:
+            target = json.loads(proc.stdout)
+        except ValueError as exc:
+            print(json.dumps({"ok": False, "error": f"invalid live baseline JSON: {exc}"}))
+            return 2
+
+    if not isinstance(target, dict) or target.get("schema") != SCHEMA:
+        print(json.dumps({"ok": False, "error": "invalid target baseline schema"}))
+        return 2
+
+    manifest_keys = parse_secretspec_manifest_keys(args.secretspec_manifest)
+    report = check_parity(
+        baseline,
+        target,
+        manifest_keys,
+        set(args.ignore_env_key),
+        set(args.allow_mac_only_mcp),
+        args.allow_home_remap,
+    )
+    print(json.dumps(report, indent=2, sort_keys=True))
+    return 0 if report["ok"] else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

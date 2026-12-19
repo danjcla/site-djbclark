@@ -1,0 +1,189 @@
+#!/usr/bin/env python3
+"""Read-only Mac LiteLLM -> vps-hub xAI OAuth tailnet gate verification helper.
+
+Verifies (migration lead 18069c53 + djbclark-ade rollout hook `litellm-gate`):
+  1. Local Mac xai-oauth-bridge refresher is NOT running (zero Mac refresher).
+  2. Mac LiteLLM config routes `grok-sub` to the authenticated vps-hub tailnet gate
+     (`http://100.82.208.87:14012/v1`) and NOT local `127.0.0.1:14011`.
+  3. Unauthenticated request to the vps-hub tailnet gate is refused (HTTP 401/403).
+  4. Authenticated request with Bearer `XAI_OAUTH_BRIDGE_TOKEN` succeeds (HTTP 200;
+     token injected via env or sudo-secretspec, never printed).
+  5. Optional two-host `xai-oauth-refresher-owner --expect vps-hub` check when baselines
+     or `--ssh-vps` are supplied.
+
+Exit codes: 0 pass, 1 fail, 2 unverifiable.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+
+DEFAULT_GATE_URL = "http://100.82.208.87:14012/v1"
+DEFAULT_LITELLM_CONFIG = Path.home() / ".config" / "litellm" / "config.yaml"
+
+
+def _http_get(url: str, headers: dict[str, str], timeout_s: float = 15.0) -> tuple[int | None, str | None]:
+    req = urllib.request.Request(url, headers=headers, method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            resp.read(4096)
+            return resp.status, None
+    except urllib.error.HTTPError as exc:
+        return exc.code, None
+    except Exception as exc:
+        return None, f"{type(exc).__name__}: {exc}"
+
+
+def check_local_mac_refresher_stopped() -> dict[str, Any]:
+    running = False
+    mechanism = None
+    if sys.platform == "darwin":
+        uid = os.getuid()
+        try:
+            proc = subprocess.run(
+                ["launchctl", "print", f"gui/{uid}/com.djbclark.xai-oauth-bridge"],
+                capture_output=True, text=True, timeout=10, check=False,
+            )
+            if proc.returncode == 0 and re.search(r"^\s*state\s*=\s*running\b", proc.stdout, re.MULTILINE):
+                running = True
+                mechanism = "launchd:com.djbclark.xai-oauth-bridge"
+        except (OSError, subprocess.SubprocessError):
+            pass
+    if not running:
+        try:
+            ps = subprocess.run(["ps", "-eo", "pid=,args="], capture_output=True, text=True, timeout=10, check=False)
+            for line in ps.stdout.splitlines():
+                if "xai_oauth_bridge.py" in line and "litellm-gate-check" not in line:
+                    parts = line.strip().split(None, 1)
+                    if parts and parts[0].isdigit() and int(parts[0]) != os.getpid():
+                        running = True
+                        mechanism = f"process:{parts[0]}"
+                        break
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return {"ok": not running, "local_refresher_running": running, "mechanism": mechanism}
+
+
+def check_litellm_config(config_path: Path, expected_gate_url: str) -> dict[str, Any]:
+    if not config_path.is_file():
+        return {"ok": False, "unverifiable": True, "path": str(config_path), "error": "LiteLLM config not found"}
+    text = config_path.read_text(encoding="utf-8", errors="replace")
+    norm_gate = expected_gate_url.rstrip("/")
+    points_to_gate = norm_gate in text
+    points_to_local_bridge = "127.0.0.1:14011" in text or "localhost:14011" in text
+    return {
+        "ok": bool(points_to_gate and not points_to_local_bridge),
+        "path": str(config_path),
+        "points_to_gate": points_to_gate,
+        "points_to_local_14011": points_to_local_bridge,
+    }
+
+
+def check_gate_auth(gate_url: str, token: str | None, timeout_s: float = 15.0) -> dict[str, Any]:
+    models_url = f"{gate_url.rstrip('/')}/models"
+    unauth_code, unauth_err = _http_get(models_url, {}, timeout_s)
+    unauth_refused = unauth_code in (401, 403)
+    if not token:
+        return {
+            "ok": False,
+            "unverifiable": True,
+            "url": models_url,
+            "unauth_status": unauth_code,
+            "unauth_refused": unauth_refused,
+            "error": "XAI_OAUTH_BRIDGE_TOKEN not present in environment (run via sudo-secretspec)",
+        }
+    auth_code, auth_err = _http_get(models_url, {"Authorization": f"Bearer {token}"}, timeout_s)
+    auth_ok = auth_code == 200
+    return {
+        "ok": bool(unauth_refused and auth_ok),
+        "url": models_url,
+        "unauth_status": unauth_code,
+        "unauth_refused": unauth_refused,
+        "unauth_error": unauth_err,
+        "auth_status": auth_code,
+        "auth_ok": auth_ok,
+        "auth_error": auth_err,
+    }
+
+
+def _reexec_with_secretspec(argv: list[str]) -> int | None:
+    if os.environ.get("XAI_OAUTH_BRIDGE_TOKEN", "").strip():
+        return None
+    if os.environ.get("LITELLM_GATE_CHECK_NO_SECRETSPEC") == "1":
+        return None
+    broker = shutil.which("sudo-secretspec")
+    if not broker:
+        return None
+    env = dict(os.environ, LITELLM_GATE_CHECK_NO_SECRETSPEC="1")
+    proc = subprocess.run(
+        [broker, "run", "--reason", "litellm-gate-check", "--", sys.executable, __file__, *argv],
+        env=env,
+        check=False,
+    )
+    return proc.returncode
+
+
+def main(argv: list[str] | None = None) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    parser = argparse.ArgumentParser(description="Verify Mac LiteLLM routes xAI OAuth through vps-hub authenticated gate")
+    parser.add_argument("--gate-url", default=DEFAULT_GATE_URL)
+    parser.add_argument("--litellm-config", type=Path, default=DEFAULT_LITELLM_CONFIG)
+    parser.add_argument("--skip-local-process-check", action="store_true")
+    parser.add_argument("--bigmac-baseline", type=Path, default=None)
+    parser.add_argument("--vps-hub-baseline", type=Path, default=None)
+    parser.add_argument("--timeout-s", type=float, default=15.0)
+    args = parser.parse_args(raw_argv)
+
+    reexec_rc = _reexec_with_secretspec(raw_argv)
+    if reexec_rc is not None:
+        return reexec_rc
+
+    local_chk = {"ok": True, "skipped": True} if args.skip_local_process_check else check_local_mac_refresher_stopped()
+    cfg_chk = check_litellm_config(args.litellm_config.expanduser(), args.gate_url)
+    token = os.environ.get("XAI_OAUTH_BRIDGE_TOKEN", "").strip() or None
+    gate_chk = check_gate_auth(args.gate_url, token, args.timeout_s)
+
+    owner_chk: dict[str, Any] = {"ok": True, "skipped": True}
+    if args.bigmac_baseline and args.vps_hub_baseline:
+        owner_bin = Path(__file__).resolve().parent / "xai-oauth-refresher-owner"
+        proc = subprocess.run(
+            [
+                sys.executable, str(owner_bin),
+                "--bigmac-baseline", str(args.bigmac_baseline),
+                "--vps-hub-baseline", str(args.vps_hub_baseline),
+                "--expect", "vps-hub",
+            ],
+            capture_output=True, text=True, timeout=20, check=False,
+        )
+        try:
+            owner_chk = json.loads(proc.stdout)
+        except ValueError:
+            owner_chk = {"ok": False, "unverifiable": True, "error": f"bad owner output (rc={proc.returncode})"}
+
+    unverifiable = bool(cfg_chk.get("unverifiable") or gate_chk.get("unverifiable") or owner_chk.get("unverifiable"))
+    ok = bool(local_chk["ok"] and cfg_chk["ok"] and gate_chk["ok"] and owner_chk["ok"])
+    report = {
+        "ok": ok,
+        "local_refresher": local_chk,
+        "litellm_config": cfg_chk,
+        "tailnet_gate": gate_chk,
+        "refresher_owner": owner_chk,
+    }
+    print(json.dumps(report, indent=2, sort_keys=True))
+    if unverifiable:
+        return 2
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
