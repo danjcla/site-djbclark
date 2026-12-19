@@ -111,9 +111,12 @@ unset bg_p bg_d bg_ifs bg_ifs_set
 # When the holder is gone and `done` never ran (for example a SIGKILLed wait process group, or a watcher killed mid-run), the sweep
 # retires the record silently as `abandoned` instead of announcing an expiry for work that never ran. The run watcher detaches
 # into its own session and process group (`setsid` on Linux, `perl -MPOSIX` on macOS, falling back to a plain background child)
-# so a caller's process-group reap after a short run does not kill it before it writes `done` and `history.tsv`; it polls every
-# 1 s during the first minute before falling back to BG_WATCH_POLL (default 30 s) and traps TERM/HUP/INT to flush `done` and
-# history if the watched pid is already gone. The run record is also
+# so a caller's process-group reap after a short run does not kill it before it writes `done` and `history.tsv`; it starts with
+# BASH_ENV/ENV unset and `--norc --noprofile`, closes caller fds > 2, polls every 1 s during the first minute before falling back
+# to BG_WATCH_POLL (default 30 s), and traps TERM/HUP/INT to flush `done` and history if the watched pid is already gone.
+# Internal protocol: `--_bg-watch v1 ...` is versioned and must remain compatible across atomic `mv -f` upgrades (unknown version
+# exits 2); rolling back to an older bgrun without `--_bg-watch` hits `case "$1" in --*) exit 2` before load gate/slots/exec
+# and never runs it as a user command. The run record is also
 # registered only once the run has STARTED: bg touches a private marker file ($HOME/.local/state/bg/run-started.PID.T) just
 # before the exec, the watcher waits for it, and if bg is gone first the watcher registers nothing and logs no history line.
 # BG_NO_DEADLINE=1 opts out;
@@ -295,6 +298,32 @@ bg_dl() {
 }
 bg_holder() { [ "$bg_dl_h" = 1 ] && printf -- "--holder\n%s\n" "$1"; return 0; }
 
+bg_close_extra_fds() {
+  local keep="${1:-}" d="" p fd
+  if [ -d /proc/self/fd ]; then
+    d=/proc/self/fd
+  elif [ -d /dev/fd ]; then
+    d=/dev/fd
+  fi
+  if [ -n "$d" ]; then
+    for p in "$d"/*; do
+      fd=${p##*/}
+      case "$fd" in *[!0-9]*|"") continue ;; esac
+      [ "$fd" -le 2 ] && continue
+      [ -n "$keep" ] && [ "$fd" = "$keep" ] && continue
+      eval "exec ${fd}>&-" 2>/dev/null || true
+    done
+  else
+    fd=3
+    while [ "$fd" -le 64 ]; do
+      if [ -z "$keep" ] || [ "$fd" != "$keep" ]; then
+        eval "exec ${fd}>&-" 2>/dev/null || true
+      fi
+      fd=$((fd + 1))
+    done
+  fi
+}
+
 bg_watch_pid_alive() {
   [ -n "$bg_w_lstart" ] && [ "$(ps -o lstart= -p "$bg_w_pid" 2>/dev/null)" = "$bg_w_lstart" ]
 }
@@ -324,16 +353,10 @@ bg_watch_on_sig() {
 }
 
 bg_watch() {
-  local bg_w_pid="$1" bg_w_t0=0 bg_w_lstart="" bg_w_dl="" bg_w_started=0 bg_w_done=0 bg_w_sleep_pid=""
+  local bg_w_pid="$1" bg_w_t0=0 bg_w_lstart="${2:-}" bg_w_dl="" bg_w_started=0 bg_w_done=0 bg_w_sleep_pid=""
   local now el med limit pinged=0 poll="${BG_WATCH_POLL:-30}" hb dl_beat=1 w=0 step beat_every last_beat=0
   local holder_args=()
-  # Capture lstart while bgrun is still blocked on the sync pipe (or right after fork in the fallback path).
-  bg_w_lstart=$(ps -o lstart= -p "$bg_w_pid" 2>/dev/null)
-  if [ "${BGRUN_WATCH_SYNC:-0}" = 1 ]; then
-    unset BGRUN_WATCH_SYNC
-    printf 'ok\n' >&3 2>/dev/null || true
-    exec 3>&- 2>/dev/null || true
-  fi
+  [ -n "$bg_w_lstart" ] || bg_w_lstart=$(ps -o lstart= -p "$bg_w_pid" 2>/dev/null)
   trap 'bg_watch_on_sig TERM' TERM
   trap 'bg_watch_on_sig HUP' HUP
   trap 'bg_watch_on_sig INT' INT
@@ -404,7 +427,10 @@ bg_watch() {
 }
 
 bg_watch_main() {
-  local pid="$1"
+  [ "${1:-}" = v1 ] || return 2
+  shift
+  bg_close_extra_fds
+  local pid="$1" lstart="${7:-}"
   bg_mark="$2"
   bg_repo="$3"
   bg_k="$4"
@@ -419,7 +445,7 @@ bg_watch_main() {
   bg_dl_log=""
   bg_dl_to=()
   command -v gtimeout >/dev/null 2>&1 && bg_dl_to=(gtimeout 10)
-  bg_watch "$pid"
+  bg_watch "$pid" "$lstart"
 }
 
 if [ "${1:-}" = "--_bg-watch" ] && [ "${BGRUN_WATCH_INTERNAL:-}" = 1 ]; then
@@ -428,7 +454,7 @@ if [ "${1:-}" = "--_bg-watch" ] && [ "${BGRUN_WATCH_INTERNAL:-}" = 1 ]; then
   bg_watch_main "$@"
   exit $?
 fi
-unset BGRUN_WATCH_INTERNAL BGRUN_WATCH_SYNC
+unset BGRUN_WATCH_INTERNAL
 # One-run approval (djbclark via the lead, 2026-11-14: "an agent should be able to use the override with his approval").
 # `bg approve-local [--ttl 1h] -- CMD...` asks djbclark for fresh authentication, then writes a one-shot token under
 # ~/.local/state/bg/approvals/ (mode 0600, written atomically), bound to sha256(physical cwd + argv) and an expiry (default 1 h,
@@ -1786,7 +1812,7 @@ bg_hist="$HOME/.local/state/bg/history.tsv"
 mkdir -p "${bg_hist%/*}"
 bg_mark="$HOME/.local/state/bg/run-started.$$.$bg_t0"
 bg_launch_watch() {
-  local pid="$1" self bg_bash ok="" fd
+  local pid="$1" self bg_bash bg_lstart ok="" rc=0 t_read=0
   self=$(greadlink -f "$0" 2>/dev/null) || self=""
   if [ -z "$self" ]; then
     case "$0" in
@@ -1796,41 +1822,45 @@ bg_launch_watch() {
     esac
   fi
   bg_bash="${BASH:-$(type -P bash 2>/dev/null || echo bash)}"
-  local wcmd=("$bg_bash" "$self" --_bg-watch "$pid" "$bg_mark" "$bg_repo" "$bg_k" "$bg_dl_on" "$bg_dl_h")
+  bg_lstart=$(ps -o lstart= -p "$pid" 2>/dev/null)
+  local wcmd=("$bg_bash" --norc --noprofile "$self" --_bg-watch v1 "$pid" "$bg_mark" "$bg_repo" "$bg_k" "$bg_dl_on" "$bg_dl_h" "$bg_lstart")
   if command -v setsid >/dev/null 2>&1; then
+    t_read=$SECONDS
+    ok=""
+    rc=0
     IFS= read -r -t 2 ok < <(
       exec 3>&1 >/dev/null 2>&1 </dev/null
-      fd=8
-      while [ "$fd" -lt "${bg_lock_fd:-8}" ]; do
-        eval "exec ${fd}>&-" 2>/dev/null || true
-        fd=$((fd + 1))
-      done
-      BGRUN_REEXEC=1 BGRUN_WATCH_INTERNAL=1 BGRUN_WATCH_SYNC=1 \
-        setsid -- "${wcmd[@]}" &
-    ) || true
-    [ "$ok" = ok ] && return 0
+      unset BASH_ENV ENV
+      bg_close_extra_fds 3
+      BGRUN_REEXEC=1 BGRUN_WATCH_INTERNAL=1 \
+        setsid -- sh -c 'trap "" PIPE; printf "ok\n" >&3 2>/dev/null || :; exec 3>&- 2>/dev/null || :; trap - PIPE; exec "$@"' _ "${wcmd[@]}" &
+    ) || rc=$?
+    if [ "$ok" = ok ] || [ "$rc" -gt 128 ] || { [ "$rc" -eq 1 ] && [ $((SECONDS - t_read)) -ge 2 ]; }; then
+      return 0
+    fi
   fi
   if command -v perl >/dev/null 2>&1; then
+    t_read=$SECONDS
+    ok=""
+    rc=0
     IFS= read -r -t 2 ok < <(
       exec 3>&1 >/dev/null 2>&1 </dev/null
-      fd=8
-      while [ "$fd" -lt "${bg_lock_fd:-8}" ]; do
-        eval "exec ${fd}>&-" 2>/dev/null || true
-        fd=$((fd + 1))
-      done
-      BGRUN_REEXEC=1 BGRUN_WATCH_INTERNAL=1 BGRUN_WATCH_SYNC=1 \
-        perl -MPOSIX -e 'my $s = POSIX::setsid(); if (!defined($s) || $s < 0) { my $p = fork(); defined($p) or exit 1; exit 0 if $p; $s = POSIX::setsid(); (defined($s) && $s >= 0) or exit 1; } exec { $ARGV[0] } @ARGV or exit 1;' -- \
+      unset BASH_ENV ENV
+      bg_close_extra_fds 3
+      BGRUN_REEXEC=1 BGRUN_WATCH_INTERNAL=1 \
+        perl -MPOSIX -e '$SIG{PIPE} = "IGNORE"; my $s = POSIX::setsid(); if (!defined($s) || $s < 0) { my $p = fork(); defined($p) or exit 1; exit 0 if $p; $s = POSIX::setsid(); (defined($s) && $s >= 0) or exit 1; } if (open(my $ack, ">&=", 3)) { print $ack "ok\n"; close $ack; } $SIG{PIPE} = "DEFAULT"; exec { $ARGV[0] } @ARGV or exit 1;' -- \
         "${wcmd[@]}" &
-    ) || true
-    [ "$ok" = ok ] && return 0
+    ) || rc=$?
+    if [ "$ok" = ok ] || [ "$rc" -gt 128 ] || { [ "$rc" -eq 1 ] && [ $((SECONDS - t_read)) -ge 2 ]; }; then
+      return 0
+    fi
+  fi
+  if [ "$bg_dl_on" = 1 ]; then
+    printf '%s bg: watcher: setsid/perl unavailable; falling back to in-group watcher for pid %s\n' "$(gdate -Is)" "$pid" >> "$HOME/.local/state/bg/deadline.log" 2>/dev/null || true
   fi
   (
-    fd=8
-    while [ "$fd" -lt "${bg_lock_fd:-8}" ]; do
-      eval "exec ${fd}>&-" 2>/dev/null || true
-      fd=$((fd + 1))
-    done
-    bg_watch "$pid"
+    bg_close_extra_fds
+    bg_watch "$pid" "$bg_lstart"
   ) </dev/null >/dev/null 2>&1 &
 }
 # Apple `container` (header): preflight before the run record starts, so a refused run leaves no deadline or history row.
