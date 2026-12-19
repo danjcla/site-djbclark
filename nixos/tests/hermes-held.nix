@@ -51,9 +51,9 @@ pkgs.testers.runNixOSTest {
     machine.succeed(f"{shlex.quote(absent)}/bin/switch-to-configuration switch")
     machine.succeed("test \"$(systemctl show -p LoadState --value hermes-gateway.service)\" = not-found")
     machine.succeed(
-        f"{ready} --platform systemd --capture --allow-stopped > /tmp/held-before.json; "
+        f"{ready} --platform systemd --capture --allow-stopped > /tmp/held-before.json; rc=0; "
         f"{ready} --platform systemd --mode held-staged --before /tmp/held-before.json "
-        "--timeout-s 5; test $? = 2"
+        "--timeout-s 5 || rc=$?; test \"$rc\" = 2"
     )
 
     # Exercise the actual pinned-profile restore sequence in the disposable VM.
