@@ -41,6 +41,9 @@ HUB_UNAVAILABLE = (
     "hub event database unavailable, corrupt, or schema-incompatible; retry next scan"
 )
 HUB_MISSING = "previously checkpointed hub event database is missing"
+HUB_REPLACED = (
+    "hub event database replaced or reset; preserving prior evidence and checkpoint"
+)
 LEGACY_HUB_GAP_CUTOFF = "2026-12-02T00:00:00Z"
 REQUIRED_HUB_COLUMNS = {
     "sequence",
@@ -403,6 +406,65 @@ def _has_hub_loss(store: EvidenceStore, uri: str, checkpoint: sqlite3.Row) -> bo
     )
 
 
+def _encode_hub_row(columns: list[str], row: sqlite3.Row) -> tuple[bytes, str, int]:
+    search_parts: list[Any] = []
+    extraction_failed = False
+    for name in columns:
+        value = row[name]
+        search_parts.append(value)
+        if name == "envelope_json" and isinstance(value, str):
+            try:
+                search_parts.append(json.loads(value))
+            except (json.JSONDecodeError, TypeError, RecursionError):
+                extraction_failed = True
+    unparsed = int(extraction_failed)
+    try:
+        search_text = _walk_text(search_parts)
+        raw = encode_row("hub_events", columns, row, search_text)
+    except Exception:  # noqa: BLE001 - capture must proceed if projection fails
+        unparsed += 1
+        raw = encode_row("hub_events", columns, row, "")
+    return raw, hashlib.sha256(raw).hexdigest(), unparsed
+
+
+def _checkpoint_anchor_sha256(
+    checkpoint: sqlite3.Row, last_sequence: int
+) -> str | None:
+    fingerprint = str(checkpoint["source_fingerprint"] or "")
+    match = re.fullmatch(
+        rf"{last_sequence}:sha256:([0-9a-f]{{64}})(?::recovered:[0-9a-f]+)?",
+        fingerprint,
+    )
+    return match.group(1) if match else None
+
+
+def _expected_anchor_digests(
+    store: EvidenceStore,
+    uri: str,
+    checkpoint: sqlite3.Row,
+    last_sequence: int,
+) -> set[str]:
+    pinned = _checkpoint_anchor_sha256(checkpoint, last_sequence)
+    if pinned is not None:
+        return {pinned}
+    rows = store.db.execute(
+        "SELECT raw_sha256 FROM event WHERE producer=? AND source_uri=? AND source_seq=?",
+        (PRODUCER, uri, last_sequence),
+    ).fetchall()
+    return {str(row["raw_sha256"]) for row in rows}
+
+
+def _has_hub_reset(store: EvidenceStore, uri: str, checkpoint: sqlite3.Row) -> bool:
+    return (
+        store.db.execute(
+            "SELECT 1 FROM ingest_gap WHERE producer=? AND source_uri=? "
+            "AND reason=? AND from_locator=? LIMIT 1",
+            (PRODUCER, uri, HUB_REPLACED, _hub_loss_locator(checkpoint)),
+        ).fetchone()
+        is not None
+    )
+
+
 def ingest_hub_events(
     store: EvidenceStore,
     *,
@@ -472,6 +534,49 @@ def ingest_hub_events(
             "SELECT MIN(sequence), MAX(sequence) FROM hub_events"
         ).fetchone()
         minimum = int(bounds[0]) if bounds and bounds[0] is not None else None
+        maximum = int(bounds[1]) if bounds and bounds[1] is not None else None
+        anchor_digest: str | None = (
+            _checkpoint_anchor_sha256(checkpoint, last_sequence)
+            if checkpoint is not None and last_sequence > 0
+            else None
+        )
+        if checkpoint is not None and last_sequence > 0:
+            if _has_hub_reset(store, uri, checkpoint):
+                result["failed"] = 1
+                return result
+            replaced = False
+            if maximum is None or maximum < last_sequence:
+                replaced = True
+            elif minimum is not None and minimum <= last_sequence:
+                anchor_row = con.execute(
+                    f"SELECT {quoted} FROM hub_events WHERE sequence=?",
+                    (last_sequence,),
+                ).fetchone()
+                if anchor_row is None:
+                    replaced = True
+                else:
+                    expected_digests = _expected_anchor_digests(
+                        store, uri, checkpoint, last_sequence
+                    )
+                    if expected_digests:
+                        _, live_digest, _ = _encode_hub_row(columns, anchor_row)
+                        if live_digest not in expected_digests:
+                            replaced = True
+                        elif anchor_digest is None:
+                            anchor_digest = live_digest
+            if replaced:
+                result["gaps"] += _record_gap(
+                    store,
+                    uri,
+                    HUB_REPLACED,
+                    from_locator=_hub_loss_locator(checkpoint),
+                    to_locator=(
+                        f"sequence:{maximum}" if maximum is not None else None
+                    ),
+                    dry_run=dry_run,
+                )
+                result["failed"] = 1
+                return result
         if last_sequence and minimum is not None and minimum > last_sequence + 1:
             result["gaps"] += _record_gap(
                 store,
@@ -487,6 +592,7 @@ def ingest_hub_events(
             query += " LIMIT ?"
             params += (max(0, limit),)
         previous = last_sequence or None
+        committed_digest = anchor_digest
         rows = con.execute(query, params)
         for row in rows:
             sequence = int(row["sequence"])
@@ -508,24 +614,8 @@ def ingest_hub_events(
                 "capability.requested": ("system", "system"),
                 "capability.resolved": ("system", "system"),
             }.get(event_name, ("unknown", "system"))
-            search_parts: list[Any] = []
-            extraction_failed = False
-            for name in columns:
-                value = row[name]
-                search_parts.append(value)
-                if name == "envelope_json" and isinstance(value, str):
-                    try:
-                        search_parts.append(json.loads(value))
-                    except (json.JSONDecodeError, TypeError, RecursionError):
-                        extraction_failed = True
-            result["unparsed"] += int(extraction_failed)
-            try:
-                search_text = _walk_text(search_parts)
-                raw = encode_row("hub_events", columns, row, search_text)
-            except Exception:  # noqa: BLE001 - capture must proceed if projection fails
-                result["unparsed"] += 1
-                raw = encode_row("hub_events", columns, row, "")
-            digest = hashlib.sha256(raw).hexdigest()
+            raw, digest, unparsed = _encode_hub_row(columns, row)
+            result["unparsed"] += unparsed
             locator = f"sequence:{sequence}:sha256:{digest}"
             if dry_run:
                 previous = sequence
@@ -557,6 +647,7 @@ def ingest_hub_events(
                     from_locator=f"sequence:{sequence}",
                 )
                 previous = sequence
+                committed_digest = None
                 continue
             result["created"] += int(created)
             result["skipped"] += int(not created)
@@ -569,6 +660,7 @@ def ingest_hub_events(
                     confidence=1.0,
                 )
             previous = sequence
+            committed_digest = digest
         if not dry_run:
             recovered = (
                 default_source
@@ -577,7 +669,11 @@ def ingest_hub_events(
             )
             committed_sequence = last_sequence if previous is None else previous
             if checkpoint is None or committed_sequence > last_sequence or recovered:
-                fingerprint = str(committed_sequence)
+                fingerprint = (
+                    f"{committed_sequence}:sha256:{committed_digest}"
+                    if committed_digest is not None
+                    else str(committed_sequence)
+                )
                 if recovered:
                     # Re-arm the loss alert even when the sequence and timestamp did not advance.
                     fingerprint = f"{fingerprint}:recovered:{uuid4().hex}"
