@@ -1,0 +1,8 @@
+[Unit]
+Description=Check the local Paseo provider and quota pools
+
+[Service]
+Type=oneshot
+Environment=PATH=%h/.local/bin:/run/current-system/sw/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=%h/.local/state/fleet-watch/checks.d/69-pool-health.py
+TimeoutStartSec=90

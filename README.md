@@ -39,6 +39,12 @@ Run [`check_pool_health.py`](bin/check_pool_health.py) through fleet-watch's
 identities that may be missing on the first run. Use `--check-only --json`
 to inspect a host before enabling alerts.
 
+On Linux hosts without a fleet-watch job, use the
+[`paseo-pool-health.timer`](roles/site_agents/files/paseo-pool-health.timer)
+and [its user service](roles/site_agents/files/paseo-pool-health.service).
+They run the same configured `69-pool-health.py` drop-in every five minutes.
+Keep one schedule per host.
+
 The check alerts on unavailable Paseo providers and lost or unreadable quota
 accounts. A catalog marked ready still needs a provider-specific login check
 or a successful turn on the intended account. A published reset or a low
