@@ -83,6 +83,7 @@ def inspect_systemd_unit(unit: str) -> dict[str, Any]:
         "MainPID",
         "ExecMainStartTimestampMonotonic",
         "NRestarts",
+        "Environment",
     ]
     proc = _run_argv(["systemctl", "show", unit, *[f"--property={p}" for p in props]])
     if proc.returncode != 0:
@@ -98,6 +99,11 @@ def inspect_systemd_unit(unit: str) -> dict[str, Any]:
     sub = vals.get("SubState", "")
     running = active == "active" and sub == "running" and pid > 0
     start_mono = vals.get("ExecMainStartTimestampMonotonic", "0")
+    tz = None
+    for tok in vals.get("Environment", "").split():
+        if tok.startswith("TZ="):
+            tz = tok.split("=", 1)[1]
+            break
     return {
         "load_state": vals.get("LoadState", ""),
         "active_state": active,
@@ -107,6 +113,7 @@ def inspect_systemd_unit(unit: str) -> dict[str, Any]:
         "pid": pid if running else None,
         "start_token": f"mono:{start_mono}" if running and start_mono != "0" else None,
         "restarts": restarts,
+        "tz": tz,
     }
 
 
@@ -174,6 +181,7 @@ def capture_snapshot(
         "active_state": info.get("active_state") or info.get("state"),
         "sub_state": info.get("sub_state"),
         "result": info.get("result"),
+        "tz": info.get("tz"),
         "loop_tick_socket": sock_path,
         "loop_tick_ready": tick_ok,
         "loop_tick_error": tick_err,
@@ -269,6 +277,7 @@ def wait_gateway_ready(
     timeout_s: int,
     poll_s: int,
     warn_s: int,
+    expect_tz: str | None = None,
 ) -> tuple[int, dict[str, Any]]:
     started = time.monotonic()
     deadline = started + timeout_s
@@ -350,6 +359,15 @@ def wait_gateway_ready(
                     aux_ok = False
 
         if is_new and snap["loop_tick_ready"] and aux_ok:
+            if expect_tz and snap.get("tz") != expect_tz:
+                return 1, {
+                    "ok": False,
+                    "mode": "gateway-ready",
+                    "reason": f"effective TZ mismatch: got {snap.get('tz')!r}, expected {expect_tz!r}",
+                    "elapsed_s": elapsed,
+                    "before": before,
+                    "snapshot": snap,
+                }
             out: dict[str, Any] = {
                 "ok": True,
                 "mode": "gateway-ready",
@@ -391,6 +409,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--mode", choices=["gateway-ready", "held-staged"], default="gateway-ready")
     parser.add_argument("--require-unit", action="append", default=[], help="Extra systemd unit(s) that must be active")
     parser.add_argument("--expect-revision", default=None, help="Optional expected nixos-version --configuration-revision")
+    parser.add_argument("--expect-tz", default=None, help="Optional required unit TZ environment value (e.g. America/New_York)")
     parser.add_argument("--timeout-s", type=int, default=300)
     parser.add_argument("--poll-s", type=int, default=5)
     parser.add_argument("--warn-s", type=int, default=120)
@@ -434,6 +453,7 @@ def main(argv: list[str] | None = None) -> int:
         rc, result = wait_gateway_ready(
             before, platform, target, hermes_home, args.hold_file,
             args.require_unit, args.timeout_s, args.poll_s, args.warn_s,
+            expect_tz=args.expect_tz,
         )
     print(json.dumps(result, indent=2, sort_keys=True))
     return rc

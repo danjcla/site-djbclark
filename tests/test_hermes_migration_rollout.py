@@ -133,13 +133,24 @@ def test_hermes_wait_ready_two_phase_systemd_and_rejects_old_pid(tmp_path: Path)
         new_info = {
             "load_state": "loaded", "active_state": "active", "sub_state": "running",
             "result": "success", "running": True, "pid": 200, "start_token": "mono:2000", "restarts": 0,
+            "tz": "America/New_York",
         }
         before = json.loads(before_file.read_text(encoding="utf-8"))
         with mock.patch.object(mod, "inspect_systemd_unit", return_value=new_info):
             rc, res = mod.wait_gateway_ready(
-                before, "systemd", "hermes-gateway.service", hermes_home, hold_file, [], 5, 1, 120
+                before, "systemd", "hermes-gateway.service", hermes_home, hold_file, [], 5, 1, 120,
+                expect_tz="America/New_York",
             )
             assert rc == 0 and res["ok"] is True and res["after"]["pid"] == 200
+
+        # Missing or wrong TZ must fail readiness when --expect-tz is set
+        wrong_tz = {**new_info, "tz": "UTC"}
+        with mock.patch.object(mod, "inspect_systemd_unit", return_value=wrong_tz):
+            rc, res = mod.wait_gateway_ready(
+                before, "systemd", "hermes-gateway.service", hermes_home, hold_file, [], 5, 1, 120,
+                expect_tz="America/New_York",
+            )
+            assert rc == 1 and "TZ mismatch" in res["reason"]
 
         restarted_info = {**new_info, "restarts": 1}
         with mock.patch.object(mod, "inspect_systemd_unit", return_value=restarted_info):
@@ -266,11 +277,27 @@ def test_baseline_never_leaks_secrets_only_compare_and_parity(tmp_path: Path):
     diffs = base_mod.compare_baselines(src_snap, changed, only_groups=["saner-mcp", "claude-mcp"])
     assert any("saner-mcp-bridge" in d for d in diffs)
 
-    with mock.patch.object(base_mod, "inspect_services", return_value=({}, {"active": False, "mechanism": None, "pid": None})):
-        tgt_snap = base_mod.collect_baseline("nixos", tgt_home, REPO_ROOT, tmp_path)
+    with mock.patch.object(base_mod, "inspect_services", return_value=({"hermes-gateway.service": {"tz": "America/New_York"}}, {"active": False, "mechanism": None, "pid": None})):
+        with mock.patch.object(base_mod, "inspect_listeners_linux", return_value={"9119": ["100.82.208.87"], "14012": ["100.82.208.87"], "18790": ["127.0.0.1"], "14011": ["127.0.0.1"]}):
+            tgt_snap = base_mod.collect_baseline("nixos", tgt_home, REPO_ROOT, tmp_path)
 
     report = parity_mod.check_parity(src_snap, tgt_snap, {"CLINE_API_KEY"}, set(), set(), allow_home_remap=True)
     assert report["ok"] is True, report
+
+    # Wrong TZ on vps-hub must fail parity
+    utc_snap = json.loads(json.dumps(tgt_snap))
+    utc_snap["gateway_tz"] = "UTC"
+    utc_report = parity_mod.check_parity(src_snap, utc_snap, {"CLINE_API_KEY"}, set(), set(), allow_home_remap=True)
+    assert utc_report["ok"] is False and any("TZ=" in g for g in utc_report["gaps"])
+
+    # Disallowed listener binds (0.0.0.0 on 9119, tailnet IP on loopback-only 18790) must fail parity
+    bad_bind = json.loads(json.dumps(tgt_snap))
+    bad_bind["listeners"]["9119"] = ["0.0.0.0"]
+    bad_bind["listeners"]["18790"] = ["100.82.208.87"]
+    bind_report = parity_mod.check_parity(src_snap, bad_bind, {"CLINE_API_KEY"}, set(), set(), allow_home_remap=True)
+    assert bind_report["ok"] is False
+    assert any("port 9119" in g for g in bind_report["gaps"])
+    assert any("port 18790" in g for g in bind_report["gaps"])
 
     tgt_snap["user_files"].pop("memories/MEMORY.md")
     bad_report = parity_mod.check_parity(src_snap, tgt_snap, {"CLINE_API_KEY"}, set(), set(), allow_home_remap=True)

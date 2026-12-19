@@ -44,14 +44,14 @@ def probe_local_refresher() -> dict[str, Any]:
                 return {"host": host, "active": True, "mechanism": "launchd:com.djbclark.xai-oauth-bridge", "pid": pid}
     else:
         proc = _run_argv([
-            "systemctl", "show", "hermes-xai-oauth-bridge.service",
+            "systemctl", "show", "xai-oauth-bridge.service",
             "--property=ActiveState", "--property=SubState", "--property=MainPID",
         ])
         if proc and proc.returncode == 0:
             kv = dict(line.split("=", 1) for line in proc.stdout.splitlines() if "=" in line)
             pid = int(kv.get("MainPID", "0") or "0")
             if kv.get("ActiveState") == "active" and kv.get("SubState") == "running" and pid > 0:
-                return {"host": host, "active": True, "mechanism": "systemd:hermes-xai-oauth-bridge.service", "pid": pid}
+                return {"host": host, "active": True, "mechanism": "systemd:xai-oauth-bridge.service", "pid": pid}
 
     ps = _run_argv(["ps", "-eo", "pid=,args="])
     if ps and ps.returncode == 0:

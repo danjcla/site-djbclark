@@ -60,9 +60,9 @@ NIXOS_SYSTEMD_UNITS = [
     "hermes-mcp-bridge.service",
     "hermes-mcp-auth.service",
     "hermes-mcp-funnel.service",
-    "hermes-signal-cli.service",
-    "hermes-xai-oauth-bridge.service",
-    "hermes-xai-oauth-gate.service",
+    "signal-cli-hermes.service",
+    "xai-oauth-bridge.service",
+    "xai-oauth-auth.service",
     "litellm.service",
     "sipb-llms-proxy.service",
     "basic-memory-mcp.service",
@@ -299,13 +299,18 @@ def inspect_services(platform: str, home: Path) -> tuple[dict[str, Any], dict[st
             proc = _run_argv([
                 "systemctl", "show", unit,
                 "--property=LoadState", "--property=ActiveState", "--property=SubState",
-                "--property=MainPID", "--property=NRestarts",
+                "--property=MainPID", "--property=NRestarts", "--property=Environment",
             ])
-            entry = {"load_state": "unknown", "active_state": "unknown", "running": False, "pid": None}
+            entry = {"load_state": "unknown", "active_state": "unknown", "running": False, "pid": None, "tz": None}
             if proc and proc.returncode == 0:
                 kv = dict(line.split("=", 1) for line in proc.stdout.splitlines() if "=" in line)
                 pid = int(kv.get("MainPID", "0") or "0")
                 running = kv.get("ActiveState") == "active" and kv.get("SubState") == "running" and pid > 0
+                tz = None
+                for tok in kv.get("Environment", "").split():
+                    if tok.startswith("TZ="):
+                        tz = tok.split("=", 1)[1]
+                        break
                 entry = {
                     "load_state": kv.get("LoadState", ""),
                     "active_state": kv.get("ActiveState", ""),
@@ -313,11 +318,12 @@ def inspect_services(platform: str, home: Path) -> tuple[dict[str, Any], dict[st
                     "running": running,
                     "pid": pid if running else None,
                     "restarts": int(kv.get("NRestarts", "0") or "0"),
+                    "tz": tz,
                 }
             services[unit] = entry
-        xai_entry = services.get("hermes-xai-oauth-bridge.service", {})
+        xai_entry = services.get("xai-oauth-bridge.service", {})
         if xai_entry.get("running"):
-            xai_refresher = {"active": True, "mechanism": "systemd:hermes-xai-oauth-bridge.service", "pid": xai_entry.get("pid")}
+            xai_refresher = {"active": True, "mechanism": "systemd:xai-oauth-bridge.service", "pid": xai_entry.get("pid")}
 
     # Fallback process check so an unmanaged xai_oauth_bridge.py is never missed.
     if not xai_refresher["active"]:
@@ -358,6 +364,55 @@ def detect_hermes_version(hermes_home: Path) -> dict[str, Any]:
     return out
 
 
+def detect_effective_tz(platform: str, services: dict[str, Any]) -> str | None:
+    if platform == "nixos":
+        gw = services.get("hermes-gateway.service", {})
+        if gw.get("tz"):
+            return str(gw["tz"])
+        return None
+    # On macOS, /etc/localtime symlinks into .../zoneinfo/<Region>/<City>.
+    try:
+        link = os.readlink("/etc/localtime")
+        if "zoneinfo/" in link:
+            return link.split("zoneinfo/", 1)[1]
+    except OSError:
+        pass
+    return os.environ.get("TZ")
+
+
+TRACKED_LISTENER_PORTS = {
+    4000, 8890, 9119, 14011, 14012,
+    18765, 18790, 18791, 18796, 18800, 18802, 18805,
+}
+
+
+def inspect_listeners_linux(platform: str) -> dict[str, list[str]]:
+    if platform != "nixos":
+        return {}
+    proc = _run_argv(["ss", "-H", "-ltn"])
+    if not proc or proc.returncode != 0:
+        return {}
+    found: dict[str, set[str]] = {}
+    for line in proc.stdout.splitlines():
+        parts = line.split()
+        if len(parts) < 4:
+            continue
+        local = parts[3]
+        if ":" not in local:
+            continue
+        host_part, port_str = local.rsplit(":", 1)
+        if not port_str.isdigit():
+            continue
+        port = int(port_str)
+        if port not in TRACKED_LISTENER_PORTS:
+            continue
+        addr = host_part.strip("[]")
+        if "%" in addr:
+            addr = addr.split("%", 1)[0]
+        found.setdefault(str(port), set()).add(addr)
+    return {k: sorted(v) for k, v in sorted(found.items(), key=lambda kv: int(kv[0]))}
+
+
 def collect_baseline(platform: str, hermes_home: Path, repo_dir: Path, home: Path) -> dict[str, Any]:
     services, xai_refresher = inspect_services(platform, home)
     return {
@@ -367,6 +422,7 @@ def collect_baseline(platform: str, hermes_home: Path, repo_dir: Path, home: Pat
         "platform": platform,
         "hermes_home": str(hermes_home),
         "deploy_ref": detect_deploy_ref(platform, repo_dir),
+        "gateway_tz": detect_effective_tz(platform, services),
         "hermes_version": detect_hermes_version(hermes_home),
         "env_keys": parse_env_key_names(hermes_home / ".env"),
         "auth": parse_auth_structure(hermes_home / "auth.json"),
@@ -375,6 +431,7 @@ def collect_baseline(platform: str, hermes_home: Path, repo_dir: Path, home: Pat
         "user_files": scan_user_files(hermes_home),
         "sqlite": inspect_sqlite(hermes_home / "state.db"),
         "services": services,
+        "listeners": inspect_listeners_linux(platform),
         "xai_oauth_refresher": xai_refresher,
     }
 
