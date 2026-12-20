@@ -1,0 +1,157 @@
+name: Hermes staged runtime artifacts
+
+on:
+  pull_request:
+    paths:
+      - .github/scripts/build-hermes-litellm-artifact
+      - .github/workflows/nixos-hermes-artifacts.yml
+      - nixos/flake.nix
+      - nixos/flake.lock
+      - nixos/tests/hermes-bot-screen.nix
+      - nixos/vps-hub/hermes.nix
+      - nixos/vps-hub/signal-cli-0_14_11.nix
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  bot-screen:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: cachix/install-nix-action@v31
+      - name: Check packaged Signal and the private RFB socket
+        run: nix build --no-link --print-build-logs ./nixos#checks.x86_64-linux.hermes-bot-screen
+
+  hermes-x86_64-linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      HERMES_REVISION: 63816035561b3e703a3bed7169d19f410e08c728
+      # The reviewed fork is 96 commits ahead of upstream v1.0.0, its latest
+      # stable ancestor. The unstamped 0.0.0 package cannot load mcp-serve.
+      HERMES_BASE_VERSION: '1.0.0'
+      HERMES_RELEASE_DISTANCE: '96'
+      MCP_SERVE_REVISION: a2cd37a61a887b9f82125be046bb7e096e349610
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: NousResearch/hermes-official-plugins
+          ref: ${{ env.MCP_SERVE_REVISION }}
+          path: hermes-official-plugins
+          sparse-checkout: mcp-serve
+          persist-credentials: false
+      - uses: cachix/install-nix-action@v31
+      - name: Build and verify the pinned Hermes release
+        run: |
+          set -euo pipefail
+          out=$(nix build --no-link --print-out-paths --print-build-logs --expr "
+            (builtins.getFlake \"github:frdminc/hermes-agent/$HERMES_REVISION\").packages.x86_64-linux.default.override {
+              version = \"$HERMES_BASE_VERSION\";
+              distance = $HERMES_RELEASE_DISTANCE;
+            }")
+          test "$(jq -er .ref "$out/manifest.json")" = "$HERMES_REVISION"
+          stamp="$out/share/hermes-agent/install-stamp.json"
+          jq -e --arg rev "$HERMES_REVISION" --arg base "$HERMES_BASE_VERSION" \
+            --argjson distance "$HERMES_RELEASE_DISTANCE" \
+            '.commit == $rev and .baseVersion == $base and .distance == $distance' "$stamp" >/dev/null
+          python=$(jq -er .runtime.storePython "$out/manifest.json")
+          web=$(jq -er .env.HERMES_WEB_DIST "$out/command-map.json")
+          test -x "$python"
+          test -s "$web/index.html"
+          receipt="$RUNNER_TEMP/hermes-receipt"
+          smoke_home=$(mktemp -d "$RUNNER_TEMP/hermes-smoke.XXXXXXXX")
+          plugin="$GITHUB_WORKSPACE/hermes-official-plugins"
+          test "$(git -C "$plugin" rev-parse HEAD)" = "$MCP_SERVE_REVISION"
+          mkdir -p "$receipt" "$smoke_home/.hermes/plugins"
+          git -C "$plugin" archive --format=tar "$MCP_SERVE_REVISION" mcp-serve > "$receipt/mcp-serve.tar"
+          cp -a "$plugin/mcp-serve" "$smoke_home/.hermes/plugins/"
+          printf 'plugins:\n  enabled: [mcp-serve]\n' > "$smoke_home/.hermes/config.yaml"
+          env -i HOME="$smoke_home" HERMES_HOME="$smoke_home/.hermes" PATH=/usr/bin:/bin \
+            "$python" -I - "$out/bin/hermes" "$MCP_SERVE_REVISION" > "$receipt/mcp-serve.json" <<'PY'
+          import asyncio
+          import json
+          import os
+          import sys
+
+          from mcp import ClientSession, StdioServerParameters
+          from mcp.client.stdio import stdio_client
+
+          async def main():
+              params = StdioServerParameters(
+                  command=sys.argv[1],
+                  args=["mcp-serve"],
+                  env={"HOME": os.environ["HOME"], "HERMES_HOME": os.environ["HERMES_HOME"]},
+              )
+              async with asyncio.timeout(30):
+                  async with stdio_client(params) as (read, write):
+                      async with ClientSession(read, write) as session:
+                          await session.initialize()
+                          tools = {tool.name for tool in (await session.list_tools()).tools}
+              assert {"conversations_list", "messages_read", "messages_send"} <= tools
+              print(json.dumps({"plugin_revision": sys.argv[2], "tools": sorted(tools)}))
+
+          asyncio.run(main())
+          PY
+          "$out/bin/hermes" --version | tee "$receipt/hermes-version.txt"
+          "$python" --version | tee "$receipt/python-version.txt"
+          sha256sum "$out/manifest.json" "$out/command-map.json" "$web/index.html" "$stamp" \
+            "$receipt/mcp-serve.tar" > "$receipt/digests.txt"
+          nix path-info -r "$out" > "$receipt/closure.txt"
+          jq -n --arg ref "$HERMES_REVISION" --arg package "$out" --arg python "$python" --arg web "$web" \
+            --arg base "$HERMES_BASE_VERSION" --argjson distance "$HERMES_RELEASE_DISTANCE" \
+            '{ref:$ref,package:$package,python:$python,web:$web,base_version:$base,release_distance:$distance}' \
+            > "$receipt/runtime.json"
+          nix copy --to "file://$RUNNER_TEMP/hermes-cache" "$out"
+      - uses: actions/upload-artifact@v6
+        with:
+          name: hermes-linux-closure-and-receipt
+          path: |
+            ${{ runner.temp }}/hermes-cache/
+            ${{ runner.temp }}/hermes-receipt/
+          compression-level: 0
+          retention-days: 7
+
+  litellm-x86_64-linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      LITELLM_REVISION: 2f0e758cec4d44acad0c89a438d9cb54c4ca07cb
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          repository: frdminc/litellm
+          ref: ${{ env.LITELLM_REVISION }}
+          path: litellm-source
+          persist-credentials: false
+      - uses: actions/setup-python@v7.1.0
+        with:
+          python-version: '3.13'
+      - uses: actions/setup-node@v7.2.0
+        with:
+          node-version: '22'
+      - uses: astral-sh/setup-uv@v10.4.2
+        with:
+          version: '0.11.21'
+      - name: Install the pinned Rust toolchain
+        working-directory: litellm-source
+        run: rustup toolchain install --no-self-update
+      - name: Build native wheels and check the packaged LiteLLM entrypoint
+        run: |
+          bash .github/scripts/build-hermes-litellm-artifact \
+            "$GITHUB_WORKSPACE/litellm-source" "$RUNNER_TEMP/litellm-artifact" "$LITELLM_REVISION"
+      - uses: actions/upload-artifact@v6
+        with:
+          name: litellm-linux-wheels-and-prisma
+          path: ${{ runner.temp }}/litellm-artifact/
+          if-no-files-found: error
+          retention-days: 7

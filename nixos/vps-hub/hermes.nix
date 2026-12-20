@@ -6,10 +6,12 @@ let
   home = "/home/${user}";
   hermesHome = "${home}/.hermes";
   migration = "/var/lib/hermes-migration";
+  rfbDir = "${hermesHome}/bot-desktop";
   runtimeBin = "${migration}/bin";
   postgresData = "/var/lib/litellm-postgres";
   postgresRun = "/run/litellm-postgres";
   postgres = pkgs.postgresql_18;
+  signalCli = import ./signal-cli-0_14_11.nix { inherit pkgs; };
   python = pkgs.python314;
   loopback = "127.0.0.1";
   address = cfg.tailnetAddress;
@@ -203,7 +205,19 @@ let
     touch "$XAUTHORITY"
     chmod 600 "$XAUTHORITY"
     xauth add "$DISPLAY" MIT-MAGIC-COOKIE-1 "$(mcookie)"
-    Xvnc "$DISPLAY" -auth "$XAUTHORITY" -nolisten tcp -localhost yes -rfbport -1 &
+    rfb_dir=${rfbDir}
+    rfb_socket="$rfb_dir/rfb.sock"
+    if [ -L "$rfb_dir" ] || { [ -e "$rfb_dir" ] && [ ! -O "$rfb_dir" ]; }; then
+      echo 'Bot Screen requires a service-owned socket directory' >&2
+      exit 1
+    fi
+    install -d -m 0700 "$rfb_dir"
+    if [ -L "$rfb_socket" ] || { [ -e "$rfb_socket" ] && [ ! -S "$rfb_socket" ]; }; then
+      echo 'Bot Screen RFB path is occupied by a non-socket' >&2
+      exit 1
+    fi
+    Xvnc "$DISPLAY" -auth "$XAUTHORITY" -nolisten tcp -localhost yes -rfbport -1 \
+      -rfbunixpath "$rfb_socket" -rfbunixmode 0600 -SecurityTypes None &
     display_pid=$!
     trap 'kill "$display_pid" 2>/dev/null || true' EXIT
     for attempt in $(seq 1 50); do
@@ -232,7 +246,7 @@ in
       }
     ];
 
-    environment.systemPackages = runtimePackages ++ [ pkgs.caddy funnel ];
+    environment.systemPackages = runtimePackages ++ [ pkgs.caddy funnel (lib.hiPrio signalCli) ];
     networking.firewall.interfaces.tailscale0.allowedTCPPorts = [ 9119 14012 ];
     systemd.tmpfiles.rules = [ "d ${migration} 0755 root root - -" ];
 
@@ -308,8 +322,14 @@ in
       };
       signal-cli-hermes = service {
         name = "signal-cli";
-        command = command [
-          "${pkgs.signal-cli}/bin/signal-cli" "--config" "${home}/.local/share/signal-cli"
+        command = ''
+          version=$(${signalCli}/bin/signal-cli --version) || exit 1
+          if [ "$version" != "signal-cli 0.14.11" ]; then
+            echo "Signal daemon requires signal-cli 0.14.11" >&2
+            exit 1
+          fi
+        '' + command [
+          "${signalCli}/bin/signal-cli" "--config" "${home}/.local/share/signal-cli"
           "daemon" "--http" "${loopback}:18765"
         ];
         conditions = activation ++ [ "${home}/.local/share/signal-cli/data/accounts.json" ];
