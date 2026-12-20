@@ -439,6 +439,127 @@ class OpsReleaseLockTest(unittest.TestCase):
                 os.fstat(real_fd)
             self.assertEqual(ctx.exception.errno, errno.EBADF)
 
+    def test_claim_from_dict_and_pid_alive_bounds(self) -> None:
+        mod = load("ops_release_lock_pid_bounds", LOCK_SCRIPT)
+        base = {
+            "schema": 1,
+            "version": "1.0.0",
+            "operation": "cut",
+            "started_at": "2099-01-01T00:00:00Z",
+        }
+        for bad_pid in (
+            2**31,
+            2**63,
+            10**20,
+            10**400,
+            0,
+            -5,
+            "42\n",
+            " 42 ",
+            "١٢",
+            True,
+            False,
+        ):
+            with self.subTest(bad_pid=bad_pid):
+                with self.assertRaises((TypeError, ValueError)):
+                    mod.Claim.from_dict({**base, "pid": bad_pid})
+                self.claim.write_text(
+                    json.dumps({**base, "pid": bad_pid}), encoding="utf-8"
+                )
+                self.assertIsNone(mod.read_claim(self.claim))
+
+        for good_pid, expected in (
+            (1, 1),
+            (12345, 12345),
+            ("12345", 12345),
+            (2**31 - 1, 2**31 - 1),
+        ):
+            with self.subTest(good_pid=good_pid):
+                parsed = mod.Claim.from_dict({**base, "pid": good_pid})
+                self.assertEqual(parsed.pid, expected)
+
+        for bad_alive_pid in (2**31, 2**63, 10**20, 10**400, 0, -5, True, False, "42"):
+            with self.subTest(bad_alive_pid=bad_alive_pid):
+                self.assertFalse(mod.pid_alive(bad_alive_pid))
+
+        with mock.patch.object(mod.os, "kill", side_effect=OverflowError):
+            self.assertFalse(mod.pid_alive(12345))
+
+    def test_claim_end_cli_handles_overflowing_pid(self) -> None:
+        self.claim.write_text(
+            json.dumps(
+                {
+                    "schema": 1,
+                    "version": "1.0.0",
+                    "operation": "cut",
+                    "pid": 2147483648,
+                    "hostname": "host",
+                    "holder": "holder",
+                    "started_at": "2099-01-01T00:00:00Z",
+                    "note": "",
+                }
+            ),
+            encoding="utf-8",
+        )
+        res = self.run_lock("claim", "end", "--version", "1.0.0")
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+        self.assertNotIn("OverflowError", res.stderr + res.stdout)
+        self.assertIn("claim: none", res.stdout)
+
+    def test_claim_wait_poll_cap_cli(self) -> None:
+        for bad_poll in ("1e10", "1e308", "3601"):
+            with self.subTest(poll=bad_poll):
+                res = self.run_lock("claim", "wait", "--poll", bad_poll)
+                self.assertEqual(res.returncode, 2, res.stderr + res.stdout)
+                self.assertNotIn("OverflowError", res.stderr + res.stdout)
+                self.assertIn("ops_release_lock:", res.stderr)
+
+        ok = self.run_lock("claim", "wait", "--poll", "3600")
+        self.assertEqual(ok.returncode, 0, ok.stderr + ok.stdout)
+        self.assertIn("claim: none", ok.stdout)
+
+    def test_cmd_claim_wait_clamps_sleep_to_deadline(self) -> None:
+        mod = load("ops_release_lock_wait_clamp", LOCK_SCRIPT)
+        self.claim.write_text(
+            json.dumps(
+                {
+                    "schema": 1,
+                    "version": "1.0.0",
+                    "operation": "cut",
+                    "pid": 12345,
+                    "hostname": "host",
+                    "holder": "holder",
+                    "started_at": "2099-01-01T00:00:00Z",
+                    "note": "",
+                }
+            ),
+            encoding="utf-8",
+        )
+        ns = argparse.Namespace(
+            version=None, timeout=5.0, stale_after=3600.0, poll=60.0
+        )
+        with (
+            mock.patch.dict(os.environ, self.env),
+            mock.patch.object(
+                mod.time, "monotonic", side_effect=[100.0, 100.0, 100.5, 105.0]
+            ),
+            mock.patch.object(mod.time, "sleep") as mock_sleep,
+        ):
+            rc = mod.cmd_claim_wait(ns)
+        self.assertEqual(rc, mod.EX_TIMEOUT)
+        mock_sleep.assert_called_once_with(4.5)
+
+        with (
+            mock.patch.dict(os.environ, self.env),
+            mock.patch.object(
+                mod.time, "monotonic", side_effect=[100.0, 104.9, 105.2, 105.2]
+            ),
+            mock.patch.object(mod.time, "sleep") as mock_sleep,
+        ):
+            rc = mod.cmd_claim_wait(ns)
+        self.assertEqual(rc, mod.EX_TIMEOUT)
+        mock_sleep.assert_called_once_with(0.0)
+
 
 if __name__ == "__main__":
     unittest.main()

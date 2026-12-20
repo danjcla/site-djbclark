@@ -56,6 +56,8 @@ EX_TEMPFAIL = 75
 EX_TIMEOUT = 124
 CLAIM_SCHEMA = 1
 DEFAULT_STALE_AFTER = 2 * 60 * 60  # 2 hours
+MAX_PID = 2**31 - 1
+MAX_POLL_SEC = 3600.0
 VALID_OPERATIONS = frozenset({"cut", "deploy", "hold"})
 
 
@@ -126,7 +128,9 @@ def parse_iso(value: str) -> datetime:
 
 
 def pid_alive(pid: int) -> bool:
-    if pid <= 0:
+    if isinstance(pid, bool) or not isinstance(pid, int):
+        return False
+    if pid <= 0 or pid > MAX_PID:
         return False
     try:
         os.kill(pid, 0)
@@ -134,6 +138,8 @@ def pid_alive(pid: int) -> bool:
         return False
     except PermissionError:
         return True
+    except OverflowError:
+        return False
     return True
 
 
@@ -162,9 +168,18 @@ class Claim:
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> Claim:
         raw_pid = data["pid"]
-        if isinstance(raw_pid, bool) or not isinstance(raw_pid, (int, str)):
+        if isinstance(raw_pid, bool):
             raise TypeError(f"invalid claim pid: {raw_pid!r}")
-        pid = int(raw_pid)
+        if isinstance(raw_pid, int):
+            pid = raw_pid
+        elif isinstance(raw_pid, str):
+            if not (raw_pid.isascii() and raw_pid.isdigit()):
+                raise ValueError(f"invalid claim pid: {raw_pid!r}")
+            pid = int(raw_pid)
+        else:
+            raise TypeError(f"invalid claim pid: {raw_pid!r}")
+        if not (0 < pid <= MAX_PID):
+            raise ValueError(f"claim pid must be between 1 and {MAX_PID}")
         return cls(
             version=str(data["version"]),
             operation=str(data["operation"]),
@@ -595,6 +610,8 @@ def cmd_claim_wait(args: argparse.Namespace) -> int:
         timeout = _validate_nonneg_finite("timeout", args.timeout)
         stale_after = _resolve_stale_after(getattr(args, "stale_after", None))
         poll = _validate_pos_finite("poll", args.poll)
+        if poll > MAX_POLL_SEC:
+            raise ValueError(f"poll must be <= {MAX_POLL_SEC}, got {args.poll!r}")
     except (TypeError, ValueError) as exc:
         print(f"ops_release_lock: {exc}", file=sys.stderr)
         return 2
@@ -642,7 +659,10 @@ def cmd_claim_wait(args: argparse.Namespace) -> int:
             f"ops_release_lock: waiting for claim to end ({format_claim(claim)})…",
             file=sys.stderr,
         )
-        time.sleep(poll)
+        sleep_for = poll
+        if deadline is not None:
+            sleep_for = min(poll, max(0.0, deadline - time.monotonic()))
+        time.sleep(sleep_for)
 
 
 def build_parser() -> argparse.ArgumentParser:
