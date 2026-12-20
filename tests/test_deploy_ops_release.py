@@ -1012,7 +1012,7 @@ class HardeningGuardsTest(unittest.TestCase):
                 release.os, "close", side_effect=track_close
             ), self.assertRaisesRegex(OSError, "fdopen failed"):
                 release.write_file_atomically(target, b"x", 0o600)
-            self.assertEqual(len(closed_fds), 1)
+            self.assertEqual(len(closed_fds), 2)
             self.assertEqual(list(root.glob(".out.txt.release-*")), [])
 
             release.write_file_atomically(target, b"ok", 0o640)
@@ -1282,3 +1282,144 @@ class HardeningGuardsTest(unittest.TestCase):
             ), redirect_stderr(stderr):
                 rc = release.main(["--ops-root", "ops", "status"])
             self.assertEqual(rc, release.EX_TEMPFAIL)
+
+    def test_write_file_atomically_refuses_symlinked_parent_without_mutating(
+        self,
+    ) -> None:
+        import errno
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            real_dir = root / "real_dir"
+            real_dir.mkdir()
+            link_dir = root / "link_dir"
+            link_dir.symlink_to(real_dir)
+            target = link_dir / "out.txt"
+
+            with self.assertRaisesRegex(
+                release.ReleaseError, "non-directory or symlink parent"
+            ):
+                release.write_file_atomically(target, b"new", 0o600)
+            self.assertFalse((real_dir / "out.txt").exists())
+            self.assertEqual(list(real_dir.iterdir()), [])
+
+            existing = real_dir / "out.txt"
+            existing.write_bytes(b"keep")
+            with self.assertRaisesRegex(
+                release.ReleaseError, "non-directory or symlink parent"
+            ):
+                release.write_file_atomically(target, b"new", 0o600)
+            self.assertEqual(existing.read_bytes(), b"keep")
+            self.assertEqual(list(real_dir.glob(".out.txt.release-*")), [])
+
+            # Simulated swap between lstat and open (ENOTDIR / ELOOP)
+            real_target = real_dir / "swap.txt"
+            for err_code in (errno.ENOTDIR, errno.ELOOP):
+                with self.subTest(errno=err_code), patch.object(
+                    release.os,
+                    "open",
+                    side_effect=OSError(err_code, "symlink parent"),
+                ), self.assertRaisesRegex(
+                    release.ReleaseError, "non-directory or symlink parent"
+                ):
+                    release.write_file_atomically(real_target, b"new", 0o600)
+            self.assertFalse(real_target.exists())
+            self.assertEqual(list(real_dir.glob(".swap.txt.release-*")), [])
+
+    def test_ops_release_lock_refuses_symlinked_parent_without_creating_lock(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            real_dir = root / "real_dir"
+            real_dir.mkdir()
+            link_dir = root / "link_dir"
+            link_dir.symlink_to(real_dir)
+            lock_path = link_dir / "ops.lock"
+            with patch.dict(
+                os.environ, {"SITE_OPS_RELEASE_LOCK": str(lock_path)}
+            ), self.assertRaisesRegex(
+                release.ReleaseError, "real non-symlink directory"
+            ), release.OpsReleaseLock():
+                pass
+            self.assertFalse((real_dir / "ops.lock").exists())
+            self.assertEqual(list(real_dir.iterdir()), [])
+
+    def test_unicode_controls_and_url_scrubbing_in_sanitize_text(self) -> None:
+        for bad in ("\u202e", "\u2028", "\u2029", "\x85", "\ufeff"):
+            with self.subTest(char=repr(bad)):
+                self.assertTrue(release._has_control_chars(f"a{bad}b"))
+        self.assertEqual(release._sanitize_text("a\u202eb\u2028c\u2029d"), "a b c d")
+
+        raw = "failed cloning https://user:pw@example.com/repo?token=abc#frag now"
+        sanitized = release._sanitize_text(raw)
+        self.assertEqual(sanitized, "failed cloning https://example.com/repo now")
+        for secret in ("user", "pw", "token", "abc", "frag"):
+            self.assertNotIn(secret, sanitized)
+        self.assertEqual(
+            release._sanitize_text("https://example.com/@user/repo"),
+            "https://example.com/@user/repo",
+        )
+
+        fake_res = subprocess.CompletedProcess(
+            ("git", "fetch"),
+            128,
+            "",
+            "fatal: unable to access 'https://user:pw@example.com/repo?token=abc#frag'",
+        )
+        with patch.object(
+            release.subprocess, "run", return_value=fake_res
+        ), self.assertRaises(release.ReleaseError) as ctx:
+            release.run("git", "fetch", cwd=Path("."))
+        self.assertIn("https://example.com/repo", str(ctx.exception))
+        for secret in ("user", "pw", "token", "abc", "frag"):
+            self.assertNotIn(secret, str(ctx.exception))
+
+    def test_safe_home_and_expand_user_path_reject_outer_space_and_abs_suffix(
+        self,
+    ) -> None:
+        for bad_home in (
+            " /virtual/home ",
+            "/virtual/home ",
+            " /virtual/home",
+            "relative/home",
+            "a\u202eb",
+        ):
+            with self.subTest(home=bad_home), patch.dict(
+                os.environ, {"HOME": bad_home}, clear=False
+            ), self.assertRaises(release.ReleaseError):
+                release._safe_home()
+
+        for bad_path in (
+            "  /a/b  ",
+            "/a/b ",
+            " /a/b",
+            "~//etc/passwd",
+            "~/\\etc/passwd",
+        ):
+            with self.subTest(path=bad_path), patch.dict(
+                os.environ, {"HOME": "/virtual/home"}, clear=False
+            ), self.assertRaises(release.ReleaseError):
+                release._expand_user_path(bad_path, "X")
+
+    def test_main_catches_recursion_error_and_release_json_caps_stdout(self) -> None:
+        import io
+        from contextlib import redirect_stderr
+
+        stderr = io.StringIO()
+        with patch.object(
+            release, "status", side_effect=RecursionError("deep")
+        ), redirect_stderr(stderr):
+            rc = release.main(["--ops-root", "ops", "status"])
+        self.assertEqual(rc, 1)
+        self.assertIn("ERROR: deep", stderr.getvalue())
+
+        with patch.object(release, "MAX_RELEASE_JSON_BYTES", 10):
+            self.assertEqual(release._release_json(completed(("gh",), 0, "[]")), [])
+            self.assertIsNone(
+                release._release_json(completed(("gh",), 0, "[" + (" " * 10) + "]"))
+            )
+            # 10 chars, > 10 UTF-8 bytes
+            self.assertIsNone(
+                release._release_json(completed(("gh",), 0, '{"a":"éé"}'))
+            )

@@ -21,6 +21,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -45,6 +46,7 @@ DEFAULT_SUBPROCESS_TIMEOUT = 120.0
 MAX_SUBPROCESS_TIMEOUT = 86400.0
 MAX_CLAIM_BYTES = 1 * 1024 * 1024
 MAX_LOCAL_FILE_BYTES = 16 * 1024 * 1024
+MAX_RELEASE_JSON_BYTES = 16 * 1024 * 1024
 _O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 _O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
 _O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
@@ -52,7 +54,9 @@ _O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
 _ANSI_RE = re.compile(
     r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])"
 )
-_CTRL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+_URL_RE = re.compile(
+    r"([A-Za-z][A-Za-z0-9+.-]*://)(?:[^\s/?#'\"<>]*@)?([^\s/?#'\"<>]*)([^\s?#'\"<>]*)(?:[?#][^\s'\"<>]*)?"
+)
 
 
 class ReleaseError(RuntimeError):
@@ -79,12 +83,18 @@ class ReleasePlan:
 
 
 def _has_control_chars(value: str) -> bool:
-    return bool(_CTRL_CHAR_RE.search(value))
+    return any(
+        unicodedata.category(ch) in ("Cc", "Cf", "Zl", "Zp") for ch in value
+    )
 
 
 def _sanitize_text(value: str) -> str:
     stripped = _ANSI_RE.sub("", value)
-    cleaned = _CTRL_CHAR_RE.sub(" ", stripped)
+    scrubbed = _URL_RE.sub(r"\1\2\3", stripped)
+    cleaned = "".join(
+        " " if unicodedata.category(ch) in ("Cc", "Cf", "Zl", "Zp") else ch
+        for ch in scrubbed
+    )
     return " ".join(cleaned.split())
 
 
@@ -181,17 +191,30 @@ def _safe_home() -> Path:
     if not raw or not raw.strip():
         raise ReleaseError("HOME must be set and non-empty")
     _validate_path_text(raw, "HOME")
-    return Path(raw)
+    if raw != raw.strip():
+        raise ReleaseError("HOME must not have leading or trailing whitespace")
+    home = Path(raw)
+    if not home.is_absolute():
+        raise ReleaseError("HOME must be an absolute path")
+    return home
 
 
 def _expand_user_path(raw: str, label: str) -> Path:
     _validate_path_text(raw, label)
     if not raw.strip():
         raise ReleaseError(f"{label} must not be blank")
+    if raw != raw.strip():
+        raise ReleaseError(f"{label} must not have leading or trailing whitespace")
     if raw == "~":
         return _safe_home()
     if raw.startswith("~/"):
-        return _safe_home() / raw[2:]
+        suffix = raw[2:]
+        if suffix.startswith(("/", "\\")):
+            raise ReleaseError(
+                f"{label} must not contain an absolute path after '~/': "
+                f"{_sanitize_text(raw)}"
+            )
+        return _safe_home() / suffix
     if raw.startswith("~"):
         raise ReleaseError(
             f"{label} must not use ~user syntax: {_sanitize_text(raw)}"
@@ -457,47 +480,76 @@ def write_file_atomically(target: Path, content: bytes, mode: int) -> None:
         raise ReleaseError("target path must be a string without NUL bytes")
     if type(mode) is not int or not (0 <= mode <= 0o7777):
         raise ReleaseError(f"invalid file mode: {mode!r}")
+    dir_flags = os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC
     try:
-        info = os.lstat(target_str)
+        parent_info = os.lstat(target.parent)
     except FileNotFoundError:
-        pass
-    else:
-        if not stat.S_ISREG(info.st_mode):
+        target.parent.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.ENOTDIR):
             raise ReleaseError(
-                f"refusing to replace non-regular target: {_sanitize_text(target_str)}"
+                "refusing to write through non-directory or symlink parent: "
+                f"{_sanitize_text(str(target.parent))}"
+            ) from exc
+        raise
+    else:
+        if not stat.S_ISDIR(parent_info.st_mode):
+            raise ReleaseError(
+                "refusing to write through non-directory or symlink parent: "
+                f"{_sanitize_text(str(target.parent))}"
             )
-    target.parent.mkdir(parents=True, exist_ok=True)
-    descriptor, temporary_name = tempfile.mkstemp(
-        prefix=f".{target.name}.release-",
-        dir=target.parent,
-    )
-    temporary = Path(temporary_name)
     try:
+        dir_fd = os.open(target.parent, dir_flags)
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+            raise ReleaseError(
+                "refusing to write through non-directory or symlink parent: "
+                f"{_sanitize_text(str(target.parent))}"
+            ) from exc
+        raise
+    try:
+        if not stat.S_ISDIR(os.fstat(dir_fd).st_mode):
+            raise ReleaseError(
+                "refusing to write through non-directory or symlink parent: "
+                f"{_sanitize_text(str(target.parent))}"
+            )
         try:
-            stream = os.fdopen(descriptor, "wb")
-        except BaseException:
+            info = os.lstat(target_str)
+        except FileNotFoundError:
+            pass
+        else:
+            if not stat.S_ISREG(info.st_mode):
+                raise ReleaseError(
+                    f"refusing to replace non-regular target: {_sanitize_text(target_str)}"
+                )
+        descriptor, temporary_name = tempfile.mkstemp(
+            prefix=f".{target.name}.release-",
+            dir=target.parent,
+        )
+        temporary = Path(temporary_name)
+        try:
             try:
-                os.close(descriptor)
-            except OSError:
-                pass
-            raise
-        with stream:
-            stream.write(content)
-            os.fchmod(stream.fileno(), mode)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temporary, target)
-        dir_flags = os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC
-        directory = os.open(target.parent, dir_flags)
-        try:
-            os.fsync(directory)
+                stream = os.fdopen(descriptor, "wb")
+            except BaseException:
+                try:
+                    os.close(descriptor)
+                except OSError:
+                    pass
+                raise
+            with stream:
+                stream.write(content)
+                os.fchmod(stream.fileno(), mode)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temporary, target)
+            os.fsync(dir_fd)
         finally:
-            try:
-                os.close(directory)
-            except OSError:
-                pass
+            temporary.unlink(missing_ok=True)
     finally:
-        temporary.unlink(missing_ok=True)
+        try:
+            os.close(dir_fd)
+        except OSError:
+            pass
 
 
 def restore_local_file(path: Path, migration: LocalFileMigration) -> None:
@@ -560,6 +612,12 @@ def _release_json(result: subprocess.CompletedProcess[str]) -> object | None:
     if not _succeeded(result):
         return None
     if not isinstance(result.stdout, str):
+        return None
+    if (
+        len(result.stdout) > MAX_RELEASE_JSON_BYTES
+        or len(result.stdout.encode("utf-8", errors="replace"))
+        > MAX_RELEASE_JSON_BYTES
+    ):
         return None
     try:
         return _loads_strict_json(result.stdout)
@@ -1075,12 +1133,31 @@ class OpsReleaseLock:
             raise ReleaseError("lock path must be a path") from exc
         if not isinstance(path_str, str) or _has_control_chars(path_str):
             raise ReleaseError("lock path must not contain NUL or control characters")
-        self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        if not self.path.parent.is_symlink():
+        try:
+            parent_info = os.lstat(self.path.parent)
+        except FileNotFoundError:
             try:
-                os.chmod(self.path.parent, 0o700)
-            except OSError:
-                pass
+                self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                parent_info = os.lstat(self.path.parent)
+            except OSError as exc:
+                raise ReleaseError(
+                    "could not create ops-release lock directory: "
+                    f"{_sanitize_text(str(exc))}"
+                ) from exc
+        except OSError as exc:
+            raise ReleaseError(
+                "could not inspect ops-release lock directory: "
+                f"{_sanitize_text(str(exc))}"
+            ) from exc
+        if not stat.S_ISDIR(parent_info.st_mode):
+            raise ReleaseError(
+                "ops-release lock parent must be a real non-symlink directory: "
+                f"{_sanitize_text(str(self.path.parent))}"
+            )
+        try:
+            os.chmod(self.path.parent, 0o700)
+        except OSError:
+            pass
         flags = os.O_RDWR | os.O_CREAT | _O_NOFOLLOW | _O_NONBLOCK | _O_CLOEXEC
         try:
             fd = os.open(path_str, flags, 0o600)
@@ -1218,7 +1295,13 @@ def main(argv: list[str] | None = None) -> int:
     except KeyboardInterrupt:
         print("ERROR: interrupted", file=sys.stderr)
         return 130
-    except (OSError, ReleaseError, json.JSONDecodeError, ValueError) as exc:
+    except (
+        OSError,
+        ReleaseError,
+        json.JSONDecodeError,
+        ValueError,
+        RecursionError,
+    ) as exc:
         message = _sanitize_text(str(exc))
         print(f"ERROR: {message}", file=sys.stderr)
         # Map "active claim" collisions to EX_TEMPFAIL for scripting.
