@@ -512,11 +512,12 @@ class VersionAndGuideTests(unittest.TestCase):
             fake_helper = pathlib.Path(tmp) / "quiet-mac-root"
             fake_helper.write_text("#!/bin/sh\n", encoding="utf-8")
             with mock.patch.object(qm.shutil, "which", return_value="/usr/local/bin/sudo-ask"), \
-                    mock.patch.object(qm.subprocess, "run", side_effect=fake_run), \
+                    mock.patch.object(qm, "_run_bounded", side_effect=fake_run), \
                     mock.patch.object(qm, "HELPER", fake_helper):
                 qm.remove_root_files()
         self.assertEqual(len(seen), 1)
         self.assertEqual(seen[0][:4], ["sudo-ask", "--no-window", "-k", "/bin/rm"])
+        self.assertIn("--", seen[0])
         self.assertIn(str(qm.SUDOERS), seen[0])
 
         seen.clear()
@@ -524,11 +525,12 @@ class VersionAndGuideTests(unittest.TestCase):
             fake_helper = pathlib.Path(tmp) / "quiet-mac-root"
             fake_helper.write_text("#!/bin/sh\n", encoding="utf-8")
             with mock.patch.object(qm.shutil, "which", return_value=None), \
-                    mock.patch.object(qm.subprocess, "run", side_effect=fake_run), \
+                    mock.patch.object(qm, "_run_bounded", side_effect=fake_run), \
                     mock.patch.object(qm, "HELPER", fake_helper):
                 qm.remove_root_files()
         self.assertEqual(len(seen), 1)
         self.assertEqual(seen[0][:3], ["sudo", "-k", "/bin/rm"])
+        self.assertIn("--", seen[0])
         self.assertNotIn("--no-window", seen[0])
 
         # Verify source wiring: --install-root and remove_root_files use fresh=True;
@@ -538,6 +540,620 @@ class VersionAndGuideTests(unittest.TestCase):
         self.assertEqual(src.count("_sudo_prefix()"), 3)
         self.assertIn("*_sudo_prefix(fresh=True),\n                python,\n                str(Path(__file__).resolve()),\n                \"--install-root\"", src)
         self.assertIn("*_sudo_prefix(fresh=True),\n            \"/bin/rm\"", src)
+
+
+def _join(*parts: str) -> str:
+    return "".join(parts)
+
+
+class _StrSub(str):
+    pass
+
+
+class _IntSub(int):
+    pass
+
+
+class _FloatSub(float):
+    pass
+
+
+class _DictSub(dict):
+    pass
+
+
+class BoundedSubprocessTests(unittest.TestCase):
+    def test_valid_run_captures_stdout_and_stderr(self) -> None:
+        res = qm._run_bounded(
+            [sys.executable, "-c", "import sys; print('hi'); print('err', file=sys.stderr)"],
+            timeout=5,
+            max_bytes=1024,
+        )
+        self.assertEqual(res.returncode, 0)
+        self.assertEqual(res.stdout.strip(), "hi")
+        self.assertEqual(res.stderr.strip(), "err")
+
+    def test_combined_byte_cap_kills_and_raises(self) -> None:
+        import errno
+
+        with self.assertRaises(OSError) as ctx:
+            qm._run_bounded(
+                [
+                    sys.executable,
+                    "-c",
+                    "import sys; sys.stdout.write('a'*4096); sys.stderr.write('b'*4096)",
+                ],
+                timeout=5,
+                max_bytes=512,
+            )
+        self.assertEqual(ctx.exception.errno, errno.EFBIG)
+
+    def test_timeout_kills_process_group_and_grandchild(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            pid_file = pathlib.Path(tmp) / "child.pid"
+            code = (
+                "import os, subprocess, sys, time; "
+                "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)']); "
+                f"open({str(pid_file)!r}, 'w').write(str(p.pid)); "
+                "time.sleep(30)"
+            )
+            with self.assertRaises(subprocess.TimeoutExpired):
+                qm._run_bounded([sys.executable, "-c", code], timeout=0.4, max_bytes=4096)
+            if pid_file.exists():
+                import time as _time
+
+                child_pid = int(pid_file.read_text(encoding="utf-8").strip())
+                dead = False
+                deadline = _time.monotonic() + 1.5
+                while _time.monotonic() < deadline:
+                    try:
+                        os.kill(child_pid, 0)
+                    except ProcessLookupError:
+                        dead = True
+                        break
+                    stat_path = pathlib.Path(f"/proc/{child_pid}/stat")
+                    if stat_path.exists():
+                        parts = stat_path.read_text(encoding="utf-8").split()
+                        if len(parts) > 2 and parts[2] == "Z":
+                            dead = True
+                            break
+                    _time.sleep(0.05)
+                self.assertTrue(dead, f"grandchild {child_pid} still alive")
+
+    def test_none_pipes_raise_runtime_error(self) -> None:
+        from unittest import mock
+
+        class FakeProc:
+            pid = 999999
+            stdout = None
+            stderr = None
+            returncode = 0
+
+            def wait(self, timeout=None):
+                return 0
+
+            def poll(self):
+                return 0
+
+        with mock.patch.object(qm.subprocess, "Popen", return_value=FakeProc()), \
+                mock.patch.object(qm.os, "killpg"), \
+                self.assertRaises(RuntimeError):
+            qm._run_bounded([sys.executable, "-c", "pass"], timeout=5)
+
+    def test_strict_timeout_validation(self) -> None:
+        for bad in (
+            True,
+            False,
+            _IntSub(5),
+            _FloatSub(5.0),
+            float("nan"),
+            float("inf"),
+            float("-inf"),
+            0,
+            0.0,
+            -1,
+            -0.5,
+            10**400,
+            "5",
+            None,
+        ):
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                qm._validate_timeout(bad)
+
+    def test_argv_validation(self) -> None:
+        for bad in ([], (), [""], ["ok\x00bad"], [123], "echo"):
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                qm._run_bounded(bad, timeout=5)
+
+
+class PlistGuardTests(unittest.TestCase):
+    def test_write_and_load_plist_atomic_0600(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp) / "agent.plist"
+            payload = {"Label": "com.example.test", "RunAtLoad": True, "Count": 3}
+            qm._write_plist(path, payload)
+            self.assertEqual(stat.S_IMODE(path.lstat().st_mode), 0o600)
+            loaded = qm._load_plist_file(path)
+            self.assertEqual(loaded, payload)
+
+    def test_load_rejects_oversized_malformed_entity_symlink_and_deep_plist(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = pathlib.Path(tmp)
+            big = base / "big.plist"
+            big.write_bytes(b"a" * 2048)
+            with self.assertRaises(ValueError):
+                qm._load_plist_file(big, max_bytes=1024)
+
+            bad_xml = base / "bad.plist"
+            bad_xml.write_bytes(b"<plist><dict><key>a</key></plist>")
+            with self.assertRaises(ValueError):
+                qm._load_plist_file(bad_xml)
+
+            entity = base / "ent.plist"
+            entity.write_bytes(
+                b'<?xml version="1.0"?><!DOCTYPE plist [<!ENTITY x "y">]>'
+                b"<plist><dict><key>a</key><string>&x;</string></dict></plist>"
+            )
+            with self.assertRaises(ValueError):
+                qm._load_plist_file(entity)
+
+            deep_n = qm._MAX_PLIST_DEPTH + 4
+            deep = base / "deep.plist"
+            deep.write_bytes(
+                b'<?xml version="1.0"?><plist version="1.0">'
+                + b"<array>" * deep_n
+                + b"<integer>1</integer>"
+                + b"</array>" * deep_n
+                + b"</plist>"
+            )
+            with self.assertRaises(ValueError):
+                qm._load_plist_file(deep)
+
+            real = base / "real.plist"
+            qm._write_plist(real, {"ok": True})
+            link = base / "link.plist"
+            link.symlink_to(real)
+            with self.assertRaises(OSError):
+                qm._load_plist_file(link)
+
+    def test_dump_rejects_bad_types_nan_nul_and_deep_structures(self) -> None:
+        for bad in (
+            _DictSub({"a": 1}),
+            {"a": _IntSub(1)},
+            {"a": _StrSub("x")},
+            {"a": float("nan")},
+            {"a": float("inf")},
+            {"bad\x00key": "v"},
+            {123: "v"},
+        ):
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                qm._dump_plist_bytes(bad)
+        nested: dict = {"v": 1}
+        for _ in range(qm._MAX_PLIST_DEPTH + 2):
+            nested = {"n": nested}
+        with self.assertRaises(ValueError):
+            qm._dump_plist_bytes(nested)
+
+
+class DirFdLockAndAtomicIOTests(unittest.TestCase):
+    def test_with_lock_exclusive_0600_and_rejects_symlink(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            prev = os.environ.get("QUIET_MAC_HOME")
+            os.environ["QUIET_MAC_HOME"] = tmp
+            try:
+                first = qm.with_lock("enforce.lock")
+                self.assertIsNotNone(first)
+                try:
+                    lock_path = pathlib.Path(tmp) / ".local/state/quiet-mac/enforce.lock"
+                    self.assertEqual(stat.S_IMODE(lock_path.lstat().st_mode), 0o600)
+                    second = qm.with_lock("enforce.lock")
+                    self.assertIsNone(second)
+                finally:
+                    first.close()
+                outside = pathlib.Path(tmp) / "outside"
+                outside.write_text("x", encoding="utf-8")
+                sym_lock = pathlib.Path(tmp) / ".local/state/quiet-mac/sym.lock"
+                sym_lock.symlink_to(outside)
+                with self.assertRaises(OSError):
+                    qm.with_lock("sym.lock")
+            finally:
+                if prev is None:
+                    os.environ.pop("QUIET_MAC_HOME", None)
+                else:
+                    os.environ["QUIET_MAC_HOME"] = prev
+
+    def test_atomic_write_0600_replaces_symlink_without_modifying_target(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = pathlib.Path(tmp)
+            target = base / "victim"
+            target.write_bytes(b"keep-me")
+            link = base / "dest"
+            link.symlink_to(target)
+            qm._atomic_write_bytes(link, b"new-data")
+            self.assertFalse(link.is_symlink())
+            self.assertEqual(link.read_bytes(), b"new-data")
+            self.assertEqual(stat.S_IMODE(link.lstat().st_mode), 0o600)
+            self.assertEqual(target.read_bytes(), b"keep-me")
+
+    def test_fsync_dir_fd_tolerates_expected_errnos_only(self) -> None:
+        import errno
+        from unittest import mock
+
+        for code in (errno.EINVAL, errno.EROFS, errno.ENOTSUP, errno.EOPNOTSUPP):
+            with mock.patch.object(qm.os, "fsync", side_effect=OSError(code, "ignored")):
+                qm._fsync_dir_fd(0)
+        with mock.patch.object(qm.os, "fsync", side_effect=OSError(errno.EIO, "boom")), \
+                self.assertRaises(OSError):
+            qm._fsync_dir_fd(0)
+
+    def test_unlink_safe_handles_symlink_regular_dir_and_missing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = pathlib.Path(tmp)
+            outside = base / "keep"
+            outside.write_text("safe", encoding="utf-8")
+            link = base / "sym"
+            link.symlink_to(outside)
+            self.assertTrue(qm._unlink_safe(link))
+            self.assertFalse(link.is_symlink())
+            self.assertEqual(outside.read_text(encoding="utf-8"), "safe")
+            self.assertFalse(qm._unlink_safe(base / "absent", missing_ok=True))
+            sub = base / "sub"
+            sub.mkdir()
+            with self.assertRaises(IsADirectoryError):
+                qm._unlink_safe(sub)
+
+    def test_empty_store_dir_and_rmtree_pinned_preserve_symlink_target(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = pathlib.Path(tmp)
+            store = base / "store"
+            store.mkdir()
+            (store / "a").write_bytes(b"12345")
+            sub = store / "sub"
+            sub.mkdir()
+            (sub / "b").write_bytes(b"6789")
+            outside = base / "outside"
+            outside.write_text("keep", encoding="utf-8")
+            (store / "link").symlink_to(outside)
+            dir_fd = qm._open_dir_walk(store, create=False)
+            try:
+                self.assertEqual(qm._empty_store_dir(dir_fd, only_over=100), 0)
+                removed = qm._empty_store_dir(dir_fd, only_over=0)
+                self.assertEqual(removed, 3)
+            finally:
+                os.close(dir_fd)
+            self.assertEqual(list(store.iterdir()), [])
+            self.assertEqual(outside.read_text(encoding="utf-8"), "keep")
+            nested = base / "rmtree-target"
+            (nested / "child").mkdir(parents=True)
+            (nested / "child" / "f").write_text("bye", encoding="utf-8")
+            (nested / "sym").symlink_to(outside)
+            qm._rmtree_pinned(nested)
+            self.assertFalse(nested.exists())
+            self.assertEqual(outside.read_text(encoding="utf-8"), "keep")
+
+    def test_macos_root_alias_allowlist_and_modes(self) -> None:
+        import errno
+        import types
+        from unittest import mock
+
+        for part, target_mode in (("var", 0o755), ("etc", 0o755), ("tmp", 0o1777)):
+            for tgt in (f"private/{part}", f"/private/{part}"):
+                seen_flags = []
+
+                def fake_open(name, flags, dir_fd=None, _seen=seen_flags):
+                    _seen.append((name, flags))
+                    return 10 if name == "private" else 11
+
+                def fake_lstat(name, dir_fd=None):
+                    return types.SimpleNamespace(
+                        st_mode=stat.S_IFLNK | 0o755, st_uid=0
+                    )
+
+                def fake_fstat(fd, _tm=target_mode):
+                    if fd == 10:
+                        return types.SimpleNamespace(
+                            st_mode=stat.S_IFDIR | 0o755, st_uid=0
+                        )
+                    return types.SimpleNamespace(
+                        st_mode=stat.S_IFDIR | _tm, st_uid=0
+                    )
+
+                with mock.patch.object(qm.sys, "platform", "darwin"), \
+                        mock.patch.object(qm.os, "lstat", side_effect=fake_lstat), \
+                        mock.patch.object(qm.os, "readlink", return_value=tgt), \
+                        mock.patch.object(qm.os, "open", side_effect=fake_open), \
+                        mock.patch.object(qm.os, "fstat", side_effect=fake_fstat), \
+                        mock.patch.object(qm.os, "close"):
+                    fd = qm._open_macos_root_alias(3, part, qm._DIR_OPEN_FLAGS)
+                self.assertEqual(fd, 11)
+                self.assertEqual([n for n, _ in seen_flags], ["private", part])
+                for _, fl in seen_flags:
+                    self.assertTrue(fl & os.O_NOFOLLOW)
+
+        # Reject non-darwin, non-allowlisted part, bad target, non-root, bad modes.
+        with mock.patch.object(qm.sys, "platform", "linux"):
+            with self.assertRaises(OSError) as ctx:
+                qm._open_macos_root_alias(3, "var", qm._DIR_OPEN_FLAGS)
+            self.assertEqual(ctx.exception.errno, errno.ELOOP)
+
+        with mock.patch.object(qm.sys, "platform", "darwin"):
+            with self.assertRaises(OSError):
+                qm._open_macos_root_alias(3, "usr", qm._DIR_OPEN_FLAGS)
+            with mock.patch.object(
+                qm.os,
+                "lstat",
+                return_value=types.SimpleNamespace(st_mode=stat.S_IFLNK | 0o755, st_uid=501),
+            ), self.assertRaises(PermissionError):
+                qm._open_macos_root_alias(3, "var", qm._DIR_OPEN_FLAGS)
+            with mock.patch.object(
+                qm.os,
+                "lstat",
+                return_value=types.SimpleNamespace(st_mode=stat.S_IFLNK | 0o755, st_uid=0),
+            ), mock.patch.object(qm.os, "readlink", return_value="evil/var"), \
+                    self.assertRaises(OSError):
+                qm._open_macos_root_alias(3, "var", qm._DIR_OPEN_FLAGS)
+            with mock.patch.object(
+                qm.os,
+                "lstat",
+                return_value=types.SimpleNamespace(st_mode=stat.S_IFLNK | 0o755, st_uid=0),
+            ), mock.patch.object(qm.os, "readlink", return_value="private/tmp"), \
+                    mock.patch.object(qm.os, "open", side_effect=[10, 11]), \
+                    mock.patch.object(qm.os, "close"), \
+                    mock.patch.object(
+                        qm.os,
+                        "fstat",
+                        side_effect=[
+                            types.SimpleNamespace(st_mode=stat.S_IFDIR | 0o755, st_uid=0),
+                            types.SimpleNamespace(st_mode=stat.S_IFDIR | 0o777, st_uid=0),
+                        ],
+                    ), \
+                    self.assertRaises(PermissionError):
+                qm._open_macos_root_alias(3, "tmp", qm._DIR_OPEN_FLAGS)
+            with mock.patch.object(
+                qm.os,
+                "lstat",
+                return_value=types.SimpleNamespace(st_mode=stat.S_IFLNK | 0o755, st_uid=0),
+            ), mock.patch.object(qm.os, "readlink", return_value="private/var"), \
+                    mock.patch.object(qm.os, "open", side_effect=[10, 11]), \
+                    mock.patch.object(qm.os, "close"), \
+                    mock.patch.object(
+                        qm.os,
+                        "fstat",
+                        side_effect=[
+                            types.SimpleNamespace(st_mode=stat.S_IFDIR | 0o755, st_uid=0),
+                            types.SimpleNamespace(st_mode=stat.S_IFDIR | 0o1777, st_uid=0),
+                        ],
+                    ), \
+                    self.assertRaises(PermissionError):
+                qm._open_macos_root_alias(3, "var", qm._DIR_OPEN_FLAGS)
+
+    def test_log_line_and_recent_log_hits_sanitize_and_protect_0600(self) -> None:
+        secret_val = _join("TOK", "_SECRET_42")
+        with tempfile.TemporaryDirectory() as tmp:
+            prev = os.environ.get("QUIET_MAC_HOME")
+            os.environ["QUIET_MAC_HOME"] = tmp
+            try:
+                qm.log_line(
+                    "enforce.log",
+                    _join("failed \x1b[31mhttps://u:", secret_val, "@evil.test/p\nnext"),
+                )
+                log_path = pathlib.Path(tmp) / "Library/Logs/quiet-mac/enforce.log"
+                self.assertEqual(stat.S_IMODE(log_path.lstat().st_mode), 0o600)
+                body = log_path.read_text(encoding="utf-8")
+                self.assertNotIn(secret_val, body)
+                self.assertNotIn("\x1b", body)
+                hits = qm.recent_log_hits()
+                self.assertEqual(len(hits), 1)
+                self.assertNotIn(secret_val, hits[0])
+                outside = pathlib.Path(tmp) / "outside.log"
+                outside.write_text("orig", encoding="utf-8")
+                (log_path.parent / "sym.log").symlink_to(outside)
+                with self.assertRaises(OSError):
+                    qm.log_line("sym.log", "boom")
+                self.assertEqual(outside.read_text(encoding="utf-8"), "orig")
+            finally:
+                if prev is None:
+                    os.environ.pop("QUIET_MAC_HOME", None)
+                else:
+                    os.environ["QUIET_MAC_HOME"] = prev
+
+
+class EnvAndValidationTests(unittest.TestCase):
+    def test_env_absent_fallback_and_present_invalid_fail_closed(self) -> None:
+        from unittest import mock
+
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(qm.home_dir(), pathlib.Path(qm.os.path.expanduser("~")))
+            self.assertEqual(qm.policy_path().name, "daemons.tsv")
+            self.assertFalse(qm._env_flag("QUIET_MAC_NO_WAIT"))
+
+        for bad in (_StrSub("/good"), "", "rel/path", "/a/../b", "/a\nb", "/a\x00b"):
+            with mock.patch.object(qm.os, "environ", {"QUIET_MAC_HOME": bad}), \
+                    self.assertRaises(ValueError, msg=repr(bad)):
+                qm.home_dir()
+            with mock.patch.object(qm.os, "environ", {"HOME": bad}), \
+                    self.assertRaises(ValueError, msg=repr(bad)):
+                qm.home_dir()
+            with mock.patch.object(qm.os, "environ", {"QUIET_MAC_POLICY": bad}), \
+                    self.assertRaises(ValueError, msg=repr(bad)):
+                qm.policy_path()
+            with mock.patch.object(qm.os, "environ", {"QUIET_MAC_PYTHON": bad}), \
+                    self.assertRaises(ValueError, msg=repr(bad)):
+                qm.agent_python()
+
+        for bad_flag in (_StrSub("1"), "", "maybe", "1\n"):
+            with mock.patch.object(qm.os, "environ", {"QUIET_MAC_NO_NOTIFY": bad_flag}), \
+                    self.assertRaises(ValueError, msg=repr(bad_flag)):
+                qm._env_flag("QUIET_MAC_NO_NOTIFY")
+
+    def test_strict_newline_splitting_and_policy_control_char_rejection(self) -> None:
+        for sep in ("\r", "\x0b", "\x0c", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029"):
+            self.assertEqual(qm._split_lines(f"a{sep}b"), [f"a{sep}b"])
+            self.assertEqual(qm._split_lines_keepends(f"a{sep}b"), [f"a{sep}b"])
+        self.assertEqual(qm._split_lines("a\nb\r\n"), ["a", "b"])
+        with tempfile.TemporaryDirectory() as tmp:
+            p = pathlib.Path(tmp) / "daemons.tsv"
+            p.write_text(
+                "freeze\tgui\tcom.apple.suggestd\tok\x85freeze\tgui\tcom.apple.cloudd\tbad\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                qm.load_policy(p)
+
+    def test_exact_type_checks_on_sudoers_and_proc_info(self) -> None:
+        for bad in (_StrSub("ada"), "", "-rf", "ALL", "Defaults", "ada:x", "ada\nb"):
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                qm.sudoers_text(bad)
+        self.assertEqual(qm.proc_info(True), (False, None, None))
+        self.assertEqual(qm.proc_info(_IntSub(42)), (False, None, None))
+        self.assertEqual(qm.proc_info(0), (False, None, None))
+
+
+class SanitizerAndBenchmarkTests(unittest.TestCase):
+    def test_secret_probes_idempotent_and_no_double_brackets(self) -> None:
+        tok = _join("SUP", "ER_SEC", "RET_999")
+        ex_id = _join("EX", "ID1")
+        pem_b = _join("-----", "BEGIN ")
+        pem_e = _join("-----", "END ")
+        auth_h = _join("Author", "ization: ")
+        pauth_h = _join("Proxy-Author", "ization: ")
+        probes = [
+            (_join("https://user:", tok, "@example.test/path"), tok),
+            (_join("https://user:a,b;c", tok, "@example.test/path"), tok),
+            (_join("https://user:p1@example.test/a,https://u2:", tok, "@evil.test/b"), tok),
+            (_join("https://user:p1@example.test/a;https://u2:", tok, "@evil.test/b"), tok),
+            (_join("https://example.test/r?u=go_https://u:", tok, "@evil.test/x"), tok),
+            (_join("https://u:p@s/", tok, "@evil.test/p"), tok),
+            (_join("https://u:p@s.test/", tok, "@evil.test/p"), tok),
+            (_join("u:p@s/", tok, "@evil.test/p"), tok),
+            (_join("u:p@s.test/", tok, "@evil.test/p"), tok),
+            (_join("alice/", ex_id, "@evil.test"), ex_id),
+            (_join("https://alice/", ex_id, "@evil.test/x"), ex_id),
+            (_join(tok, ":/@example.test"), tok),
+            (_join("https://", tok, ":/@example.test"), tok),
+            (_join(tok, "://@example.test"), tok),
+            (_join("https://", tok, "://@example.test"), tok),
+            (_join("https://example.test/app;jsessionid=", tok, ";v=1"), tok),
+            (_join("https://example.test/app;phpsessid=", tok, "/next"), tok),
+            (_join("/app;sessionid=", tok, "?page=2"), tok),
+            (_join("https://example.test/p?access%255Ftoken=", tok), tok),
+            (_join("?access%255Ftoken=", tok), tok),
+            (_join("?next=https%253A%252F%252Fu%253A", tok, "%2540evil.test%252Fp"), tok),
+            (_join("%2523token%253D", tok), tok),
+            (_join("https://example.test/p%2523access_token%253D", tok), tok),
+            (_join("https://example.test/p?next=a%26token%3D", tok, "&page=2"), tok),
+            (_join("https://example.test/p?token=", tok, "&page=2"), tok),
+            (_join("https://example.test/p#access_token=", tok), tok),
+            (_join("#token=", tok), tok),
+            (_join("https://u%3A", tok, "%40evil.test/p"), tok),
+            (_join("https://example.test/p?x_amz_signature=", tok), tok),
+            (_join("https://example.test/p?api-key=", tok), tok),
+            (_join("https://example.test/p?client_secret=", tok), tok),
+            (_join("https://example.test/p?token=https://u:", tok, "@evil.test/x"), tok),
+            (_join("https://u:p@example.test/a,https://u2:", tok, "@evil.test/b"), tok),
+            (_join("https://u:p@a.test/x,usr://@b.test?token=", tok), tok),
+            (_join(auth_h, "Z"), " Z"),
+            (_join(auth_h, "abc"), "abc"),
+            (_join(auth_h, "Bea", "rer ", tok), tok),
+            (_join(pauth_h, "Ba", "sic ", tok), tok),
+            (_join(auth_h, "CustomScheme ", tok), tok),
+            (_join(auth_h, '"quoted \\"', tok, '\\""'), tok),
+            (_join(auth_h, 'CustomScheme "a\\"b, ', tok, '"'), tok),
+            (_join(auth_h, "Dig", 'est username="alice", realm="r@example.test", ', "resp", 'onse="', tok, '"'), tok),
+            (_join(auth_h, "Ha", 'wk id="1", ts="2", mac="', tok, '=="'), tok),
+            (_join(auth_h, "AWS4-HMAC-", "SHA256 ", "Cred", "ential=", ex_id, "/2026/us/s3/", "aws4_req", "uest, SignedHeaders=host;x-amz-date, ", "Sig", "nature=", tok), tok),
+            (_join(pem_b, "PRI", "VATE KEY-----\n", tok, "\n", pem_e, "PRI", "VATE KEY-----"), tok),
+            (_join("err ", pem_b, "RSA PRI", "VATE KEY"), pem_b),
+            (_join("err ", pem_b), pem_b),
+            (_join("err ", pem_b, "PRI", "VATE KEY-----\n", tok), tok),
+        ]
+        self.assertGreaterEqual(len(probes), 46)
+        for inp, needle in probes:
+            out = qm._sanitize_text(inp)
+            out2 = qm._sanitize_text(out)
+            self.assertNotIn(needle, out, inp)
+            self.assertEqual(out, out2, inp)
+            self.assertNotIn("]]", out, inp)
+        self.assertEqual(qm._sanitize_text(_join(auth_h, "Z")), _join(auth_h, "[REDACTED]"))
+
+    def test_ansi_and_control_probes(self) -> None:
+        cases = [
+            ("\x1b[31mred\x1b[0m", "red"),
+            ("\x1b[?25lhi\x1b[?25h", "hi"),
+            ("\x1b[0 qok", "ok"),
+            ("\x1b[31", ""),
+            ("\x1b[31;1\x1b[0mok", "ok"),
+            ("\x1b[31;1\x18ok", "ok"),
+            ("\x1b[31;1\x1aok", "ok"),
+            ("\x1b[31;1\nok", "\nok"),
+            ("\x9b31mhi\x9b0m", "hi"),
+            ("\x9b12", ""),
+            ("\x9b12\x9b0mok", "ok"),
+            ("\x1b]0;line1\nline2\x07ok", "ok"),
+            ("\x1b]0;line1\nline2\x1b\\ok", "ok"),
+            ("\x1b]0;line1\nline2\x9cok", "ok"),
+            ("\x9d0;line1\nline2\x07ok", "ok"),
+            ("\x1bPline1\nline2\x1b\\ok", "ok"),
+            ("\x90dcs\x9cok", "ok"),
+            ("\x1bXsos\x1b\\ok", "ok"),
+            ("\x98sos\x9cok", "ok"),
+            ("\x1b^pm\x1b\\ok", "ok"),
+            ("\x9epm\x9cok", "ok"),
+            ("\x1b_apc\x1b\\ok", "ok"),
+            ("\x9fapc\x9cok", "ok"),
+            ("\x1b/def", "/def"),
+            ("\x1b(Bhi", "hi"),
+            ("a\x00b\x07c\x08d\x0be\x0cf\rg\x7fh\x80i\x85j\x9ck", "abcdefghijk"),
+        ]
+        self.assertGreaterEqual(len(cases), 22)
+        for inp, exp in cases:
+            self.assertEqual(qm._sanitize_text(inp), exp, repr(inp))
+
+    def test_preservation_probes(self) -> None:
+        cases = [
+            "[::1]:8080/@alice/repo",
+            "intranet:8080/@alice/repo",
+            "@alice/repo",
+            "https://example.test/@alice/repo",
+            "Unauthorized: bad",
+            "#section-2",
+            "?page=2&sort=asc",
+        ]
+        self.assertEqual(len(cases), 7)
+        for inp in cases:
+            self.assertEqual(qm._sanitize_text(inp), inp, inp)
+
+    def test_50k_linear_time_benchmarks(self) -> None:
+        import time
+
+        pem_b = _join("-----", "BEGIN ")
+        auth_h = _join("Author", "ization: ")
+        benches = [
+            ("comma_urls_50k", "https://a.test/x," * 3000),
+            ("semi_urls_50k", "https://u:p@a.test/x;" * 2400),
+            ("comma_auth_urls_50k", "https://u:p@a.test/x," * 2400),
+            ("at_slash_50k", "a@b.test/" * 5556),
+            ("pct25_50k", "%25" * 16667),
+            ("qf_50k", "?a=1&" * 10000),
+            ("pem_begin_5950", pem_b * 5950),
+            ("pem_begin_space_5950", (pem_b + " ") * 5000),
+            ("ansi_csi_50k", "\x1b[31m" * 10000),
+            ("ansi_unterm_csi_50k", "\x1b[" + "1;" * 25000),
+            ("auth_50k", auth_h * 3500),
+            ("matrix_50k", ";a=1" * 12500),
+            ("nested_scheme_50k", "a://" * 12500),
+            ("plain_50k", "hello world " * 4200),
+            ("pct_mixed_50k", "a%25b" * 10000),
+            ("slash_at_50k", "/@alice/repo " * 3900),
+            ("amp_kv_50k", "a=1&" * 12500),
+            ("colon_50k", "k:v " * 12500),
+        ]
+        self.assertEqual(len(benches), 18)
+        for name, payload in benches:
+            t0 = time.perf_counter()
+            qm._sanitize_text(payload)
+            elapsed = time.perf_counter() - t0
+            self.assertLess(elapsed, 0.1, f"{name} took {elapsed:.4f}s")
 
 
 if __name__ == "__main__":
