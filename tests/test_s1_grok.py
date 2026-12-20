@@ -587,11 +587,15 @@ class TestScan(AdapterTestCase):
             stdout, stderr = proc.communicate(timeout=20)
         finally:
             try:
-                try:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                except (ProcessLookupError, PermissionError):
-                    pass
-                if proc.poll() is None:
+                # Only signal/reap while proc.returncode is None (leader unreaped,
+                # so its PID/PGID cannot be reused yet). This still fires on
+                # TimeoutExpired (including if the leader is a zombie whose
+                # grandchild still holds stdout/stderr open).
+                if proc.returncode is None:
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except (ProcessLookupError, PermissionError):
+                        pass
                     proc.communicate(timeout=5)
             finally:
                 os.close(ready_fd)
