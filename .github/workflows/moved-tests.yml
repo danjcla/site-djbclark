@@ -73,7 +73,7 @@ jobs:
         uses: actions/checkout@v7
         with:
           repository: frdminc/djbclark-ade
-          ref: 2fcd0bee1a9e0f585a20caaa29f0692dcef58aa6
+          ref: 520f79d6e00aacaec752373e9daae142c9cd0aec
           path: .ci-ade
           persist-credentials: false
       - name: Verify fleet offload placement
