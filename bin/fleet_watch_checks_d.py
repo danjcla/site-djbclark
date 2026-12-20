@@ -10,8 +10,9 @@ Environment:
   FLEET_WATCH_STATE                   state directory (default ~/.local/state/fleet-watch)
   FLEET_WATCH_CHECKS_D_TIMEOUT        per-script timeout in seconds (default 60, 1..300)
   FLEET_WATCH_CHECKS_D_TOTAL_TIMEOUT  total pass timeout in seconds (default 180, 1..600)
-  FLEET_WATCH_CHECKS_D_FAIL_AFTER     consecutive failures before Hermes alert (default 3, 1..100)
-  HERMES_BIN / HERMES_PING_TARGET     Hermes binary and target (inherited from fleet-watch)
+  FLEET_WATCH_CHECKS_D_FAIL_AFTER        consecutive failures before Hermes alert (default 3, 1..100)
+  FLEET_WATCH_CHECKS_D_UNCHECKABLE_AFTER consecutive uncheckable runs before Hermes alert (default 3, 1..100)
+  HERMES_BIN / HERMES_PING_TARGET        Hermes binary and target (inherited from fleet-watch)
 
 Security and isolation invariants:
   - <state-dir> is opened by descriptor-walking every path component from `/` using
@@ -980,6 +981,7 @@ def cmd_run(
                     msg = f"checks.d: {name} failed {rec['failures']}x ({status_lbl})"
                     if _send_ping(msg, deadline_mono=pass_deadline):
                         rec["alerted"] = True
+                        rec["uncheckable_alerted"] = False
                 if int(rec.get("uncheckable_streak", 0)) >= uncheckable_after and not rec.get("uncheckable_alerted"):
                     msg = f"checks.d: {name} uncheckable {rec['uncheckable_streak']}x"
                     if _send_ping(msg, deadline_mono=pass_deadline):
@@ -1071,7 +1073,8 @@ def cmd_run(
                     rec["last_status"] = status_label
                     rec["last_failure_status"] = status_label
                     rec["uncheckable_streak"] = 0
-                    rec["uncheckable_alerted"] = False
+                    if rec.get("alerted"):
+                        rec["uncheckable_alerted"] = False
                     if show_output and not scheduled and detail:
                         print(f"checks.d: {e.name} {status_label}: {detail}", file=sys.stderr)
                     else:
@@ -1105,6 +1108,7 @@ def cmd_run(
                     if rec is not None:
                         if kind == "alert":
                             rec["alerted"] = True
+                            rec["uncheckable_alerted"] = False
                         elif kind == "recover":
                             rec["alerted"] = False
                             rec["uncheckable_alerted"] = False
@@ -1150,6 +1154,7 @@ def main(argv: list[str] | None = None) -> int:
     script_timeout = _env_float("FLEET_WATCH_CHECKS_D_TIMEOUT", DEFAULT_SCRIPT_TIMEOUT, MIN_SCRIPT_TIMEOUT, MAX_SCRIPT_TIMEOUT)
     total_timeout = _env_float("FLEET_WATCH_CHECKS_D_TOTAL_TIMEOUT", DEFAULT_TOTAL_TIMEOUT, MIN_SCRIPT_TIMEOUT, MAX_TOTAL_TIMEOUT)
     fail_after = _env_int("FLEET_WATCH_CHECKS_D_FAIL_AFTER", DEFAULT_FAIL_AFTER, 1, 100)
+    uncheckable_after = _env_int("FLEET_WATCH_CHECKS_D_UNCHECKABLE_AFTER", DEFAULT_UNCHECKABLE_AFTER, 1, 100)
 
     if args.scheduled and args.cmd is None:
         return cmd_run(
@@ -1160,6 +1165,7 @@ def main(argv: list[str] | None = None) -> int:
             script_timeout=script_timeout,
             total_timeout=total_timeout,
             fail_after=fail_after,
+            uncheckable_after=uncheckable_after,
         )
     if args.cmd == "ls":
         return cmd_ls(state_dir)
@@ -1182,6 +1188,7 @@ def main(argv: list[str] | None = None) -> int:
             script_timeout=script_timeout,
             total_timeout=total_timeout,
             fail_after=fail_after,
+            uncheckable_after=uncheckable_after,
         )
     parser.print_help()
     return 2
