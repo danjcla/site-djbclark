@@ -68,6 +68,7 @@ _MAX_JSON_DEPTH = 64
 _MAX_TIMEOUT_S = 3600
 _O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
 _O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
+_O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 
 
@@ -92,14 +93,17 @@ def _validate_int(value: object, label: str, *, minimum: int) -> int:
 def _validate_path_arg(value: object, label: str) -> Path:
     if not isinstance(value, (str, os.PathLike)):
         raise ValueError(f"{label} must be a path string")
-    raw = os.fspath(value)
+    try:
+        raw = os.fspath(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{label} must be a valid path string") from exc
     if not isinstance(raw, str):
         raise ValueError(f"{label} must be a text path, not bytes")
     if not raw or not raw.strip():
         raise ValueError(f"{label} must not be empty")
     if "\x00" in raw:
         raise ValueError(f"{label} must not contain NUL bytes")
-    if raw == "~" or raw.startswith("~/"):
+    if raw.lstrip().startswith("~"):
         raise ValueError(f"{label} must not use unexpanded '~'")
     return Path(raw)
 
@@ -134,7 +138,7 @@ def _validate_timeout(timeout: object) -> float:
 
 
 def _read_regular_text(path: Path, *, max_bytes: int, label: str) -> str:
-    flags = os.O_RDONLY | _O_NONBLOCK | _O_CLOEXEC
+    flags = os.O_RDONLY | _O_NONBLOCK | _O_CLOEXEC | _O_NOFOLLOW
     fd = os.open(path, flags)
     try:
         st = os.fstat(fd)
@@ -289,7 +293,7 @@ def gather(store: EvidenceStore, index: SearchIndex, *, limit: int,
             seen.add(eid)
             try:
                 rows = index.neighbours(eid, window=window)
-            except KeyError:
+            except (OSError, sqlite3.Error, LookupError, ValueError):
                 continue
             passage = []
             for row in rows:
@@ -413,6 +417,17 @@ def attribute(fact: dict[str, Any], batch: list[dict[str, Any]]) -> dict[str, An
     }
 
 
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"non-finite JSON constant not allowed: {token}")
+
+
+def _parse_finite_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError(f"non-finite JSON number not allowed: {token}")
+    return value
+
+
 def distil(batch: list[dict[str, Any]], *, model: str, timeout: int) -> list[dict[str, Any]]:
     safe_model = _validate_model(model)
     safe_timeout = _validate_timeout(timeout)
@@ -447,7 +462,11 @@ def distil(batch: list[dict[str, Any]], *, model: str, timeout: int) -> list[dic
     if start < 0 or end <= start:
         return []
     try:
-        facts = json.loads(text[start:end + 1])
+        facts = json.loads(
+            text[start:end + 1],
+            parse_constant=_reject_json_constant,
+            parse_float=_parse_finite_float,
+        )
     except (ValueError, RecursionError):
         return []
     if not isinstance(facts, list):

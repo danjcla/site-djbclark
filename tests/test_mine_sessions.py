@@ -2,6 +2,8 @@
 """Tests for bin/mine_sessions.py hardening and core behavior."""
 from __future__ import annotations
 
+import argparse
+import errno
 import io
 import json
 import os
@@ -24,7 +26,17 @@ import mine_sessions as ms  # noqa: E402
 
 class _BytesPath:
     def __fspath__(self) -> bytes:
-        return b"/tmp/example.json"
+        return b"example.json"
+
+
+class _RaisingTypeErrorPath:
+    def __fspath__(self) -> str:
+        raise TypeError("bad fspath type")
+
+
+class _RaisingValueErrorPath:
+    def __fspath__(self) -> str:
+        raise ValueError("bad fspath value")
 
 
 class _StrPath:
@@ -49,21 +61,37 @@ class HelpersTest(unittest.TestCase):
     def test_validate_path_arg(self) -> None:
         self.assertEqual(ms._validate_path_arg("data/cands.json", "--input"), Path("data/cands.json"))
         self.assertEqual(ms._validate_path_arg(_StrPath("ok.json"), "--input"), Path("ok.json"))
+        self.assertEqual(ms._validate_path_arg("foo~bar.json", "--input"), Path("foo~bar.json"))
         bad_values = (
             b"cands.json",
             _BytesPath(),
+            _RaisingTypeErrorPath(),
+            _RaisingValueErrorPath(),
             123,
             None,
             "",
             "   ",
             "bad\x00.json",
             "~",
+            "~/",
             "~/cands.json",
+            "~nosuchuser/cands.json",
+            "~root",
+            "  ~/cands.json",
+            "\t~",
+            "  ~nosuchuser/cands.json",
             Path("~/cands.json"),
+            Path("~nosuchuser/cands.json"),
+            Path("  ~/cands.json"),
         )
         for bad in bad_values:
             with self.assertRaises(ValueError, msg=f"accepted {bad!r}"):
                 ms._validate_path_arg(bad, "--input")
+        for env in ({}, {"HOME": ""}, {"HOME": "   "}):
+            with mock.patch.dict(os.environ, env, clear=True):
+                for tilde in ("~", "~/", "~/cands.json", "~nosuchuser/cands.json", "  ~/cands.json", "\t~"):
+                    with self.assertRaises(ValueError, msg=f"accepted {tilde!r} with env={env!r}"):
+                        ms._validate_path_arg(tilde, "--input")
 
     def test_validate_model(self) -> None:
         self.assertEqual(ms._validate_model("gemini-3.1-pro-high"), "gemini-3.1-pro-high")
@@ -286,6 +314,10 @@ class DistilTest(unittest.TestCase):
             subprocess.CompletedProcess(["agy"], 0, stdout="x" * (ms._MAX_STDOUT_BYTES + 1), stderr=""),
             subprocess.CompletedProcess(["agy"], 0, stdout="\u2603" * ((ms._MAX_STDOUT_BYTES // 3) + 10), stderr=""),
             subprocess.CompletedProcess(["agy"], 0, stdout="[not valid json]", stderr=""),
+            subprocess.CompletedProcess(["agy"], 0, stdout='[{"fact": "Use x.", "confidence": NaN, "source": 1}]', stderr=""),
+            subprocess.CompletedProcess(["agy"], 0, stdout='[{"fact": "Use x.", "why_durable": Infinity, "source": 1}]', stderr=""),
+            subprocess.CompletedProcess(["agy"], 0, stdout='[{"fact": "Use x.", "confidence": -Infinity, "source": 1}]', stderr=""),
+            subprocess.CompletedProcess(["agy"], 0, stdout='[{"fact": "Use x.", "confidence": 1e400, "source": 1}]', stderr=""),
             subprocess.CompletedProcess(["agy"], 0, stdout='{"fact": "not a list"}', stderr=""),
             subprocess.CompletedProcess(["agy"], 0, stdout="no brackets here", stderr=""),
         ]
@@ -440,6 +472,46 @@ class GatherTest(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             ms.gather(store, index, limit=5, per_signal=5, window=1, producer=None)  # type: ignore[arg-type]
 
+    def test_neighbours_narrowed_exceptions_skipped(self) -> None:
+        def _hit(eid: str) -> dict[str, str]:
+            return {"event_id": eid, "producer": "p", "scope": "s", "ts_utc": "t"}
+
+        long_a = json.dumps({"msg": "alpha turn has enough characters to be kept"}).encode("utf-8")
+        long_b = json.dumps({"msg": "bravo turn has enough characters to be kept"}).encode("utf-8")
+        store = _FakeStore({"a1": long_a, "a2": long_b})
+        index = _FakeIndex(
+            {
+                ms.SIGNALS[0]: [
+                    _hit("n_os"),
+                    _hit("n_sql"),
+                    _hit("n_val"),
+                    _hit("n_key"),
+                    _hit("n_idx"),
+                    _hit("n_ok"),
+                ],
+            },
+            {
+                "n_os": OSError("io error"),
+                "n_sql": sqlite3.OperationalError("locked"),
+                "n_val": ValueError("bad eid"),
+                "n_key": KeyError("missing"),
+                "n_idx": IndexError("bad index"),
+                "n_ok": [
+                    {"event_id": "a1", "role": "user"},
+                    {"event_id": "a2", "role": "assistant"},
+                ],
+            },
+        )
+        found = ms.gather(store, index, limit=5, per_signal=10, window=1, producer=None)  # type: ignore[arg-type]
+        self.assertEqual([item["event_id"] for item in found], ["n_ok"])
+
+        boom_index = _FakeIndex(
+            {ms.SIGNALS[0]: [_hit("n_boom")]},
+            {"n_boom": RuntimeError("unexpected neighbour failure")},
+        )
+        with self.assertRaises(RuntimeError):
+            ms.gather(store, boom_index, limit=5, per_signal=5, window=1, producer=None)  # type: ignore[arg-type]
+
 
 class MainTest(unittest.TestCase):
     def _run_main(self, argv: list[str]) -> tuple[int, str, str]:
@@ -474,6 +546,9 @@ class MainTest(unittest.TestCase):
             ["distil", "--input", "/nonexistent/x.json", "--model=-bad"],
             ["distil", "--input", "", "--dry-run"],
             ["distil", "--input", "~/cands.json", "--dry-run"],
+            ["distil", "--input", "  ~/cands.json", "--dry-run"],
+            ["distil", "--input", "~nosuchuser/cands.json", "--dry-run"],
+            ["distil", "--input", "\t~", "--dry-run"],
             ["distil", "--input", "/nonexistent/x.json", "--out", ""],
             ["distil", "--input", "/nonexistent/x.json", "--out", "~/facts.json"],
         ]
@@ -594,6 +669,71 @@ class MainTest(unittest.TestCase):
                 )
             self.assertEqual(code, 1, err)
             self.assertTrue(err.strip())
+
+    def test_distil_raising_fspath_exits_2(self) -> None:
+        for bad_path in (_RaisingTypeErrorPath(), _RaisingValueErrorPath()):
+            ns = argparse.Namespace(
+                command="distil",
+                batch=1,
+                max_batches=None,
+                timeout=10,
+                model=ms.MODEL,
+                input=bad_path,
+                out=None,
+                dry_run=True,
+            )
+            with mock.patch.object(ms.argparse.ArgumentParser, "parse_args", return_value=ns):
+                code, _, err = self._run_main(["distil", "--input", "ignored.json", "--dry-run"])
+            self.assertEqual(code, 2, err)
+            self.assertTrue(err.strip())
+
+    def test_read_regular_text_refuses_symlink(self) -> None:
+        if not (hasattr(os, "symlink") and getattr(os, "O_NOFOLLOW", 0)):
+            self.skipTest("platform lacks symlink or O_NOFOLLOW support")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / "real.json"
+            target.write_text("[]", encoding="utf-8")
+            link = root / "link.json"
+            os.symlink(target, link)
+            with self.assertRaises(OSError) as ctx:
+                ms._read_regular_text(link, max_bytes=1024, label="--input")
+            if hasattr(errno, "ELOOP"):
+                self.assertEqual(ctx.exception.errno, errno.ELOOP)
+            code, _, err = self._run_main(["distil", "--input", str(link), "--dry-run"])
+            self.assertEqual(code, 1, err)
+            self.assertTrue(err.strip())
+
+    def test_distil_nonfinite_batch_does_not_discard_other_batches(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            inp = Path(tmp) / "cands.json"
+            inp.write_text(
+                json.dumps([
+                    {"event_id": "e1", "passage": "first passage about /etc/one.conf"},
+                    {"event_id": "e2", "passage": "second passage about /etc/two.conf"},
+                ]),
+                encoding="utf-8",
+            )
+            replies = [
+                subprocess.CompletedProcess(
+                    ["agy"], 0, stdout='[{"fact": "Bad.", "confidence": NaN, "source": 1}]', stderr=""
+                ),
+                subprocess.CompletedProcess(
+                    ["agy"],
+                    0,
+                    stdout=json.dumps([{"fact": "Check /etc/two.conf.", "confidence": "high", "source": 1}]),
+                    stderr="",
+                ),
+            ]
+            with mock.patch.object(ms.subprocess, "run", side_effect=replies):
+                code, out, err = self._run_main(
+                    ["distil", "--input", str(inp), "--batch", "1"]
+                )
+            self.assertEqual(code, 0, err)
+            facts = json.loads(out)
+            self.assertEqual(len(facts), 1)
+            self.assertEqual(facts[0]["fact"], "Check /etc/two.conf.")
+            self.assertEqual(facts[0]["source"], "e2")
 
     def test_keyboard_interrupt_exits_130(self) -> None:
         with mock.patch.object(ms.argparse.ArgumentParser, "parse_args", side_effect=KeyboardInterrupt):
