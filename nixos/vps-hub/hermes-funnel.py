@@ -6,18 +6,22 @@ from __future__ import annotations
 import argparse
 import errno
 import http.client
+import ipaddress
 import json
 import math
 import os
 import re
+import selectors
 import stat
 import subprocess
 import sys
+import time
 import unicodedata
 from collections.abc import Mapping, Sequence
 from copy import deepcopy
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote
 
 PORT = "8443"
 PATH = "/hermes-mcp"
@@ -60,14 +64,80 @@ _DNS_IDENTITY_RE = re.compile(
 _SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
 _ANSI_START_RE = re.compile(r"[\x1b\x90\x98\x9b\x9c\x9d\x9e\x9f]")
 _HEX_4_RE = re.compile(r"[0-9A-Fa-f]{4}")
-_AUTH_HEADER_RE = re.compile(
-    r"(?i)\b(authorization\s*[:=]\s*(?:bearer|basic)\s+)[^\s,;\"']+"
+_AUTH_HEADER_SCHEME_RE = re.compile(
+    r"(?i)\b((?:proxy-)?authorization[ \t]*[:=][ \t]*"
+    r"(?:bearer|basic|token|digest|negotiate|ntlm|oauth|apikey|api-key)[ \t]+)"
+    r"[^\s,;\"']+"
+)
+_AUTH_HEADER_GENERIC_RE = re.compile(
+    r"(?i)\b((?:proxy-)?authorization[ \t]*[:=][ \t]*)"
+    r"(?!(?:bearer|basic|token|digest|negotiate|ntlm|oauth|apikey|api-key)[ \t]+)"
+    r"[^\s,;\"']+(?:[ \t]+(?![^\s,;\"']*[=:])[^\s,;\"']+)?"
 )
 _AUTH_SCHEME_RE = re.compile(r"(?i)\b(bearer|basic)(\s+)[A-Za-z0-9._~+/=-]+")
 _SECRET_KV_RE = re.compile(
-    r"(?i)\b(password|passwd|secret|token|api[_-]?key|access[_-]?token|"
+    r"(?i)\b(password|passwd|secret|token|id[_-]?token|api[_-]?key|access[_-]?token|"
     r"refresh[_-]?token|client[_-]?secret|auth[_-]?token|cookie|set-cookie)"
-    r"(\s*[:=]\s*)[^\s,;\"']+"
+    r"(\s*[:=]\s*)(?!\[REDACTED\](?:$|[\s,;\"'&#]))[^\s,;\"']+"
+)
+_PARAM_SEP_RE = re.compile(r"[-_\s.]+")
+_HOST_LABEL_RE = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?", flags=re.ASCII)
+_SECRET_PARAM_NAMES = frozenset(
+    {
+        "access_token",
+        "api_key",
+        "apikey",
+        "auth",
+        "auth_token",
+        "authorization",
+        "bearer",
+        "client_secret",
+        "code",
+        "cookie",
+        "credential",
+        "credentials",
+        "csrf",
+        "csrf_token",
+        "id_token",
+        "jwt",
+        "key",
+        "oauth_token",
+        "oauth_token_secret",
+        "passwd",
+        "password",
+        "private_key",
+        "pwd",
+        "refresh_token",
+        "secret",
+        "session",
+        "session_id",
+        "sessionid",
+        "set_cookie",
+        "sid",
+        "sig",
+        "signature",
+        "token",
+        "x_amz_credential",
+        "x_amz_security_token",
+        "x_amz_signature",
+        "x_api_key",
+        "x_goog_credential",
+        "x_goog_signature",
+        "xsrf_token",
+    }
+)
+_SECRET_PARAM_COMPACT = frozenset(name.replace("_", "") for name in _SECRET_PARAM_NAMES)
+_SECRET_PARAM_SUFFIXES = (
+    "_token",
+    "_secret",
+    "_password",
+    "_passwd",
+    "_api_key",
+    "_apikey",
+    "_key",
+    "_signature",
+    "_credential",
+    "_cookie",
 )
 _SCHEME_CHARS = frozenset(
     "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+.-"
@@ -75,8 +145,9 @@ _SCHEME_CHARS = frozenset(
 _SCHEME_START_CHARS = frozenset(
     "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
 )
-_URL_TERMINATORS = frozenset(" \t\r\n\f\v\"'`<>)]}")
+_URL_TERMINATORS = frozenset(" \t\r\n\f\v\"'`<>)]},;")
 _DARWIN_SYSTEM_LINKS = frozenset({"var", "tmp", "etc"})
+MAX_STDERR_BYTES = MAX_SANITIZE_INPUT * 4
 
 
 def _has_disallowed_chars(text: str) -> bool:
@@ -90,12 +161,12 @@ def _has_null_or_surrogate(text: str) -> bool:
 
 
 def _is_exact_int(value: Any) -> bool:
-    return isinstance(value, int) and not isinstance(value, bool)
+    return type(value) is int
 
 
 def _is_https_true(value: Any) -> bool:
     return (
-        isinstance(value, dict)
+        type(value) is dict
         and len(value) == 1
         and "HTTPS" in value
         and value.get("HTTPS") is True
@@ -127,8 +198,10 @@ def _strip_ansi_linear(text: str) -> str:
                 pos = _skip_string_seq(text, start + 2, n, allow_bel=True)
             elif nxt in ("P", "X", "^", "_"):
                 pos = _skip_string_seq(text, start + 2, n, allow_bel=False)
-            elif nxt in ("(", ")", "*", "+", "-", ".", "/"):
+            elif nxt in ("(", ")", "*", "+", "-", "."):
                 pos = min(n, start + 3)
+            elif nxt == "/":
+                pos = start + 1
             else:
                 nxt_ord = ord(nxt)
                 if 0x20 <= nxt_ord <= 0x2F:
@@ -161,7 +234,7 @@ def _skip_csi_body(text: str, start: int, end: int) -> int:
         j += 1
     if j < end and 0x40 <= ord(text[j]) <= 0x7E:
         return j + 1
-    return start
+    return j
 
 
 def _skip_string_seq(text: str, start: int, end: int, *, allow_bel: bool) -> int:
@@ -179,69 +252,286 @@ def _skip_string_seq(text: str, start: int, end: int, *, allow_bel: bool) -> int
     return earliest
 
 
+def _is_valid_port(port: str) -> bool:
+    if not port or len(port) > 5 or port[0] == "0":
+        return False
+    if not all("0" <= ch <= "9" for ch in port):
+        return False
+    return 1 <= int(port) <= 65_535
+
+
+def _is_valid_host(host: str) -> bool:
+    if not host or len(host) > MAX_HOSTNAME_LEN:
+        return False
+    labels = host.split(".")
+    all_digits = True
+    for label in labels:
+        if _HOST_LABEL_RE.fullmatch(label) is None:
+            return False
+        if not all("0" <= ch <= "9" for ch in label):
+            all_digits = False
+    if all_digits and len(labels) == 4:
+        return all(
+            (label == "0" or not label.startswith("0")) and 0 <= int(label) <= 255
+            for label in labels
+        )
+    return not all_digits
+
+
+def _is_valid_authority(candidate: str) -> bool:
+    if not candidate:
+        return False
+    if candidate.startswith("["):
+        close = candidate.find("]")
+        if close <= 1 or close - 1 > 45:
+            return False
+        inner = candidate[1:close]
+        try:
+            ipaddress.IPv6Address(inner)
+        except ValueError:
+            return False
+        rest = candidate[close + 1 :]
+        if not rest:
+            return True
+        if rest.startswith(":"):
+            return _is_valid_port(rest[1:])
+        return False
+    if ":" in candidate:
+        host, _sep, port = candidate.partition(":")
+        if ":" in port or not _is_valid_port(port):
+            return False
+        return _is_valid_host(host)
+    return _is_valid_host(candidate)
+
+
+def _find_scheme_start(text: str, sep: int, lower_limit: int) -> int | None:
+    lower_bound = max(lower_limit, sep - MAX_URL_SCHEME_LEN)
+    scheme_start = sep
+    while scheme_start > lower_bound and text[scheme_start - 1] in _SCHEME_CHARS:
+        scheme_start -= 1
+    overflow = (
+        scheme_start == lower_bound
+        and scheme_start > lower_limit
+        and text[scheme_start - 1] in _SCHEME_CHARS
+    )
+    if (
+        overflow
+        or scheme_start == sep
+        or text[scheme_start] not in _SCHEME_START_CHARS
+    ):
+        return None
+    return scheme_start
+
+
+def _scrub_url_pre_qf(pre_qf: str) -> str:
+    """Redact userinfo before the real host, handling / and @ in passwords."""
+    if "@" not in pre_qf:
+        return pre_qf
+    first_slash = pre_qf.find("/")
+    if first_slash == -1:
+        last_at = pre_qf.rfind("@")
+        return "[REDACTED]@" + pre_qf[last_at + 1 :]
+    last_at = pre_qf.rfind("@")
+    if last_at < first_slash:
+        return "[REDACTED]@" + pre_qf[last_at + 1 :]
+
+    seg0 = pre_qf[:first_slash]
+    best_at = -1
+    best_host = ""
+    if "@" in seg0:
+        definitely_userinfo = True
+        best_at = seg0.rfind("@")
+        best_host = seg0[best_at + 1 :]
+    else:
+        definitely_userinfo = not _is_valid_authority(seg0)
+
+    n = len(pre_qf)
+    seg_start = first_slash + 1
+    while seg_start < n:
+        slash = pre_qf.find("/", seg_start)
+        seg_end = n if slash == -1 else slash
+        if seg_end > seg_start:
+            seg = pre_qf[seg_start:seg_end]
+            if "@" in seg:
+                at_in_seg = seg.rfind("@")
+                host = seg[at_in_seg + 1 :]
+                if at_in_seg == 0:
+                    has_host_shape = "." in host or ":" in host or host.startswith("[")
+                    is_localhost = host.lower() == "localhost"
+                    upgrade_localhost = (
+                        definitely_userinfo
+                        and is_localhost
+                        and best_host.lower() != "localhost"
+                        and "." not in best_host
+                        and ":" not in best_host
+                        and not best_host.startswith("[")
+                    )
+                    if (
+                        (best_at == -1 and definitely_userinfo)
+                        or (has_host_shape and _is_valid_authority(host))
+                        or upgrade_localhost
+                    ):
+                        best_at = seg_start
+                        best_host = host
+                else:
+                    if _is_valid_authority(host) or (
+                        definitely_userinfo and best_at == -1
+                    ):
+                        best_at = seg_start + at_in_seg
+                        best_host = host
+        if slash == -1:
+            break
+        seg_start = slash + 1
+
+    if best_at == -1:
+        if definitely_userinfo:
+            return "[REDACTED]@" + pre_qf[last_at + 1 :]
+        return pre_qf
+    return "[REDACTED]@" + pre_qf[best_at + 1 :]
+
+
+def _decode_percent_bounded(value: str, rounds: int = 4) -> str:
+    cur = value
+    for _ in range(rounds):
+        nxt = unquote(cur)
+        if nxt == cur:
+            break
+        cur = nxt
+    return cur
+
+
+def _is_secret_param_key(raw_key: str) -> bool:
+    decoded = _decode_percent_bounded(raw_key).strip().lower()
+    if not decoded:
+        return False
+    norm = _PARAM_SEP_RE.sub("_", decoded).strip("_")
+    if norm in _SECRET_PARAM_NAMES:
+        return True
+    if norm.replace("_", "") in _SECRET_PARAM_COMPACT:
+        return True
+    return any(norm.endswith(suffix) for suffix in _SECRET_PARAM_SUFFIXES)
+
+
+def _scrub_kv_segment(segment: str) -> str:
+    if not segment:
+        return segment
+    out: list[str] = []
+    for idx, part in enumerate(segment.split("&")):
+        if idx:
+            out.append("&")
+        if "=" in part:
+            key, _sep, _val = part.partition("=")
+            if _is_secret_param_key(key):
+                out.append(f"{key}=[REDACTED]")
+            else:
+                out.append(part)
+        elif "%" in part:
+            decoded = _decode_percent_bounded(part)
+            if "=" in decoded:
+                d_key, _d_sep, _d_val = decoded.partition("=")
+                if _is_secret_param_key(d_key):
+                    out.append("[REDACTED]")
+                    continue
+            out.append(part)
+        else:
+            out.append(part)
+    return "".join(out)
+
+
+def _scrub_query_and_fragment(tail: str) -> str:
+    q_idx = tail.find("?")
+    f_idx = tail.find("#")
+    if q_idx == -1 and f_idx == -1:
+        return tail
+    if q_idx != -1 and (f_idx == -1 or q_idx < f_idx):
+        path_part = tail[:q_idx]
+        if f_idx == -1:
+            return path_part + "?" + _scrub_kv_segment(tail[q_idx + 1 :])
+        query_part = _scrub_kv_segment(tail[q_idx + 1 : f_idx])
+        frag_raw = tail[f_idx + 1 :]
+    else:
+        path_part = tail[:f_idx]
+        query_part = None
+        frag_raw = tail[f_idx + 1 :]
+
+    frag_q = frag_raw.find("?")
+    if frag_q != -1:
+        frag_part = (
+            _scrub_kv_segment(frag_raw[:frag_q])
+            + "?"
+            + _scrub_kv_segment(frag_raw[frag_q + 1 :])
+        )
+    else:
+        frag_part = _scrub_kv_segment(frag_raw)
+
+    if query_part is None:
+        return path_part + "#" + frag_part
+    return path_part + "?" + query_part + "#" + frag_part
+
+
+def _has_nested_boundary(text: str, start: int, end: int) -> bool:
+    for marker in ("/", "?", "#", "=", "&"):
+        if text.find(marker, start, end) != -1:
+            return True
+    return False
+
+
 def _scrub_urls_linear(text: str) -> str:
-    """Redact URL userinfo, query parameters, and fragments in O(N) via str.find."""
+    """Redact URL userinfo and secret query/fragment params in O(N) via str.find."""
     out: list[str] = []
     n = len(text)
     pos = 0
+    token_end = 0
     while pos < n:
         sep = text.find("://", pos)
         if sep == -1:
             out.append(text[pos:])
             break
-        lower_bound = max(pos, sep - MAX_URL_SCHEME_LEN)
-        scheme_start = sep
-        while scheme_start > lower_bound and text[scheme_start - 1] in _SCHEME_CHARS:
-            scheme_start -= 1
-        overflow = (
-            scheme_start == lower_bound
-            and scheme_start > pos
-            and text[scheme_start - 1] in _SCHEME_CHARS
-        )
-        if (
-            overflow
-            or scheme_start == sep
-            or text[scheme_start] not in _SCHEME_START_CHARS
-        ):
+        scheme_start = _find_scheme_start(text, sep, pos)
+        if scheme_start is None:
             out.append(text[pos : sep + 3])
             pos = sep + 3
             continue
 
         after_sep = sep + 3
-        end = after_sep
-        while end < n and text[end] not in _URL_TERMINATORS and ord(text[end]) >= 0x20:
-            end += 1
+        if after_sep >= token_end:
+            token_end = after_sep
+            while (
+                token_end < n
+                and text[token_end] not in _URL_TERMINATORS
+                and ord(text[token_end]) >= 0x20
+            ):
+                token_end += 1
 
-        rest = text[after_sep:end]
-        auth_end = len(rest)
-        for marker in ("/", "?", "#"):
+        seg_end = token_end
+        search_from = after_sep
+        while search_from < token_end:
+            next_sep = text.find("://", search_from, token_end)
+            if next_sep == -1:
+                break
+            nested_start = _find_scheme_start(text, next_sep, after_sep)
+            if nested_start is not None and (
+                nested_start == after_sep
+                or _has_nested_boundary(text, after_sep, nested_start)
+            ):
+                seg_end = nested_start
+                break
+            search_from = next_sep + 3
+
+        rest = text[after_sep:seg_end]
+        qf_idx = len(rest)
+        for marker in ("?", "#"):
             idx = rest.find(marker)
-            if idx != -1 and idx < auth_end:
-                auth_end = idx
-        authority = rest[:auth_end]
-        tail = rest[auth_end:]
-
-        at_idx = authority.rfind("@")
-        if at_idx != -1:
-            authority = "[REDACTED]@" + authority[at_idx + 1 :]
-
-        q_idx = tail.find("?")
-        f_idx = tail.find("#")
-        if q_idx != -1 and (f_idx == -1 or q_idx < f_idx):
-            path_part = tail[:q_idx]
-            suffix = "?[REDACTED]#[REDACTED]" if f_idx != -1 else "?[REDACTED]"
-        elif f_idx != -1:
-            path_part = tail[:f_idx]
-            suffix = "#[REDACTED]"
-        else:
-            path_part = tail
-            suffix = ""
+            if idx != -1 and idx < qf_idx:
+                qf_idx = idx
+        pre_qf = rest[:qf_idx]
+        tail = rest[qf_idx:]
 
         out.append(text[pos:after_sep])
-        out.append(authority)
-        out.append(path_part)
-        out.append(suffix)
-        pos = end
+        out.append(_scrub_url_pre_qf(pre_qf))
+        if tail:
+            out.append(_scrub_query_and_fragment(tail))
+        pos = seg_end
     return "".join(out)
 
 
@@ -250,7 +540,7 @@ def scrub_text(value: Any, *, max_len: int = MAX_ERROR_TEXT) -> str:
     if value is None:
         return ""
     if isinstance(value, bytes):
-        text = value[: MAX_SANITIZE_INPUT * 4].decode("utf-8", errors="replace")
+        text = value[:MAX_STDERR_BYTES].decode("utf-8", errors="replace")
     elif isinstance(value, str):
         text = value
     else:
@@ -261,7 +551,8 @@ def scrub_text(value: Any, *, max_len: int = MAX_ERROR_TEXT) -> str:
 
     text = _strip_ansi_linear(text)
     text = _scrub_urls_linear(text)
-    text = _AUTH_HEADER_RE.sub(r"\1[REDACTED]", text)
+    text = _AUTH_HEADER_SCHEME_RE.sub(r"\1[REDACTED]", text)
+    text = _AUTH_HEADER_GENERIC_RE.sub(r"\1[REDACTED]", text)
     text = _AUTH_SCHEME_RE.sub(r"\1\2[REDACTED]", text)
     text = _SECRET_KV_RE.sub(r"\1\2[REDACTED]", text)
 
@@ -291,7 +582,7 @@ def validated_home(env: Mapping[str, Any] | None = None) -> Path:
             raw = str(Path.home())
         except (KeyError, OSError, RuntimeError) as exc:
             raise ValueError("unable to determine a valid HOME directory") from exc
-    if not isinstance(raw, str) or not raw:
+    if type(raw) is not str or not raw:
         raise ValueError("HOME must be a non-empty absolute path")
     if raw != raw.strip():
         raise ValueError("HOME must not contain leading or trailing whitespace")
@@ -307,7 +598,7 @@ def validated_home(env: Mapping[str, Any] | None = None) -> Path:
 
 
 def _validate_cli_path(cli: Any, label: str = "tailscale CLI") -> str:
-    if not isinstance(cli, str) or not cli:
+    if type(cli) is not str or not cli:
         raise ValueError(f"{label} must be a non-empty string")
     if len(cli) > MAX_CLI_ARG_LEN:
         raise ValueError(f"{label} exceeds maximum length")
@@ -333,7 +624,7 @@ def _open_dir_nofollow(
     label: str = "migration directory",
 ) -> int:
     raw = os.fspath(path)
-    if not isinstance(raw, str) or not raw:
+    if type(raw) is not str or not raw:
         raise ValueError(f"{label} must be a non-empty absolute path")
     if len(raw) > MAX_CLI_ARG_LEN:
         raise ValueError(f"{label} exceeds maximum length")
@@ -425,7 +716,7 @@ def _open_darwin_system_link(
     link_st = os.lstat(part, dir_fd=root_fd)
     if not stat.S_ISLNK(link_st.st_mode) or link_st.st_uid != 0:
         raise ValueError(f"{label} must not traverse untrusted symlinks")
-    if os.readlink(part, dir_fd=root_fd) != f"private/{part}":
+    if os.readlink(part, dir_fd=root_fd) not in (f"private/{part}", f"/private/{part}"):
         raise ValueError(f"{label} must not traverse unexpected symlinks")
     priv_fd = os.open("private", dir_flags | os.O_NOFOLLOW, dir_fd=root_fd)
     try:
@@ -588,7 +879,7 @@ def _skip_json_number(text: str, start: int, end: int) -> int:
 def _no_dup_object_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     result: dict[str, Any] = {}
     for key, value in pairs:
-        if not isinstance(key, str) or _has_null_or_surrogate(key):
+        if type(key) is not str or _has_null_or_surrogate(key):
             raise ValueError("Tailscale JSON object key is invalid")
         if key in result:
             raise ValueError("Tailscale JSON output contains duplicate object keys")
@@ -639,19 +930,19 @@ def _validate_json_tree(
     if depth > MAX_JSON_DEPTH:
         raise ValueError("Tailscale JSON nesting exceeds maximum depth")
 
-    if value is None or isinstance(value, bool):
+    if value is None or type(value) is bool:
         return
     if _is_exact_int(value):
         return
-    if isinstance(value, float):
+    if type(value) is float:
         if not math.isfinite(value):
             raise ValueError("Tailscale JSON number must be finite")
         return
-    if isinstance(value, str):
+    if type(value) is str:
         if _has_null_or_surrogate(value):
             raise ValueError("Tailscale JSON string contains invalid characters")
         return
-    if isinstance(value, list):
+    if type(value) is list:
         obj_id = id(value)
         if obj_id in active:
             raise ValueError("Tailscale configuration contains a circular reference")
@@ -664,14 +955,14 @@ def _validate_json_tree(
         finally:
             active.remove(obj_id)
         return
-    if isinstance(value, dict):
+    if type(value) is dict:
         obj_id = id(value)
         if obj_id in active:
             raise ValueError("Tailscale configuration contains a circular reference")
         active.add(obj_id)
         try:
             for key, item in value.items():
-                if not isinstance(key, str) or _has_null_or_surrogate(key):
+                if type(key) is not str or _has_null_or_surrogate(key):
                     raise ValueError("Tailscale JSON object key is invalid")
                 _validate_json_tree(
                     item, depth=depth + 1, budget=budget, active=active
@@ -683,14 +974,14 @@ def _validate_json_tree(
 
 
 def _parse_json_object(raw: Any) -> dict[str, Any]:
-    if isinstance(raw, bytes):
+    if type(raw) is bytes:
         if len(raw) > MAX_JSON_BYTES:
             raise ValueError("Tailscale JSON output exceeds maximum allowed size")
         try:
             text = raw.decode("utf-8", errors="strict")
         except UnicodeDecodeError as exc:
             raise ValueError("Tailscale JSON output is not valid UTF-8") from exc
-    elif isinstance(raw, str):
+    elif type(raw) is str:
         if (
             len(raw) > MAX_JSON_BYTES
             or len(raw.encode("utf-8", errors="surrogatepass")) > MAX_JSON_BYTES
@@ -713,7 +1004,7 @@ def _parse_json_object(raw: Any) -> dict[str, Any]:
         raise ValueError(
             f"Tailscale JSON output could not be parsed: {scrub_text(exc)}"
         ) from None
-    if not isinstance(parsed, dict):
+    if type(parsed) is not dict:
         raise ValueError("Tailscale configuration must be a JSON object")
     _validate_json_tree(parsed)
     return parsed
@@ -734,13 +1025,13 @@ def _exact_equal(
         raise ValueError("Tailscale configuration nesting exceeds maximum depth")
     if type(left) is not type(right):
         return False
-    if isinstance(left, dict):
+    if type(left) is dict:
         if len(left) != len(right) or left.keys() != right.keys():
             return False
         return all(
             _exact_equal(left[k], right[k], _depth + 1, _budget) for k in left
         )
-    if isinstance(left, list):
+    if type(left) is list:
         if len(left) != len(right):
             return False
         return all(
@@ -760,10 +1051,133 @@ def _format_subprocess_error(action: str, exc: subprocess.SubprocessError) -> st
     return f"{action} failed: {scrub_text(exc)}"
 
 
+def _terminate_and_reap(proc: subprocess.Popen[bytes]) -> None:
+    try:
+        proc.kill()
+    except OSError:
+        pass
+    try:
+        proc.wait(timeout=2)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def _run_bounded_command(
+    cmd: Sequence[str],
+    *,
+    timeout: float,
+    max_stdout_bytes: int,
+    max_stderr_bytes: int,
+    action: str,
+) -> bytes:
+    """Run a command with bounded stdout/stderr capture and a monotonic deadline."""
+    if type(timeout) not in (int, float):
+        raise ValueError(f"{action} timeout must be a positive finite number")
+    try:
+        timeout_val = float(timeout)
+    except (OverflowError, TypeError, ValueError) as exc:
+        raise ValueError(f"{action} timeout must be a positive finite number") from exc
+    if not math.isfinite(timeout_val) or timeout_val <= 0:
+        raise ValueError(f"{action} timeout must be a positive finite number")
+    if type(max_stdout_bytes) is not int or max_stdout_bytes < 0:
+        raise ValueError(f"{action} stdout limit must be a non-negative integer")
+    if type(max_stderr_bytes) is not int or max_stderr_bytes < 0:
+        raise ValueError(f"{action} stderr limit must be a non-negative integer")
+
+    deadline = time.monotonic() + timeout_val
+    try:
+        proc = subprocess.Popen(
+            list(cmd),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            close_fds=True,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise ValueError(f"{action} failed: {scrub_text(exc)}") from None
+
+    stdout_buf = bytearray()
+    stderr_buf = bytearray()
+    stderr_truncated = False
+    selector = selectors.DefaultSelector()
+    try:
+        if proc.stdout is not None:
+            os.set_blocking(proc.stdout.fileno(), False)
+            selector.register(proc.stdout, selectors.EVENT_READ, "stdout")
+        if proc.stderr is not None:
+            os.set_blocking(proc.stderr.fileno(), False)
+            selector.register(proc.stderr, selectors.EVENT_READ, "stderr")
+
+        while selector.get_map():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                _terminate_and_reap(proc)
+                raise ValueError(f"{action} timed out after {timeout}s")
+            events = selector.select(timeout=min(remaining, 0.2))
+            for key, _mask in events:
+                stream = key.fileobj
+                name = key.data
+                fd = stream.fileno()
+                try:
+                    chunk = os.read(fd, 65_536)
+                except BlockingIOError:
+                    continue
+                except OSError:
+                    selector.unregister(stream)
+                    continue
+                if not chunk:
+                    selector.unregister(stream)
+                    continue
+                if name == "stdout":
+                    allowed = max_stdout_bytes - len(stdout_buf)
+                    if len(chunk) > allowed:
+                        _terminate_and_reap(proc)
+                        raise ValueError(f"{action} output exceeds maximum allowed size")
+                    stdout_buf.extend(chunk)
+                else:
+                    if not stderr_truncated:
+                        allowed = max_stderr_bytes - len(stderr_buf)
+                        if allowed > 0:
+                            stderr_buf.extend(chunk[:allowed])
+                        if len(chunk) > allowed:
+                            stderr_truncated = True
+                    # Keep draining stderr so the child cannot block on a full pipe.
+
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            _terminate_and_reap(proc)
+            raise ValueError(f"{action} timed out after {timeout}s")
+        try:
+            proc.wait(timeout=remaining)
+        except subprocess.TimeoutExpired:
+            _terminate_and_reap(proc)
+            raise ValueError(f"{action} timed out after {timeout}s") from None
+    except BaseException:
+        if proc.poll() is None:
+            _terminate_and_reap(proc)
+        raise
+    finally:
+        selector.close()
+        for pipe in (proc.stdout, proc.stderr):
+            if pipe is not None:
+                try:
+                    pipe.close()
+                except OSError:
+                    pass
+
+    rc = proc.returncode
+    if type(rc) is not int or rc != 0:
+        detail = scrub_text(bytes(stderr_buf))
+        if detail:
+            raise ValueError(f"{action} failed (exit {rc}): {detail}")
+        raise ValueError(f"{action} failed (exit {rc})")
+    return bytes(stdout_buf)
+
+
 def tailscale_json(cli: str, *args: str) -> dict[str, Any]:
     validated_cli = _validate_cli_path(cli)
     if any(
-        not isinstance(arg, str)
+        type(arg) is not str
         or not arg
         or arg.startswith("-")
         or _has_disallowed_chars(arg)
@@ -772,32 +1186,27 @@ def tailscale_json(cli: str, *args: str) -> dict[str, Any]:
         raise ValueError("Tailscale command arguments are invalid")
     if tuple(args) not in ALLOWED_TAILSCALE_READ_ARGS:
         raise ValueError("Tailscale read command is not allowed")
-    try:
-        output = subprocess.check_output(
-            [validated_cli, *args, "--json"],
-            stdin=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-            close_fds=True,
-            timeout=TAILSCALE_TIMEOUT_S,
-        )
-    except subprocess.SubprocessError as exc:
-        raise ValueError(
-            _format_subprocess_error("tailscale query", exc)
-        ) from None
+    output = _run_bounded_command(
+        [validated_cli, *args, "--json"],
+        timeout=TAILSCALE_TIMEOUT_S,
+        max_stdout_bytes=MAX_JSON_BYTES,
+        max_stderr_bytes=MAX_STDERR_BYTES,
+        action="tailscale query",
+    )
     return _parse_json_object(output)
 
 
 def without_hermes(config: dict[str, Any], address: str) -> dict[str, Any]:
-    if not isinstance(config, dict):
+    if type(config) is not dict:
         raise TypeError("Tailscale configuration must be a JSON object")
-    if not isinstance(address, str) or not address or _has_disallowed_chars(address):
+    if type(address) is not str or not address or _has_disallowed_chars(address):
         raise ValueError("Tailscale address must be a valid string")
     _validate_json_tree(config)
     unchanged = deepcopy(config)
     for section, key in (("Web", address), ("AllowFunnel", address), ("TCP", PORT)):
         if section in unchanged:
             section_map = unchanged[section]
-            if not isinstance(section_map, dict):
+            if type(section_map) is not dict:
                 raise ValueError(f"Tailscale {section} configuration is not an object")
             section_map.pop(key, None)
             if not section_map:
@@ -818,17 +1227,17 @@ def port_allocated(
         raise ValueError("Tailscale JSON node count exceeds maximum limit")
     if _depth > MAX_JSON_DEPTH:
         raise ValueError("Tailscale configuration nesting exceeds maximum depth")
-    if not isinstance(config, dict):
+    if type(config) is not dict:
         raise TypeError("Tailscale configuration must be a JSON object")
     for key in ("Web", "TCP", "AllowFunnel", "Foreground"):
         section = config.get(key, {})
-        if not isinstance(section, dict):
+        if type(section) is not dict:
             raise ValueError(f"Tailscale {key} configuration is not an object")
         for subkey in section:
-            if not isinstance(subkey, str) or _has_null_or_surrogate(subkey):
+            if type(subkey) is not str or _has_null_or_surrogate(subkey):
                 raise ValueError(f"Tailscale {key} configuration key is invalid")
     for foreground in config.get("Foreground", {}).values():
-        if not isinstance(foreground, dict) or port_allocated(
+        if type(foreground) is not dict or port_allocated(
             foreground, _depth + 1, _budget
         ):
             raise ValueError(
@@ -843,7 +1252,7 @@ def port_allocated(
 
 def state(config: dict[str, Any], address: str) -> bool:
     """Return whether the owned route is healthy. Refuse an occupied 8443."""
-    if not isinstance(address, str) or not address or _has_disallowed_chars(address):
+    if type(address) is not str or not address or _has_disallowed_chars(address):
         raise ValueError("Tailscale address must be a valid string")
     port_allocated(config)
     web = config.get("Web", {})
@@ -901,10 +1310,10 @@ def host_config(cli: str) -> tuple[str, dict[str, Any]]:
     self_info = status.get("Self")
     if self_info is None:
         raise ValueError("Tailscale is not reporting the vps-hub DNS identity")
-    if not isinstance(self_info, dict):
+    if type(self_info) is not dict:
         raise TypeError("Tailscale is not reporting the vps-hub DNS identity")
     raw_dns = self_info.get("DNSName")
-    if not isinstance(raw_dns, str) or _has_disallowed_chars(raw_dns):
+    if type(raw_dns) is not str or _has_disallowed_chars(raw_dns):
         raise ValueError("Tailscale is not reporting the vps-hub DNS identity")
     hostname = raw_dns.removesuffix(".")
     if (
@@ -916,24 +1325,24 @@ def host_config(cli: str) -> tuple[str, dict[str, Any]]:
 
 
 def verify_serve_routes(config: dict[str, Any], hostname: str) -> None:
-    if not isinstance(config, dict):
+    if type(config) is not dict:
         raise TypeError("Tailscale configuration must be a JSON object")
-    if not isinstance(hostname, str) or not hostname or _has_disallowed_chars(hostname):
+    if type(hostname) is not str or not hostname or _has_disallowed_chars(hostname):
         raise ValueError("Tailscale hostname must be a valid string")
     web = config.get("Web", {})
     tcp = config.get("TCP", {})
     allow_funnel = config.get("AllowFunnel", {})
-    if not isinstance(web, dict) or not isinstance(tcp, dict) or not isinstance(
-        allow_funnel, dict
-    ):
+    if type(web) is not dict or type(tcp) is not dict or type(
+        allow_funnel
+    ) is not dict:
         raise TypeError("Tailscale Serve configuration sections must be objects")
     for port, expected in SERVE_ROUTES:
         key = f"{hostname}:{port}"
         entry = web.get(key, {})
-        handlers = entry.get("Handlers", {}) if isinstance(entry, dict) else None
-        handler = handlers.get("/", {}) if isinstance(handlers, dict) else None
+        handlers = entry.get("Handlers", {}) if type(entry) is dict else None
+        handler = handlers.get("/", {}) if type(handlers) is dict else None
         if (
-            not isinstance(handler, dict)
+            type(handler) is not dict
             or not _is_https_true(tcp.get(port))
             or handler.get("Proxy") != expected
             or allow_funnel.get(key, False) is not False
@@ -1035,31 +1444,20 @@ def reconcile(cli: str) -> None:
 
 def remove_route(cli: str) -> None:
     validated_cli = _validate_cli_path(cli)
-    for name in CLEAR_FOR_REMOVE:
-        if os.path.lexists(MIGRATION / name):
-            raise ValueError(f"clear {name} before removing the Hermes route")
     _ensure_absent_nofollow(MIGRATION, CLEAR_FOR_REMOVE, "removing the Hermes route")
     for unit in FUNNEL_UNITS:
-        try:
-            raw_observed = subprocess.check_output(
-                ["systemctl", "show", unit, "--property=ActiveState", "--value"],
-                stdin=subprocess.DEVNULL,
-                stderr=subprocess.PIPE,
-                close_fds=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=SYSTEMCTL_TIMEOUT_S,
-            )
-        except subprocess.SubprocessError as exc:
-            raise ValueError(
-                _format_subprocess_error(f"systemctl show {unit}", exc)
-            ) from None
-        if not isinstance(raw_observed, str):
-            raise TypeError(f"systemctl show {unit} returned non-text output")
-        if len(raw_observed.encode("utf-8", errors="surrogatepass")) > MAX_SYSTEMCTL_BYTES:
+        raw_bytes = _run_bounded_command(
+            ["systemctl", "show", unit, "--property=ActiveState", "--value"],
+            timeout=SYSTEMCTL_TIMEOUT_S,
+            max_stdout_bytes=MAX_SYSTEMCTL_BYTES,
+            max_stderr_bytes=MAX_STDERR_BYTES,
+            action=f"systemctl show {unit}",
+        )
+        if type(raw_bytes) is not bytes:
+            raise TypeError(f"systemctl show {unit} returned non-bytes output")
+        if len(raw_bytes) > MAX_SYSTEMCTL_BYTES:
             raise ValueError(f"systemctl show {unit} output exceeds maximum allowed size")
-        observed = raw_observed.strip()
+        observed = raw_bytes.decode("utf-8", errors="replace").strip()
         if observed not in ("inactive", "failed"):
             raise ValueError(f"stop {unit} before removing the Hermes route")
 
