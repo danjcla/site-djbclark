@@ -8,10 +8,16 @@ the file we were tailing.
 from __future__ import annotations
 
 import json
+import os
+import select
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
+from contextlib import redirect_stderr
+from io import StringIO
 from pathlib import Path
 from unittest.mock import patch
 
@@ -141,6 +147,151 @@ class TestTailSemantics(AdapterTestCase):
         self.assertIsNone(self.store.checkpoint(
             adapter.PRODUCER, self.transcript.resolve().as_uri()))
 
+    def test_dry_run_with_checkpoint_every_writes_nothing(self) -> None:
+        self.write(*(record(uuid=f"d{i}") for i in range(4)))
+        with patch.object(self.store, "set_checkpoint", wraps=self.store.set_checkpoint) as spy:
+            result = self.ingest(dry_run=True, checkpoint_every=1)
+        self.assertEqual(result["read"], 4)
+        self.assertEqual(self.store.stats()["events"], 0)
+        self.assertEqual(spy.call_count, 0)
+        self.assertIsNone(self.store.checkpoint(
+            adapter.PRODUCER, self.transcript.resolve().as_uri()))
+
+    def test_periodic_checkpoint_flushes_without_trailing_duplicate_write(self) -> None:
+        lines = [record(uuid=f"p{i}") for i in range(6)]
+        self.write(*lines)
+        offsets = []
+        total = 0
+        for line in lines:
+            total += len((line + "\n").encode())
+            offsets.append(total)
+
+        with patch.object(self.store, "set_checkpoint", wraps=self.store.set_checkpoint) as spy:
+            result = self.ingest(checkpoint_every=2)
+        self.assertEqual(result["read"], 6)
+        self.assertEqual(result["created"], 6)
+        self.assertNotIn("interrupted", result)
+        self.assertEqual(spy.call_count, 3, "exact multiple must not write a trailing duplicate")
+        flushed = [
+            adapter.parse_locator(call.kwargs["committed_locator"])
+            for call in spy.call_args_list
+        ]
+        self.assertEqual(flushed, [offsets[1], offsets[3], offsets[5]])
+
+    def test_periodic_checkpoint_flushes_remainder_and_supports_zero(self) -> None:
+        lines = [record(uuid=f"r{i}") for i in range(5)]
+        self.write(*lines)
+        offsets = []
+        total = 0
+        for line in lines:
+            total += len((line + "\n").encode())
+            offsets.append(total)
+
+        with patch.object(self.store, "set_checkpoint", wraps=self.store.set_checkpoint) as spy:
+            self.ingest(checkpoint_every=2)
+        self.assertEqual(
+            [adapter.parse_locator(c.kwargs["committed_locator"]) for c in spy.call_args_list],
+            [offsets[1], offsets[3], offsets[4]],
+        )
+
+        # Fresh transcript with checkpoint_every=0 writes only once at EOF.
+        self.transcript = self.root / "sess-eof.jsonl"
+        self.write(*(record(uuid=f"z{i}") for i in range(3)))
+        with patch.object(self.store, "set_checkpoint", wraps=self.store.set_checkpoint) as spy:
+            self.ingest(checkpoint_every=0)
+        self.assertEqual(spy.call_count, 1)
+
+        with self.assertRaises(ValueError):
+            self.ingest(checkpoint_every=-1)
+
+    def test_should_stop_flushes_partial_checkpoint_and_resumes_cleanly(self) -> None:
+        lines = [record(uuid=f"s{i}") for i in range(5)]
+        self.write(*lines)
+        expected_offset = sum(len((line + "\n").encode()) for line in lines[:3])
+        checks = 0
+
+        def stop_before_fourth() -> bool:
+            nonlocal checks
+            checks += 1
+            return checks >= 4
+
+        first = self.ingest(checkpoint_every=10, should_stop=stop_before_fourth)
+        self.assertEqual(first, {
+            "file": self.transcript.name,
+            "read": 3,
+            "created": 3,
+            "skipped": 0,
+            "interrupted": True,
+        })
+        uri = self.transcript.resolve().as_uri()
+        self.assertEqual(
+            adapter.parse_locator(self.store.checkpoint(adapter.PRODUCER, uri)["committed_locator"]),
+            expected_offset,
+        )
+        self.assertEqual(self.store.stats()["events"], 3)
+
+        second = self.ingest(checkpoint_every=10)
+        self.assertEqual(second["read"], 2)
+        self.assertEqual(second["created"], 2)
+        self.assertNotIn("interrupted", second)
+        self.assertEqual(self.store.stats()["events"], 5)
+        rows = self.store.db.execute("SELECT event_id FROM event ORDER BY ingest_lsn").fetchall()
+        uuids = [json.loads(self.store.raw_for(row["event_id"]))["uuid"] for row in rows]
+        self.assertEqual(uuids, [f"s{i}" for i in range(5)])
+
+    def test_source_mutated_on_first_record_records_gap_without_checkpoint(self) -> None:
+        self.write(record(uuid="m0"), record(uuid="m1"))
+        uri = self.transcript.resolve().as_uri()
+        with (
+            patch.object(self.store, "put_event", side_effect=s1.SourceMutated("mutated")),
+            patch.object(self.store, "set_checkpoint", wraps=self.store.set_checkpoint) as ckpt_spy,
+            patch.object(adapter, "parse_locator", wraps=adapter.parse_locator) as parse_spy,
+        ):
+            result = self.ingest()
+        self.assertEqual(result["read"], 1)
+        self.assertEqual(result["created"], 0)
+        self.assertEqual(result["skipped"], 1)
+        self.assertNotIn("interrupted", result)
+        self.assertEqual(self.store.stats()["gaps"], 1)
+        self.assertEqual(ckpt_spy.call_count, 0)
+        self.assertIsNone(self.store.checkpoint(adapter.PRODUCER, uri))
+        self.assertNotIn(None, [call.args[0] for call in parse_spy.call_args_list])
+
+    def test_default_resolve_scope_caches_per_call(self) -> None:
+        repo_cwd = "/work/repo/a"
+        other_cwd = "/work/other"
+        self.write(
+            record(uuid="c0", cwd=repo_cwd),
+            record(uuid="c1", cwd=repo_cwd),
+            record(uuid="c2", cwd=other_cwd),
+            record(uuid="c3", cwd=other_cwd),
+        )
+
+        def lookup(command, **_kwargs):
+            if command[2] == other_cwd:
+                raise FileNotFoundError(other_cwd)
+            self.assertEqual(command[2], repo_cwd)
+            return subprocess.CompletedProcess(command, 0, stdout="/work/repo\n")
+
+        with patch.object(adapter.subprocess, "run", side_effect=lookup) as git:
+            self.ingest()
+            self.assertEqual([call.args[0][2] for call in git.call_args_list],
+                             [repo_cwd, other_cwd])
+            scopes = self.store.db.execute(
+                "SELECT scope, COUNT(*) FROM event GROUP BY scope"
+            ).fetchall()
+            self.assertEqual(dict(map(tuple, scopes)), {"repo": 2, "other": 2})
+
+            git.reset_mock()
+            self.write(
+                record(uuid="c4", cwd=repo_cwd),
+                record(uuid="c5", cwd=other_cwd),
+                mode="a",
+            )
+            self.ingest()
+            self.assertEqual([call.args[0][2] for call in git.call_args_list],
+                             [repo_cwd, other_cwd])
+
 
 class TestScan(AdapterTestCase):
     def test_scope_cache_spans_files_and_is_fresh_per_scan(self) -> None:
@@ -179,6 +330,150 @@ class TestScan(AdapterTestCase):
             self.assertEqual(adapter.main(args), 0)
             self.assertEqual([call.args[0][2] for call in git.call_args_list],
                              [repo_cwd, missing_cwd])
+
+    def test_cli_rejects_negative_checkpoint_every(self) -> None:
+        stderr = StringIO()
+        with redirect_stderr(stderr), self.assertRaises(SystemExit) as ctx:
+            adapter.main(["scan", "--checkpoint-every", "-1"])
+        self.assertEqual(ctx.exception.code, 2)
+        self.assertIn("--checkpoint-every", stderr.getvalue())
+
+    def test_subprocess_sigterm_flushes_partial_progress_and_resumes(self) -> None:
+        projects = self.root / "projects"
+        project = projects / "example"
+        project.mkdir(parents=True)
+        first_file = project / "01-first.jsonl"
+        second_file = project / "02-second.jsonl"
+        first_lines = [
+            record(uuid=f"f1-{i}", cwd=f"/work/dir-{i}")
+            for i in range(1, 7)
+        ]
+        second_lines = [
+            record(uuid=f"f2-{i}", cwd=f"/work/dir-{i + 6}")
+            for i in range(1, 3)
+        ]
+        first_file.write_text("".join(line + "\n" for line in first_lines))
+        second_file.write_text("".join(line + "\n" for line in second_lines))
+        expected_offset = sum(len((line + "\n").encode()) for line in first_lines[:5])
+
+        bin_dir = self.root / "fake-bin"
+        bin_dir.mkdir()
+        ready_fifo = self.root / "ready.fifo"
+        gate_fifo = self.root / "gate.fifo"
+        os.mkfifo(ready_fifo)
+        os.mkfifo(gate_fifo)
+        fake_git = bin_dir / "git"
+        fake_git.write_text(
+            "#!/bin/sh\n"
+            'if [ "$GATE_ENABLED" = "1" ] && [ "$2" = "/work/dir-5" ]; then\n'
+            '    printf "R" > "$READY_FIFO"\n'
+            '    IFS= read -r _ < "$GATE_FIFO"\n'
+            "fi\n"
+            'printf "/work/repo\\n"\n'
+        )
+        fake_git.chmod(0o755)
+
+        script = Path(__file__).resolve().parent.parent / "bin" / "s1_claude.py"
+        cmd = [
+            sys.executable, "-I", str(script),
+            "--db", str(self.root / "db.sqlite3"),
+            "--cas", str(self.root / "cas"),
+            "--projects", str(projects),
+            "scan", "--quiet", "--checkpoint-every", "2",
+        ]
+        env = dict(
+            os.environ,
+            PATH=f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+            READY_FIFO=str(ready_fifo),
+            GATE_FIFO=str(gate_fifo),
+            GATE_ENABLED="1",
+        )
+
+        # Open O_RDWR so fake git's write succeeds even before our select wakes,
+        # and select never reports spurious EOF before fake git starts.
+        ready_fd = os.open(ready_fifo, os.O_RDWR | os.O_NONBLOCK)
+        gate_released = False
+        proc = subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            deadline = time.monotonic() + 20
+            ready = False
+            while time.monotonic() < deadline:
+                readable, _, _ = select.select([ready_fd], [], [], 0.5)
+                if readable:
+                    self.assertEqual(os.read(ready_fd, 1), b"R")
+                    ready = True
+                    break
+                if proc.poll() is not None:
+                    _, stderr = proc.communicate()
+                    self.fail(f"s1_claude exited early rc={proc.returncode}: {stderr}")
+            self.assertTrue(ready, "fake git never reached record 5")
+
+            proc.send_signal(signal.SIGTERM)
+            with gate_fifo.open("w") as gate:
+                gate.write("G\n")
+            gate_released = True
+            stdout, stderr = proc.communicate(timeout=20)
+        finally:
+            os.close(ready_fd)
+            if not gate_released and proc.poll() is None:
+                try:
+                    fd = os.open(gate_fifo, os.O_WRONLY | os.O_NONBLOCK)
+                except OSError:
+                    pass
+                else:
+                    try:
+                        os.write(fd, b"G\n")
+                    except OSError:
+                        pass
+                    finally:
+                        os.close(fd)
+            if proc.poll() is None:
+                proc.kill()
+                proc.communicate(timeout=5)
+
+        self.assertEqual(proc.returncode, 128 + int(signal.SIGTERM), stderr)
+        self.assertEqual(stderr, "")
+        summary = json.loads(stdout)
+        self.assertEqual(summary, {
+            "dry_run": False,
+            "files": 1,
+            "read": 5,
+            "created": 5,
+            "skipped": 0,
+            "interrupted": True,
+        })
+
+        # Verify record 5 (odd index, past the periodic flush at 4) was flushed
+        # and the second file was not started.
+        self.assertEqual(self.store.stats()["events"], 5)
+        first_uri = first_file.resolve().as_uri()
+        second_uri = second_file.resolve().as_uri()
+        ckpt = self.store.checkpoint(adapter.PRODUCER, first_uri)
+        self.assertIsNotNone(ckpt)
+        self.assertEqual(adapter.parse_locator(ckpt["committed_locator"]), expected_offset)
+        self.assertIsNone(self.store.checkpoint(adapter.PRODUCER, second_uri))
+
+        # Resume without gate: picks up record 6 of first file + 2 records of second file.
+        resume = subprocess.run(
+            cmd,
+            env=dict(env, GATE_ENABLED="0"),
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=20,
+        )
+        self.assertEqual(resume.returncode, 0, resume.stderr)
+        self.assertEqual(json.loads(resume.stdout), {
+            "dry_run": False,
+            "files": 2,
+            "read": 3,
+            "created": 3,
+            "skipped": 0,
+        })
+        self.assertEqual(self.store.stats()["events"], 8)
+        rows = self.store.db.execute("SELECT event_id FROM event ORDER BY ingest_lsn").fetchall()
+        uuids = [json.loads(self.store.raw_for(row["event_id"]))["uuid"] for row in rows]
+        self.assertEqual(uuids, [f"f1-{i}" for i in range(1, 7)] + ["f2-1", "f2-2"])
 
 
 class TestMetadata(AdapterTestCase):
