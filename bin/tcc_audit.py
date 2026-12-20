@@ -223,9 +223,9 @@ def classify(row):
 def audit(dbs):
     rows, unreadable = [], []
     for db in dbs:
-        if not os.path.exists(db):
-            continue
         try:
+            if not path_exists(db):
+                continue
             rows += read_rows(db)
         except (sqlite3.Error, OSError) as e:
             unreadable.append((db, str(e)))
@@ -465,6 +465,7 @@ def main(argv):
             print(f"{r['status'].upper():8} {short(r['service'])}: {r['client']}")
         return 0
     rows, problems = gather(dbs)
+    missing_suppressed = any(v["kind"] == "health" for v in problems.values())
 
     if args.ack or args.unack:
         ignored = load_ignored()
@@ -513,6 +514,8 @@ def main(argv):
     for k in new:
         known[k] = now
     for k in [k for k in known if k not in problems]:
+        if missing_suppressed and k.startswith("missing|"):
+            continue
         del known[k]  # resolved
     digest_due = problems and now - state.get("last_digest", 0) > DIGEST_EVERY
     if new or digest_due:
