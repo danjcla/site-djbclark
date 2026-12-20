@@ -698,7 +698,7 @@ class SanitizerTests(unittest.TestCase):
             ("\x1b[123", ""),
             ("\x9b123", ""),
             ("\x1b[31 \x1b]0;title\x07ok", "ok"),
-            ("\x1b/def", "ef"),
+            ("\x1b/def", "/def"),
             ("\x1b]0;line1\nline2\x07ok", "ok"),
             ("\x1b]0;line1\nline2\x1b\\ok", "ok"),
             ("\x1bPline1\nline2\x1b\\ok", "ok"),
@@ -718,6 +718,8 @@ class SanitizerTests(unittest.TestCase):
 
     def test_url_scrubbing_and_preservations(self) -> None:
         scheme = "https://"
+        sec1 = "SEC" + "1"
+        sec2 = "SEC" + "2"
         cred_a = "alice" + ":" + "s3cr3t"
         cred_b = "bob" + ":" + "p4ss"
         cases = [
@@ -730,8 +732,24 @@ class SanitizerTests(unittest.TestCase):
                 scheme + "***@example.com/a," + scheme + "***@a.test/b",
             ),
             (
+                scheme + cred_a + "@example.com/a;" + scheme + cred_b + "@a.test/b",
+                scheme + "***@example.com/a;" + scheme + "***@a.test/b",
+            ),
+            (
                 scheme + cred_a + "@example.com;ok",
                 scheme + "***@example.com;ok",
+            ),
+            (
+                scheme + "alice" + ":" + "p" + "@s/w" + "@example.test/x",
+                scheme + "***@example.test/x",
+            ),
+            (
+                scheme + "alice" + ":" + "p" + "@s.com/w" + "@example.test/x",
+                scheme + "***@example.test/x",
+            ),
+            (
+                scheme + "alice" + "/" + sec1 + "@example.test/x",
+                scheme + "***@example.test/x",
             ),
             (
                 scheme + "alice" + ":" + "1.2" + "/@example.com/x",
@@ -740,6 +758,10 @@ class SanitizerTests(unittest.TestCase):
             (
                 scheme + "alice" + ":" + "08080" + "/@example.com/x",
                 scheme + "***@example.com/x",
+            ),
+            (
+                scheme + "alice" + ":" + "080" + "/@example.test/x",
+                scheme + "***@example.test/x",
             ),
             (
                 scheme + "alice" + ":" + "////@example.com/x",
@@ -752,6 +774,10 @@ class SanitizerTests(unittest.TestCase):
             (
                 scheme + ":///@example.com/x",
                 scheme + "***@example.com/x",
+            ),
+            (
+                scheme + cred_a + "@example.com/@bob/repo",
+                scheme + "***@example.com/@bob/repo",
             ),
             (
                 scheme
@@ -773,6 +799,40 @@ class SanitizerTests(unittest.TestCase):
                 scheme + "example.com/r?access_token=***&ok=1",
             ),
             (
+                scheme
+                + "example.com/r?next=https%3A%2F%2Fu%3A"
+                + sec1
+                + "%40example.test%2Fp",
+                scheme + "example.com/r?next=https://***@example.test/p",
+            ),
+            (
+                scheme
+                + "example.com/r?next=https%253A%252F%252Fu%253A"
+                + sec1
+                + "%2540example.test%252Fp",
+                scheme + "example.com/r?next=https://***@example.test/p",
+            ),
+            (
+                scheme
+                + "example.com/r?next=https%3A%2F%2Fu%3A"
+                + sec1
+                + "%40example.test%2Fp%3Faccess_token%3D"
+                + sec2
+                + "%23id_token%3D"
+                + sec2,
+                scheme
+                + "example.com/r?next=https://***@example.test/p"
+                + "%3Faccess_token%3D***%23id_token%3D***",
+            ),
+            (
+                scheme + "example.com/r?next=foo%23id_token%3D" + sec1,
+                scheme + "example.com/r?next=foo%23id_token%3D***",
+            ),
+            (
+                scheme + "example.com/r?next=https%3A%2F%2Fexample.com%2Fp",
+                scheme + "example.com/r?next=https%3A%2F%2Fexample.com%2Fp",
+            ),
+            (
                 scheme + "example.com/r?a=1;access_token=sec&b=2",
                 scheme + "example.com/r?a=1;access_token=***&b=2",
             ),
@@ -781,6 +841,46 @@ class SanitizerTests(unittest.TestCase):
                 scheme + "example.com/r?access%255Ftoken=***",
             ),
             (
+                scheme + "example.com/r?page=2&sort=asc",
+                scheme + "example.com/r?page=2&sort=asc",
+            ),
+            (
+                scheme + "example.com/cb#id_token=" + sec1,
+                scheme + "example.com/cb#id_token=***",
+            ),
+            (
+                scheme + "example.com/cb#access_token=" + sec1 + "&state=ok",
+                scheme + "example.com/cb#access_token=***&state=ok",
+            ),
+            (
+                scheme + "example.com/cb#/done?id_token=" + sec1 + "&ok=1",
+                scheme + "example.com/cb#/done?id_token=***&ok=1",
+            ),
+            (
+                scheme
+                + "example.com/cb#access_token="
+                + scheme
+                + cred_a
+                + "@example.test/x&ok=1",
+                scheme + "example.com/cb#access_token=***&ok=1",
+            ),
+            (
+                scheme + "example.com/doc#section-2",
+                scheme + "example.com/doc#section-2",
+            ),
+            (
+                "#id_token=" + sec1,
+                "#id_token=***",
+            ),
+            (
+                "see " + scheme + "example.com/ok (#id_token=" + sec1 + ")",
+                "see " + scheme + "example.com/ok (#id_token=***)",
+            ),
+            (
+                "#section-2",
+                "#section-2",
+            ),
+            (
                 "http://[::1]:8080/@alice/repo",
                 "http://[::1]:8080/@alice/repo",
             ),
@@ -791,6 +891,10 @@ class SanitizerTests(unittest.TestCase):
             (
                 scheme + "example.test/@alice/repo",
                 scheme + "example.test/@alice/repo",
+            ),
+            (
+                "@alice/repo",
+                "@alice/repo",
             ),
             (
                 "file:///opt/data/@alice/repo",
@@ -800,6 +904,32 @@ class SanitizerTests(unittest.TestCase):
         for raw, expected in cases:
             with self.subTest(raw=raw):
                 self.assertEqual(wd._sanitize_text(raw, limit=-1), expected)
+
+    def test_auth_header_redaction(self) -> None:
+        hdr = "Authorization"
+        phdr = "Proxy-" + hdr
+        tok_single = "single" + "_secret"
+        tok_short = "a" + "bc"
+        tok_bearer = "bearer_" + "secret_123456"
+        tok_custom = "csecret" + "123"
+        cases = [
+            (f"{hdr}: {tok_single}", f"{hdr}: ***"),
+            (f"{hdr}: {tok_short}", f"{hdr}: ***"),
+            (f"{hdr}: {tok_short} failed", f"{hdr}: ***"),
+            (f"{hdr}: Bearer {tok_bearer}", f"{hdr}: Bearer ***"),
+            (f"{hdr}: CustomScheme {tok_custom}", f"{hdr}: ***"),
+            (f"{phdr}: Bearer {tok_bearer}", f"{phdr}: Bearer ***"),
+            (f"{phdr}: CustomScheme {tok_custom}", f"{phdr}: ***"),
+            (f'{{"{hdr}": "Bearer {tok_bearer}"}}', f'{{"{hdr}": "Bearer ***"}}'),
+            (
+                f"{hdr}: Bearer {tok_bearer}\nX-Ok: 1",
+                f"{hdr}: Bearer ***\nX-Ok: 1",
+            ),
+        ]
+        for raw, expected in cases:
+            with self.subTest(raw=raw):
+                got = wd._sanitize_text(raw, limit=-1, multiline=("\n" in raw))
+                self.assertEqual(got, expected)
 
     def test_url_boundary_cutback_and_control_chars(self) -> None:
         prefix = "ok "
@@ -818,6 +948,7 @@ class SanitizerTests(unittest.TestCase):
             ("66k_a", "a" * 66_000),
             ("50k_esc_spaces", "\x1b" + " " * 50_000),
             ("url_30k_slash_at_10k_a", scheme + "/" * 30_000 + "@" + "a" * 10_000),
+            ("5950_begin", "-----BEGIN " * 5950),
         ]
         for name, payload in benches:
             with self.subTest(name=name):
@@ -835,6 +966,15 @@ class RegexAndBoundsTests(unittest.TestCase):
             "(a*)*",
             "(a|a)+",
             ".*.*a",
+            "a+a+a+a+a+b",
+            "a+a+",
+            r"\w+\w+b",
+            r"(a+)(a+)",
+            r"a+a?a+b",
+            r"a+b*a+b",
+            r"[a-z]+[a-f]+b",
+            r"(?i:a)+(?:A)+",
+            r"(?:\S+)(?:\S+)",
             r"(a)\1",
             "a{2000}",
             "a" * 1025,
@@ -847,6 +987,16 @@ class RegexAndBoundsTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     wd.parse_service({"policy": {"action": "alert"}, "stall": {"pattern": pat}}, "s")
                 self.assertEqual(wd.stall_matches("aaa", pat, 1), [])
+        good_patterns = [
+            r"Prisma DB reconnect failed \((?P<count>\d+) consecutive\)",
+            r"litellm --config \S+ .*--port 4000\b",
+            r"\.local/bin/litellm --config \S*/\.litellm/config\.yaml .*--port 4000\b",
+            r"(\S+)\s+(\S+)",
+            r"\d+-\d+-\d+",
+        ]
+        for pat in good_patterns:
+            with self.subTest(good_pat=pat[:30]):
+                self.assertIsNotNone(wd._check_safe_regex(pat))
 
     def test_stall_matches_bounds_and_sanitizes(self) -> None:
         big = ("noise\n" * 1000) + "hit \x1b[31mcount=5\x1b[0m\n"
@@ -871,6 +1021,10 @@ class RegexAndBoundsTests(unittest.TestCase):
 
     def test_json_and_toml_preparse_bounds(self) -> None:
         many_empty_lists = "[" + "[]," * 100_005 + "1]"
+        with mock.patch.object(wd.json, "loads", wraps=wd.json.loads) as loads_spy:
+            with self.assertRaises(ValueError):
+                wd._loads_json_bounded(many_empty_lists, max_bytes=2_000_000)
+            self.assertEqual(loads_spy.call_count, 0)
         with self.assertRaises(ValueError):
             wd._check_json_bounds(many_empty_lists, max_bytes=2_000_000)
         with self.assertRaises(ValueError):
@@ -886,6 +1040,19 @@ class RegexAndBoundsTests(unittest.TestCase):
         for const in ("NaN", "Infinity", "-Infinity"):
             with self.assertRaises(ValueError):
                 wd._loads_json_bounded(f'{{"x": {const}}}')
+        bad_json = [
+            '{"a":1,"a":2}',
+            r'{"a":1,"\u0061":2}',
+            '{"x":1e309}',
+            '{"x":-1e309}',
+            r'{"s":"\ud800"}',
+            r'{"\ud800":"v"}',
+            r'["\udc00"]',
+        ]
+        for payload in bad_json:
+            with self.subTest(payload=payload), self.assertRaises(ValueError):
+                wd._loads_json_bounded(payload)
+        self.assertEqual(wd._loads_json_bounded(r'{"ok":"\ud83d\ude00"}'), {"ok": "\U0001f600"})
 
     def test_strict_config_types_and_bounds(self) -> None:
         bad_services = [
@@ -1034,6 +1201,9 @@ class FileAndLockSafetyTests(unittest.TestCase):
     def test_macos_root_owned_private_symlink(self) -> None:
         fake_lnk = os.stat_result((stat.S_IFLNK | 0o777, 1, 1, 1, 0, 0, 0, 0, 0, 0))
         fake_dir = os.stat_result((stat.S_IFDIR | 0o755, 2, 1, 2, 0, 0, 0, 0, 0, 0))
+        fake_sticky = os.stat_result((stat.S_IFDIR | 0o1777, 2, 1, 2, 0, 0, 0, 0, 0, 0))
+        fake_writable = os.stat_result((stat.S_IFDIR | 0o775, 2, 1, 2, 0, 0, 0, 0, 0, 0))
+        fake_world_writable = os.stat_result((stat.S_IFDIR | 0o777, 2, 1, 2, 0, 0, 0, 0, 0, 0))
         fake_user_lnk = os.stat_result((stat.S_IFLNK | 0o777, 1, 1, 1, 501, 0, 0, 0, 0, 0))
 
         with (
@@ -1050,6 +1220,33 @@ class FileAndLockSafetyTests(unittest.TestCase):
 
         with (
             mock.patch.object(wd.sys, "platform", "darwin"),
+            mock.patch.object(wd.os, "lstat", return_value=fake_lnk),
+            mock.patch.object(wd.os, "readlink", return_value="private/tmp"),
+            mock.patch.object(wd.os, "open", side_effect=[10, 11]),
+            mock.patch.object(wd.os, "fstat", side_effect=[fake_dir, fake_sticky]),
+            mock.patch.object(wd.os, "close") as close_mock,
+        ):
+            fd = wd._open_macos_private_target(9, "tmp")
+            self.assertEqual(fd, 11)
+            close_mock.assert_called_once_with(10)
+
+        for bad_stats in (
+            [fake_writable],
+            [fake_dir, fake_world_writable],
+        ):
+            with (
+                mock.patch.object(wd.sys, "platform", "darwin"),
+                mock.patch.object(wd.os, "lstat", return_value=fake_lnk),
+                mock.patch.object(wd.os, "readlink", return_value="private/var"),
+                mock.patch.object(wd.os, "open", side_effect=[10, 11]),
+                mock.patch.object(wd.os, "fstat", side_effect=bad_stats),
+                mock.patch.object(wd.os, "close"),
+                self.assertRaises(PermissionError),
+            ):
+                wd._open_macos_private_target(9, "var")
+
+        with (
+            mock.patch.object(wd.sys, "platform", "darwin"),
             mock.patch.object(wd.os, "lstat", return_value=fake_user_lnk),
             self.assertRaises(PermissionError),
         ):
@@ -1062,6 +1259,24 @@ class FileAndLockSafetyTests(unittest.TestCase):
             self.assertRaises(PermissionError),
         ):
             wd._open_macos_private_target(9, "var")
+
+    def test_mkdir_fsyncs_parent_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            child = Path(tmp) / "newdir"
+            with mock.patch.object(wd.os, "fsync", wraps=wd.os.fsync) as fsync_spy:
+                fd = wd._validate_and_open_dir(child, create=True, mode=0o700)
+                wd._safe_close_fd(fd)
+            self.assertEqual(fsync_spy.call_count, 1)
+            with mock.patch.object(wd.os, "fsync", wraps=wd.os.fsync) as fsync_spy2:
+                fd2 = wd._validate_and_open_dir(child, create=True, mode=0o700)
+                wd._safe_close_fd(fd2)
+            self.assertEqual(fsync_spy2.call_count, 0)
+            child2 = Path(tmp) / "newdir2"
+            with mock.patch.object(
+                wd.os, "fsync", side_effect=OSError(wd.errno.EINVAL, "unsupported")
+            ):
+                fd3 = wd._validate_and_open_dir(child2, create=True, mode=0o700)
+                wd._safe_close_fd(fd3)
 
     def test_dry_run_preserves_config_error_marker(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

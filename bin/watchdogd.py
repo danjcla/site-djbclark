@@ -154,6 +154,41 @@ _ETIME_RE = re.compile(r"\A(?:([0-9]{1,6})-)?([0-9]{1,6}):([0-9]{1,2})(?::([0-9]
 _EXIT_CODE_RE = re.compile(r"\A-?[0-9]{1,6}\Z")
 _SWAP_TOTAL_RE = re.compile(r"total = ([0-9]{1,12}(?:\.[0-9]{1,6})?)M")
 _SWAP_USED_RE = re.compile(r"used = ([0-9]{1,12}(?:\.[0-9]{1,6})?)M")
+_KNOWN_AUTH_SCHEMES = frozenset(
+    {
+        "bearer",
+        "basic",
+        "token",
+        "digest",
+        "negotiate",
+        "apikey",
+        "dpop",
+        "vapid",
+        "hoba",
+        "mutual",
+        "aws4-hmac-sha256",
+        "scram-sha-1",
+        "scram-sha-256",
+    }
+)
+_AUTH_HEADER_RE = re.compile(
+    r"(?i)\b((?:proxy-)?authorization)([\"']?[ \t]*[:=][ \t]*[\"']?)"
+    r"(?:"
+    r"([A-Za-z][A-Za-z0-9._-]{0,31})[ \t]+([\"']?)([^\s\"'`,;<>()\r\n]+)"
+    r"|([^\s\"'`,;<>()\r\n]+)"
+    r")"
+)
+_SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
+# Partition all code points into 4 disjoint buckets:
+# 0b0001 digits, 0b0010 non-digit word chars, 0b0100 whitespace, 0b1000 other.
+_REGEX_CAT_MASKS: dict[str, int] = {
+    "CATEGORY_DIGIT": 0b0001,
+    "CATEGORY_WORD": 0b0011,
+    "CATEGORY_SPACE": 0b0100,
+    "CATEGORY_NOT_DIGIT": 0b1110,
+    "CATEGORY_NOT_WORD": 0b1100,
+    "CATEGORY_NOT_SPACE": 0b1011,
+}
 
 log = logging.getLogger("watchdogd")
 
@@ -317,7 +352,7 @@ def _strip_ansi(text: str) -> str:
                 i = _skip_string_control(text, j + 1, allow_bel=True)
             elif nxt in ("P", "X", "^", "_"):
                 i = _skip_string_control(text, j + 1, allow_bel=False)
-            elif 0x20 <= no <= 0x2F:
+            elif 0x20 <= no <= 0x2E:
                 k = j
                 while k < n and 0x20 <= ord(text[k]) <= 0x2F:
                     k += 1
@@ -444,7 +479,136 @@ def _find_cached(
     return text.find(needle, start, end)
 
 
-def _scrub_urls(text: str) -> str:
+def _scrub_encoded_url_value(val: str, _depth: int = 0) -> str:
+    if _depth >= 2 or "%" not in val:
+        return val
+    low = val.lower()
+    has_url = (
+        "%3a%2f%2f" in low
+        or ":%2f%2f" in low
+        or "%3a//" in low
+        or "%253a" in low
+        or "%252f" in low
+    )
+    has_frag = "%23" in low and ("=" in low or "%3d" in low)
+    if not has_url and not has_frag:
+        return val
+    decoded = urllib.parse.unquote(val)
+    if decoded == val:
+        return val
+    scrubbed = _scrub_urls(decoded, _enc_depth=_depth + 1)
+    if "#" in scrubbed and "=" in scrubbed:
+        scrubbed = _scrub_bare_fragments(scrubbed, _enc_depth=_depth + 1)
+    if scrubbed == decoded and "%" in decoded and _depth + 1 < 2:
+        rescrubbed = _scrub_encoded_url_value(decoded, _depth=_depth + 1)
+        if rescrubbed != decoded:
+            scrubbed = rescrubbed
+    if scrubbed == decoded:
+        return val
+    return urllib.parse.quote(scrubbed, safe=":/@*.-_~")
+
+
+def _scrub_kv_string(
+    raw: str, *, in_fragment: bool = False, enc_depth: int = 0
+) -> tuple[str, bool]:
+    n = len(raw)
+    if n == 0 or ("=" not in raw and "%" not in raw):
+        return raw, False
+    out: list[str] = []
+    pos = 0
+    changed = False
+    ended_with_secret_eq = False
+    c_amp = -2
+    c_sem = -2
+    c_h = -2
+    cached_end = -1
+    while pos < n:
+        c_amp = _find_cached(raw, "&", pos, n, c_amp, cached_end)
+        c_sem = _find_cached(raw, ";", pos, n, c_sem, cached_end)
+        p_end = n
+        if c_amp != -1 and c_amp < p_end:
+            p_end = c_amp
+        if c_sem != -1 and c_sem < p_end:
+            p_end = c_sem
+        if in_fragment:
+            c_h = _find_cached(raw, "#", pos, n, c_h, cached_end)
+            if c_h != -1 and c_h < p_end:
+                p_end = c_h
+        cached_end = n
+        seg_start = pos
+        eq = raw.find("=", seg_start, p_end)
+        if in_fragment:
+            qmark = raw.find("?", seg_start, eq if eq != -1 else p_end)
+            if qmark != -1:
+                out.append(raw[seg_start : qmark + 1])
+                seg_start = qmark + 1
+                eq = raw.find("=", seg_start, p_end)
+        if eq != -1:
+            key = raw[seg_start:eq]
+            val = raw[eq + 1 : p_end]
+            if _is_secret_query_key(key):
+                out.append(key)
+                out.append("=***")
+                if val != "***":
+                    changed = True
+                if p_end == n and val == "":
+                    ended_with_secret_eq = True
+            else:
+                new_val = _scrub_encoded_url_value(val, _depth=enc_depth)
+                out.append(key)
+                out.append("=")
+                out.append(new_val)
+                if new_val != val:
+                    changed = True
+        else:
+            out.append(raw[seg_start:p_end])
+        if p_end < n:
+            out.append(raw[p_end])
+            pos = p_end + 1
+        else:
+            pos = n
+    return ("".join(out) if changed else raw), ended_with_secret_eq
+
+
+def _scrub_bare_fragments(text: str, *, _enc_depth: int = 0) -> str:
+    if "#" not in text or "=" not in text:
+        return text
+    n = len(text)
+    out: list[str] = []
+    pos = 0
+    while pos < n:
+        h = text.find("#", pos)
+        if h == -1:
+            out.append(text[pos:])
+            break
+        out.append(text[pos : h + 1])
+        end = h + 1
+        while end < n and text[end] != "#" and not _is_url_tok_delim(text[end]):
+            end += 1
+        frag = text[h + 1 : end]
+        if "=" in frag:
+            scrubbed, _ = _scrub_kv_string(frag, in_fragment=True, enc_depth=_enc_depth)
+            out.append(scrubbed)
+        else:
+            out.append(frag)
+        pos = end
+    return "".join(out)
+
+
+def _replace_auth_header(match: re.Match[str]) -> str:
+    name, sep, scheme, tok_quote, _tok, _single = match.groups()
+    if scheme is not None and scheme.lower() in _KNOWN_AUTH_SCHEMES:
+        return f"{name}{sep}{scheme} {tok_quote}***"
+    return f"{name}{sep}***"
+
+
+def _scrub_auth_headers(text: str) -> str:
+    if "authorization" not in text.lower():
+        return text
+    return _AUTH_HEADER_RE.sub(_replace_auth_header, text)
+
+
+def _scrub_urls(text: str, *, _enc_depth: int = 0) -> str:
     if "://" not in text:
         return text
     n = len(text)
@@ -502,66 +666,86 @@ def _scrub_urls(text: str) -> str:
             if cand != -1 and cand < first_sep:
                 first_sep = cand
 
-        if c_at != -1 and c_at < first_sep:
-            last_at = text.rfind("@", auth_start, first_sep)
-            out.append("***")
-            out.append(text[last_at:first_sep])
-        elif (
-            scheme != "file"
-            and c_at != -1
-            and c_at < seg_end
-            and (c_q == -1 or c_at < c_q)
-            and (c_h == -1 or c_at < c_h)
-            and not _is_valid_host_port(text[auth_start:first_sep])
-        ):
-            out.append("***")
-            out.append(text[c_at])
-            pos = c_at + 1
-            continue
-        else:
-            out.append(text[auth_start:first_sep])
+        auth_path_end = seg_end
+        if c_q != -1 and c_q < auth_path_end:
+            auth_path_end = c_q
+        if c_h != -1 and c_h < auth_path_end:
+            auth_path_end = c_h
 
-        cur = first_sep
+        if c_at != -1 and c_at < auth_path_end:
+            last_non_slash_at = -1
+            if scheme != "file":
+                search_end = auth_path_end
+                while search_end > auth_start:
+                    at_idx = text.rfind("@", auth_start, search_end)
+                    if at_idx == -1:
+                        break
+                    if at_idx == auth_start or text[at_idx - 1] != "/":
+                        last_non_slash_at = at_idx
+                        break
+                    search_end = at_idx - 1
+            if last_non_slash_at != -1:
+                out.append("***")
+                out.append(text[last_non_slash_at:auth_path_end])
+            elif c_at < first_sep:
+                last_at = text.rfind("@", auth_start, first_sep)
+                out.append("***")
+                out.append(text[last_at:auth_path_end])
+            elif scheme != "file" and not _is_valid_host_port(
+                text[auth_start:first_sep]
+            ):
+                last_at = text.rfind("@", auth_start, auth_path_end)
+                out.append("***")
+                out.append(text[last_at:auth_path_end])
+            else:
+                out.append(text[auth_start:auth_path_end])
+        else:
+            out.append(text[auth_start:auth_path_end])
+
+        cur = auth_path_end
         if c_q != -1 and cur <= c_q < seg_end:
             h_bound = c_h if (c_h != -1 and c_h < seg_end) else seg_end
             if c_q < h_bound:
                 out.append(text[cur : c_q + 1])
-                q_pos = c_q + 1
-                while q_pos < h_bound:
-                    amp = text.find("&", q_pos, h_bound)
-                    sem = text.find(";", q_pos, h_bound)
-                    p_end = h_bound
-                    if amp != -1 and amp < p_end:
-                        p_end = amp
-                    if sem != -1 and sem < p_end:
-                        p_end = sem
-                    eq = text.find("=", q_pos, p_end)
-                    if eq != -1 and _is_secret_query_key(text[q_pos:eq]):
-                        out.append(text[q_pos : eq + 1])
-                        out.append("***")
-                        if p_end == seg_end and c_scheme != -1 and p_end < c_tok_end:
-                            # Secret value itself began with a nested URL; skip that value.
-                            val_end = c_h if (c_h != -1 and c_h < c_tok_end) else c_tok_end
-                            n_amp = text.find("&", seg_end, val_end)
-                            n_sem = text.find(";", seg_end, val_end)
-                            skip_to = val_end
-                            if n_amp != -1 and n_amp < skip_to:
-                                skip_to = n_amp
-                            if n_sem != -1 and n_sem < skip_to:
-                                skip_to = n_sem
-                            cur = skip_to
-                            q_pos = skip_to
-                            break
-                    else:
-                        out.append(text[q_pos:p_end])
-                    if p_end < h_bound:
-                        out.append(text[p_end])
-                        q_pos = p_end + 1
-                    else:
-                        q_pos = h_bound
+                q_scrubbed, ended_secret = _scrub_kv_string(
+                    text[c_q + 1 : h_bound], in_fragment=False, enc_depth=_enc_depth
+                )
+                out.append(q_scrubbed)
+                if (
+                    ended_secret
+                    and h_bound == seg_end
+                    and c_scheme != -1
+                    and seg_end < c_tok_end
+                ):
+                    # Secret value itself began with a nested URL; skip that value.
+                    val_end = c_h if (c_h != -1 and c_h < c_tok_end) else c_tok_end
+                    n_amp = text.find("&", seg_end, val_end)
+                    n_sem = text.find(";", seg_end, val_end)
+                    skip_to = val_end
+                    if n_amp != -1 and n_amp < skip_to:
+                        skip_to = n_amp
+                    if n_sem != -1 and n_sem < skip_to:
+                        skip_to = n_sem
+                    cur = skip_to
                 else:
                     cur = h_bound
-                cur = max(cur, q_pos)
+        if c_h != -1 and cur <= c_h < seg_end:
+            out.append(text[cur : c_h + 1])
+            f_scrubbed, ended_secret = _scrub_kv_string(
+                text[c_h + 1 : seg_end], in_fragment=True, enc_depth=_enc_depth
+            )
+            out.append(f_scrubbed)
+            if ended_secret and c_scheme != -1 and seg_end < c_tok_end:
+                n_amp = text.find("&", seg_end, c_tok_end)
+                n_sem = text.find(";", seg_end, c_tok_end)
+                skip_to = c_tok_end
+                if n_amp != -1 and n_amp < skip_to:
+                    skip_to = n_amp
+                if n_sem != -1 and n_sem < skip_to:
+                    skip_to = n_sem
+                cur = skip_to
+            else:
+                cur = seg_end
         if cur < seg_end:
             out.append(text[cur:seg_end])
         pos = max(seg_end, cur)
@@ -600,10 +784,153 @@ def _sanitize_text(text: object, *, limit: int = 600, multiline: bool = False) -
     if multiline:
         cleaned = cleaned.replace("\r\n", "\n").replace("\r", "\n")
     cleaned = _scrub_urls(cleaned)
+    cleaned = _scrub_bare_fragments(cleaned)
+    cleaned = _scrub_auth_headers(cleaned)
     cleaned = _strip_control_chars(cleaned, multiline=multiline)
     if limit >= 0 and len(cleaned) > limit:
         return cleaned[:limit]
     return cleaned
+
+
+def _char_bucket(cp: int) -> int:
+    if cp >= 0x80:
+        return 0b1111
+    if 0x30 <= cp <= 0x39:
+        return 0b0001
+    if (0x41 <= cp <= 0x5A) or (0x61 <= cp <= 0x7A) or cp == 0x5F:
+        return 0b0010
+    if cp in (0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x20):
+        return 0b0100
+    return 0b1000
+
+
+def _ranges_bucket_mask(ranges: tuple[tuple[int, int], ...]) -> int:
+    mask = 0
+    for lo, hi in ranges:
+        if hi >= 0x80 or hi - lo > 128:
+            return 0b1111
+        for cp in range(lo, hi + 1):
+            mask |= _char_bucket(cp)
+            if mask == 0b1111:
+                return 0b1111
+    return mask
+
+
+def _literal_charset(
+    cp: int, ignorecase: bool
+) -> tuple[tuple[tuple[int, int], ...], int] | None:
+    if ignorecase:
+        if cp >= 0x80:
+            return None
+        if 0x61 <= cp <= 0x7A:
+            return (((cp - 32, cp - 32), (cp, cp)), 0)
+        if 0x41 <= cp <= 0x5A:
+            return (((cp, cp), (cp + 32, cp + 32)), 0)
+    return (((cp, cp),), 0)
+
+
+def _charset_overlaps(
+    a: tuple[tuple[tuple[int, int], ...], int] | None,
+    b: tuple[tuple[tuple[int, int], ...], int] | None,
+) -> bool:
+    if a is None or b is None:
+        return True
+    ra, ca = a
+    rb, cb = b
+    if ca & cb:
+        return True
+    if ra and rb:
+        for l1, h1 in ra:
+            for l2, h2 in rb:
+                if l1 <= h2 and l2 <= h1:
+                    return True
+    if ca and rb and (ca & _ranges_bucket_mask(rb)):
+        return True
+    return bool(cb and ra and (cb & _ranges_bucket_mask(ra)))
+
+
+def _merge_charsets(
+    a: tuple[tuple[tuple[int, int], ...], int] | None,
+    b: tuple[tuple[tuple[int, int], ...], int] | None,
+) -> tuple[tuple[tuple[int, int], ...], int] | None:
+    if a is None or b is None:
+        return None
+    ranges = a[0] + b[0]
+    if len(ranges) > 32:
+        return None
+    return (ranges, a[1] | b[1])
+
+
+def _atom_charset(
+    op_name: str, av: Any, flags: int
+) -> tuple[tuple[tuple[int, int], ...], int] | None:
+    ignorecase = bool(flags & re.IGNORECASE)
+    if op_name == "LITERAL":
+        return _literal_charset(av, ignorecase)
+    if op_name == "CATEGORY":
+        return ((), _REGEX_CAT_MASKS.get(str(av), 0b1111))
+    if op_name == "IN":
+        if not av or str(av[0][0]) == "NEGATE":
+            return None
+        ranges: list[tuple[int, int]] = []
+        cat_mask = 0
+        for iop, iav in av:
+            ion = str(iop)
+            if ion == "LITERAL":
+                lit = _literal_charset(iav, ignorecase)
+                if lit is None:
+                    return None
+                ranges.extend(lit[0])
+            elif ion == "RANGE":
+                lo, hi = iav
+                if ignorecase and (hi >= 0x80 or (lo <= 0x7A and hi >= 0x41)):
+                    return None
+                ranges.append((lo, hi))
+            elif ion == "CATEGORY":
+                cat_mask |= _REGEX_CAT_MASKS.get(str(iav), 0b1111)
+            else:
+                return None
+            if len(ranges) > 32:
+                return None
+        return (tuple(ranges), cat_mask)
+    if op_name == "SUBPATTERN":
+        return _subpattern_charset(av[3], (flags | av[1]) & ~av[2])
+    if op_name == "BRANCH":
+        acc: tuple[tuple[tuple[int, int], ...], int] | None = ((), 0)
+        for branch in av[1]:
+            acc = _merge_charsets(acc, _subpattern_charset(branch, flags))
+            if acc is None:
+                return None
+        return acc
+    if op_name in ("MAX_REPEAT", "MIN_REPEAT", "POSSESSIVE_REPEAT"):
+        return _subpattern_charset(av[2], flags)
+    return None
+
+
+def _subpattern_charset(
+    sub: Any, flags: int
+) -> tuple[tuple[tuple[int, int], ...], int] | None:
+    acc: tuple[tuple[tuple[int, int], ...], int] | None = ((), 0)
+    for op, av in sub:
+        op_name = str(op)
+        if op_name in ("AT", "ASSERT", "ASSERT_NOT"):
+            continue
+        acc = _merge_charsets(acc, _atom_charset(op_name, av, flags))
+        if acc is None:
+            return None
+    return acc
+
+
+def _add_active_charset(
+    active: list[tuple[tuple[tuple[int, int], ...], int] | None],
+    cs: tuple[tuple[tuple[int, int], ...], int] | None,
+) -> list[tuple[tuple[tuple[int, int], ...], int] | None]:
+    if cs is None or (active and active[0] is None):
+        return [None]
+    if cs in active:
+        return active
+    nxt = active + [cs]
+    return [None] if len(nxt) > 16 else nxt
 
 
 def _check_safe_regex(pattern: str) -> re.Pattern[str]:
@@ -619,11 +946,16 @@ def _check_safe_regex(pattern: str) -> re.Pattern[str]:
         raise ValueError(f"invalid regex: {exc}") from exc
 
     max_repeat = _sre_parse.MAXREPEAT
+    base_flags = int(getattr(getattr(parsed, "state", None), "flags", 0))
     node_count = 0
 
-    def walk(sub: Any, quant_depth: int) -> None:
+    def walk(
+        sub: Any,
+        quant_depth: int,
+        flags: int,
+        active: list[tuple[tuple[tuple[int, int], ...], int] | None],
+    ) -> list[tuple[tuple[tuple[int, int], ...], int] | None]:
         nonlocal node_count
-        prev_unbounded_any = False
         for op, av in sub:
             node_count += 1
             if node_count > MAX_REGEX_NODES:
@@ -639,27 +971,56 @@ def _check_safe_regex(pattern: str) -> re.Pattern[str]:
                 repeats = is_unbounded or hi > 1
                 if quant_depth >= 1 and repeats:
                     raise ValueError("nested regex quantifiers are not permitted")
-                is_any = any(str(iop) == "ANY" for iop, _ in inner)
-                if prev_unbounded_any and is_unbounded and is_any:
-                    raise ValueError("adjacent unbounded wildcard repeats are not permitted")
-                prev_unbounded_any = is_unbounded and is_any
-                walk(inner, quant_depth + (1 if repeats else 0))
+                if is_unbounded:
+                    inner_cs = _subpattern_charset(inner, flags)
+                    if any(_charset_overlaps(prev, inner_cs) for prev in active):
+                        raise ValueError(
+                            "overlapping unbounded regex quantifiers are not permitted"
+                        )
+                    walk(inner, quant_depth + 1, flags, [])
+                    if lo == 0:
+                        active = _add_active_charset(active, inner_cs)
+                    else:
+                        active = _add_active_charset(
+                            [prev for prev in active if _charset_overlaps(prev, inner_cs)],
+                            inner_cs,
+                        )
+                elif hi == 1:
+                    inner_active = walk(inner, quant_depth, flags, list(active))
+                    if lo == 0:
+                        merged = list(active)
+                        for cs in inner_active:
+                            merged = _add_active_charset(merged, cs)
+                        active = merged
+                    else:
+                        active = inner_active
+                else:
+                    inner_cs = _subpattern_charset(inner, flags)
+                    walk(inner, quant_depth + (1 if repeats else 0), flags, [])
+                    if lo > 0:
+                        active = [prev for prev in active if _charset_overlaps(prev, inner_cs)]
             elif op_name == "SUBPATTERN":
-                prev_unbounded_any = False
-                walk(av[3], quant_depth)
+                sub_flags = (flags | av[1]) & ~av[2]
+                active = walk(av[3], quant_depth, sub_flags, active)
             elif op_name == "BRANCH":
-                prev_unbounded_any = False
                 if quant_depth >= 1:
                     raise ValueError("alternation inside repeated group is not permitted")
+                merged = []
                 for branch in av[1]:
-                    walk(branch, quant_depth)
+                    b_active = walk(branch, quant_depth, flags, list(active))
+                    for cs in b_active:
+                        merged = _add_active_charset(merged, cs)
+                active = merged
             elif op_name in ("ASSERT", "ASSERT_NOT"):
-                prev_unbounded_any = False
-                walk(av[1], quant_depth)
+                walk(av[1], quant_depth, flags, [])
+            elif op_name == "AT":
+                continue
             else:
-                prev_unbounded_any = False
+                step_cs = _atom_charset(op_name, av, flags)
+                active = [prev for prev in active if _charset_overlaps(prev, step_cs)]
+        return active
 
-    walk(parsed, 0)
+    walk(parsed, 0, base_flags, [])
     try:
         return re.compile(pattern)
     except re.error as exc:
@@ -668,6 +1029,37 @@ def _check_safe_regex(pattern: str) -> re.Pattern[str]:
 
 def _reject_json_constant(token: str) -> Any:
     raise ValueError(f"non-standard JSON constant rejected: {token}")
+
+
+def _reject_dup_json_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    obj: dict[str, Any] = {}
+    for k, v in pairs:
+        if _SURROGATE_RE.search(k) is not None:
+            raise ValueError("JSON object key contains lone surrogate")
+        if k in obj:
+            raise ValueError("JSON object contains duplicate key")
+        obj[k] = v
+    return obj
+
+
+def _validate_json_values(root: Any) -> None:
+    stack: list[Any] = [root]
+    while stack:
+        cur = stack.pop()
+        t = type(cur)
+        if t is float:
+            if not math.isfinite(cur):
+                raise ValueError("JSON contains non-finite float")
+        elif t is str:
+            if _SURROGATE_RE.search(cur) is not None:
+                raise ValueError("JSON string contains lone surrogate")
+        elif t is dict:
+            for k, v in cur.items():
+                if type(k) is str and _SURROGATE_RE.search(k) is not None:
+                    raise ValueError("JSON object key contains lone surrogate")
+                stack.append(v)
+        elif t is list:
+            stack.extend(cur)
 
 
 def _check_number_digits(raw: str, start: int, *, allow_hex: bool) -> int:
@@ -872,7 +1264,13 @@ def _check_toml_bounds(
 
 def _loads_json_bounded(raw: str, *, max_bytes: int = MAX_JSON_BYTES) -> Any:
     _check_json_bounds(raw, max_bytes=max_bytes)
-    return json.loads(raw, parse_constant=_reject_json_constant)
+    data = json.loads(
+        raw,
+        parse_constant=_reject_json_constant,
+        object_pairs_hook=_reject_dup_json_pairs,
+    )
+    _validate_json_values(data)
+    return data
 
 
 def _loads_toml_bounded(raw: str, *, max_bytes: int = MAX_CONFIG_BYTES) -> dict[str, Any]:
@@ -897,6 +1295,26 @@ def _safe_close_fd(fd: int | None) -> None:
         pass
 
 
+def _fsync_dir_best_effort(fd: int) -> None:
+    try:
+        os.fsync(fd)
+    except OSError as exc:
+        if exc.errno not in (
+            errno.EINVAL,
+            errno.EROFS,
+            errno.ENOTSUP,
+            getattr(errno, "EOPNOTSUPP", errno.ENOTSUP),
+        ):
+            raise
+
+
+def _check_root_dir_stat(st: os.stat_result, label: str) -> None:
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != 0:
+        raise PermissionError(f"{label} is not a root-owned directory")
+    if (st.st_mode & 0o022) and not (st.st_mode & stat.S_ISVTX):
+        raise PermissionError(f"{label} is writable without sticky bit")
+
+
 def _open_macos_private_target(cur_fd: int, part: str) -> int:
     lst = os.lstat(part, dir_fd=cur_fd)
     if stat.S_ISLNK(lst.st_mode):
@@ -914,16 +1332,14 @@ def _open_macos_private_target(cur_fd: int, part: str) -> int:
                 dir_fd=cur_fd,
             )
             pst = os.fstat(private_fd)
-            if not stat.S_ISDIR(pst.st_mode) or pst.st_uid != 0:
-                raise PermissionError("/private is not a root-owned directory")
+            _check_root_dir_stat(pst, "/private")
             next_fd = os.open(
                 part,
                 os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
                 dir_fd=private_fd,
             )
             nst = os.fstat(next_fd)
-            if not stat.S_ISDIR(nst.st_mode) or nst.st_uid != 0:
-                raise PermissionError(f"/private/{part} is not a root-owned directory")
+            _check_root_dir_stat(nst, f"/private/{part}")
             ret = next_fd
             next_fd = None
             return ret
@@ -965,26 +1381,28 @@ def _validate_and_open_dir(
                 except FileNotFoundError:
                     if not create:
                         raise
+                    created = False
                     try:
                         os.mkdir(part, mode, dir_fd=cur_fd)
+                        created = True
                     except FileExistsError:
                         pass
+                    if created:
+                        _fsync_dir_best_effort(cur_fd)
                     next_fd = os.open(part, flags, dir_fd=cur_fd)
                 try:
                     st = os.fstat(next_fd)
                     if not stat.S_ISDIR(st.st_mode):
                         raise NotADirectoryError(f"{part} is not a directory")
                     if sys.platform == "darwin" and idx == 0 and part == "private":
-                        if st.st_uid != 0:
-                            raise PermissionError("/private is not root-owned")
+                        _check_root_dir_stat(st, "/private")
                     if (
                         sys.platform == "darwin"
                         and idx == 1
                         and parts[0] == "private"
                         and part in ("var", "tmp", "etc")
                     ):
-                        if st.st_uid != 0:
-                            raise PermissionError(f"/private/{part} is not root-owned")
+                        _check_root_dir_stat(st, f"/private/{part}")
                 except BaseException:
                     _safe_close_fd(next_fd)
                     raise
