@@ -540,11 +540,11 @@ def ingest_hub_events(
             if checkpoint is not None and last_sequence > 0
             else None
         )
+        had_reset = False
         if checkpoint is not None and last_sequence > 0:
-            if _has_hub_reset(store, uri, checkpoint):
-                result["failed"] = 1
-                return result
+            had_reset = _has_hub_reset(store, uri, checkpoint)
             replaced = False
+            anchor_verified = False
             if maximum is None or maximum < last_sequence:
                 replaced = True
             elif minimum is not None and minimum <= last_sequence:
@@ -562,19 +562,24 @@ def ingest_hub_events(
                         _, live_digest, _ = _encode_hub_row(columns, anchor_row)
                         if live_digest not in expected_digests:
                             replaced = True
-                        elif anchor_digest is None:
-                            anchor_digest = live_digest
+                        else:
+                            anchor_verified = True
+                            if anchor_digest is None:
+                                anchor_digest = live_digest
+            if had_reset and not anchor_verified:
+                replaced = True
             if replaced:
-                result["gaps"] += _record_gap(
-                    store,
-                    uri,
-                    HUB_REPLACED,
-                    from_locator=_hub_loss_locator(checkpoint),
-                    to_locator=(
-                        f"sequence:{maximum}" if maximum is not None else None
-                    ),
-                    dry_run=dry_run,
-                )
+                if dry_run or not had_reset:
+                    result["gaps"] += _record_gap(
+                        store,
+                        uri,
+                        HUB_REPLACED,
+                        from_locator=_hub_loss_locator(checkpoint),
+                        to_locator=(
+                            f"sequence:{maximum}" if maximum is not None else None
+                        ),
+                        dry_run=dry_run,
+                    )
                 result["failed"] = 1
                 return result
         if last_sequence and minimum is not None and minimum > last_sequence + 1:
@@ -662,10 +667,9 @@ def ingest_hub_events(
             previous = sequence
             committed_digest = digest
         if not dry_run:
-            recovered = (
-                default_source
-                and checkpoint is not None
-                and _has_hub_loss(store, uri, checkpoint)
+            recovered = checkpoint is not None and (
+                had_reset
+                or (default_source and _has_hub_loss(store, uri, checkpoint))
             )
             committed_sequence = last_sequence if previous is None else previous
             if checkpoint is None or committed_sequence > last_sequence or recovered:
@@ -675,7 +679,7 @@ def ingest_hub_events(
                     else str(committed_sequence)
                 )
                 if recovered:
-                    # Re-arm the loss alert even when the sequence and timestamp did not advance.
+                    # Re-arm the loss/replacement alert even when the sequence and timestamp did not advance.
                     fingerprint = f"{fingerprint}:recovered:{uuid4().hex}"
                 store.set_checkpoint(
                     PRODUCER,

@@ -495,19 +495,20 @@ class ClineTestCase(unittest.TestCase):
         self.assertEqual((repeat["rows_read"], repeat["gaps"], repeat["failed"]), (0, 0, 1))
         self.assertEqual(self.store.stats()["events"], 100)
 
-    def test_hub_replacement_growth_with_identical_anchor_row_stays_latched(
+    def test_hub_replacement_rolled_past_checkpoint_without_anchor_stays_latched(
         self,
     ) -> None:
         uri = "cline://hub-events/hub-production"
-        self._replace_db(self._hub_rows(1, 100, "same"))
+        self._replace_db(self._hub_rows(1, 100, "gen1"))
         self.assertEqual(self.scan()["created"], 100)
         checkpoint = dict(self.store.checkpoint(adapter.PRODUCER, uri))
 
-        self._replace_db(self._hub_rows(1, 50, "same"))
+        self._replace_db(self._hub_rows(1, 50, "gen2"))
         first = self.scan()
         self.assertEqual((first["gaps"], first["failed"]), (1, 1))
 
-        self._append_db(self._hub_rows(51, 110, "same"))
+        # Replaced DB grows past 100 and rolls off sequence <= 100 so anchor cannot be verified.
+        self._replace_db(self._hub_rows(101, 110, "gen2"))
         grown = self.scan()
         self.assertEqual(
             (grown["rows_read"], grown["created"], grown["gaps"], grown["failed"]),
@@ -685,6 +686,48 @@ class ClineTestCase(unittest.TestCase):
             self.remove_data_root()
             rearmed = self.scan()
             self.assertEqual((rearmed["gaps"], rearmed["failed"]), (1, 1))
+
+    def test_original_hub_restored_after_replacement_recovers_and_rearms(self) -> None:
+        uri = "cline://hub-events/hub-production"
+        self._replace_db(self._hub_rows(1, 10, "gen1"))
+        original_bytes = self.db.read_bytes()
+        with mock.patch.object(s1, "now_iso", return_value="2026-12-02T14:00:00Z"):
+            self.assertEqual(self.scan()["created"], 10)
+            first_fp = self.store.checkpoint(adapter.PRODUCER, uri)["source_fingerprint"]
+
+            # First replacement records HUB_REPLACED once and fails on repeat scan.
+            self._replace_db(self._hub_rows(1, 4, "gen2"))
+            replaced1 = self.scan()
+            self.assertEqual((replaced1["gaps"], replaced1["failed"]), (1, 1))
+            repeat1 = self.scan()
+            self.assertEqual((repeat1["gaps"], repeat1["failed"]), (0, 1))
+
+            # Restoring the original DB (matching anchor digest at sequence 10) auto-recovers.
+            self.db.write_bytes(original_bytes)
+            recovered = self.scan()
+            self.assertEqual(
+                (recovered["rows_read"], recovered["created"], recovered["gaps"], recovered["failed"]),
+                (0, 0, 0, 0),
+            )
+            second_fp = self.store.checkpoint(adapter.PRODUCER, uri)["source_fingerprint"]
+            self.assertTrue(second_fp.startswith(f"{first_fp}:recovered:"))
+
+            # Idle scan after recovery does not churn checkpoint fingerprint.
+            idle = self.scan()
+            self.assertEqual((idle["gaps"], idle["failed"]), (0, 0))
+            self.assertEqual(
+                self.store.checkpoint(adapter.PRODUCER, uri)["source_fingerprint"],
+                second_fp,
+            )
+
+            # Second distinct replacement records a brand-new HUB_REPLACED gap.
+            self._replace_db(self._hub_rows(1, 12, "gen3"))
+            replaced2 = self.scan()
+            self.assertEqual(
+                (replaced2["rows_read"], replaced2["created"], replaced2["gaps"], replaced2["failed"]),
+                (0, 0, 1, 1),
+            )
+            self.assertEqual(self.store.stats()["gaps"], 2)
 
 
 if __name__ == "__main__":
