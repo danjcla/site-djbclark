@@ -644,6 +644,112 @@ class TestPeriodicCheckpointAndSigterm(HermesSinkTestCase):
         self.assertEqual(payload["created"], 0)
         self.assertIs(signal.getsignal(signal.SIGTERM), prev_handler)
 
+    def test_main_remote_ssh_does_not_install_sigterm_handler(self) -> None:
+        root = Path(self._tmp.name)
+        seen_signals: list[int] = []
+
+        def sentinel(signum: int, _frame) -> None:
+            seen_signals.append(signum)
+
+        prev_handler = signal.signal(signal.SIGTERM, sentinel)
+        try:
+            for emit_receipt in (False, True):
+                with self.subTest(emit_receipt=emit_receipt):
+                    seen_signals.clear()
+                    tag = "receipt" if emit_receipt else "plain"
+                    db_path = root / f"remote-{tag}.sqlite3"
+                    cas_path = root / f"remote-{tag}-cas"
+                    receipt_path = root / f"remote-{tag}.receipt.json"
+                    args = [
+                        "--db",
+                        str(db_path),
+                        "--cas",
+                        str(cas_path),
+                        "--state-db",
+                        str(self.state),
+                        "sink",
+                        "--remote-ssh",
+                        "fake-host",
+                    ]
+                    if emit_receipt:
+                        seeded = s1.EvidenceStore(db_path, cas_path)
+                        try:
+                            seeded.set_checkpoint(
+                                sink.PRODUCER,
+                                sink.LEGACY_SOURCE_URI,
+                                source_fingerprint="messages:max=1",
+                                committed_locator="messages:1",
+                                adapter_version=sink.ADAPTER_VERSION,
+                            )
+                        finally:
+                            seeded.close()
+                        args.extend(
+                            [
+                                "--include-boundary",
+                                "--emit-receipt",
+                                str(receipt_path),
+                                "--run-id",
+                                "run-1",
+                                "--drained-checkpoint-id",
+                                "1",
+                                "--cutover-started-at-utc",
+                                "2026-12-20T00:00:00Z",
+                            ]
+                        )
+
+                    fake_result = {
+                        "read": 1,
+                        "created": 1,
+                        "skipped": 0,
+                        "from_id": 1 if emit_receipt else 0,
+                        "to_id": 2 if emit_receipt else 1,
+                        "source_uri": sink.LEGACY_SOURCE_URI,
+                    }
+
+                    def fake_remote_ssh(*_args, _result=fake_result, **_kwargs):
+                        self.assertIs(signal.getsignal(signal.SIGTERM), sentinel)
+                        os.kill(os.getpid(), signal.SIGTERM)
+                        self.assertIs(signal.getsignal(signal.SIGTERM), sentinel)
+                        return dict(_result)
+
+                    stdout = StringIO()
+                    with (
+                        patch.object(
+                            sink.signal, "signal", wraps=sink.signal.signal
+                        ) as signal_spy,
+                        patch.object(
+                            sink, "sink_remote_ssh", side_effect=fake_remote_ssh
+                        ),
+                        patch.object(
+                            sink, "verify_bad_stream_preserved", return_value=True
+                        ),
+                        patch.object(
+                            sink,
+                            "build_s1_boundary_receipt",
+                            return_value={"ok": True},
+                        ),
+                        redirect_stdout(stdout),
+                    ):
+                        rc = sink.main(args)
+
+                    self.assertEqual(rc, 0)
+                    signal_spy.assert_not_called()
+                    self.assertEqual(seen_signals, [signal.SIGTERM])
+                    self.assertIs(signal.getsignal(signal.SIGTERM), sentinel)
+                    payload = json.loads(stdout.getvalue())
+                    self.assertNotIn("interrupted", payload)
+                    self.assertEqual(payload, {"dry_run": False, **fake_result})
+                    if emit_receipt:
+                        self.assertEqual(
+                            json.loads(receipt_path.read_text(encoding="utf-8")),
+                            {"ok": True},
+                        )
+                        self.assertEqual(
+                            os.stat(receipt_path).st_mode & 0o777, 0o600
+                        )
+        finally:
+            signal.signal(signal.SIGTERM, prev_handler)
+
     def _run_gated_sigterm_sink(self, *, signal_group: bool) -> None:
         self._add_messages(6)
         root = Path(self._tmp.name)

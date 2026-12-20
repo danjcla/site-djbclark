@@ -737,12 +737,14 @@ def main(argv: list[str] | None = None) -> int:
     if args.cas:
         kwargs["cas_root"] = args.cas
     stop_requested = False
+    previous_sigterm: Any = None
+    if not args.remote_ssh:
 
-    def _on_term(_signum: int, _frame: Any) -> None:
-        nonlocal stop_requested
-        stop_requested = True
+        def _on_term(_signum: int, _frame: Any) -> None:
+            nonlocal stop_requested
+            stop_requested = True
 
-    previous_sigterm = signal.signal(signal.SIGTERM, _on_term)
+        previous_sigterm = signal.signal(signal.SIGTERM, _on_term)
     store: EvidenceStore | None = None
     try:
         store = EvidenceStore(**kwargs)
@@ -781,19 +783,20 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 args.emit_receipt.write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n", encoding="utf-8")
                 os.chmod(args.emit_receipt, 0o600)
-        else:
-            if not state_db.exists():
-                print(f"s1_hermes: no state.db at {state_db}: skipped")
-                return SIGTERM_EXIT_CODE if stop_requested else 0
-            result = sink(
-                store,
-                state_db,
-                source_uri=args.source_uri,
-                dry_run=args.dry_run,
-                limit=args.limit,
-                checkpoint_every=args.checkpoint_every,
-                should_stop=lambda: stop_requested,
-            )
+            print(json.dumps({"dry_run": args.dry_run, **result}, indent=2))
+            return 0
+        if not state_db.exists():
+            print(f"s1_hermes: no state.db at {state_db}: skipped")
+            return SIGTERM_EXIT_CODE if stop_requested else 0
+        result = sink(
+            store,
+            state_db,
+            source_uri=args.source_uri,
+            dry_run=args.dry_run,
+            limit=args.limit,
+            checkpoint_every=args.checkpoint_every,
+            should_stop=lambda: stop_requested,
+        )
         interrupted = bool(result.get("interrupted") or stop_requested)
         if interrupted:
             result["interrupted"] = True
