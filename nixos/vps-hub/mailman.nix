@@ -1,7 +1,7 @@
 # Maynard Chess mailing list on vps-hub (2026-12-20, Daniel-approved architecture):
 # Mailman 3 (Postorius + HyperKitty) for maynard-chess@lists.maynardchess.club, migrated from MIT Mailman 2.1.
 #
-# - Mail: Postfix on public TCP 25 as mail.maynardchess.club, accepting lists.maynardchess.club through
+# - Mail: Postfix on public TCP 25 as mx.maynardchess.club, accepting lists.maynardchess.club through
 #   Mailman's generated relay_domains/transport_maps (LMTP to Mailman). The apex maynardchess.club keeps
 #   Cloudflare Email Routing; nothing here touches it.
 # - DKIM: OpenDKIM signs lists.maynardchess.club with selector "lists", RSA 2048, key generated on the host
@@ -9,17 +9,32 @@
 # - STARTTLS: a self-signed certificate generated on the host in /var/lib/postfix-tls. The only ACME setup on
 #   vps-hub is ade-nats-cloud's DNS-01 for cloud-nats.fiefd.com, whose Cloudflare token covers fiefd.com, not
 #   maynardchess.club, and inbound port 80 is closed, so no ACME certificate is requested here.
-# - Web UI: nginx + uwsgi on 127.0.0.1:8088 only (public 443 stays with ade-nats-cloud/nats-server), reached
-#   through a remotely managed Cloudflare Tunnel. The tunnel runs from a token in
+# - Web UI (Daniel, 2026-12-20): https://mail.maynardchess.club/ has a landing page whose only link is
+#   /mailman/ (Postorius, accounts and admin, served under /mailman/); https://forums.maynardchess.club/
+#   redirects to HyperKitty at /archives/. Both names are Cloudflare Tunnel public hostnames to the same
+#   loopback nginx + uwsgi on 127.0.0.1:8088 (public 443 stays with ade-nats-cloud/nats-server).
+#   uwsgi keeps the app at / (virtualRoot "/"), so Mailman's internal archiver
+#   http://localhost:18507/archives/ is unaffected; nginx strips the /mailman prefix on the mail host and
+#   passes SCRIPT_NAME=/mailman so Django builds /mailman/... links there.
+#   The tunnel runs from a token in
 #   /etc/credstore/cloudflared-mailman-token (root 0600, placed by hand, never in git); until that file
 #   exists the unit is skipped by ConditionPathExists and a path unit starts it when the file appears.
 # - List privacy (hidden roster, members-only archives) and the MIT settings/members are applied after deploy
 #   by ./mailman/mailman-import-mit.py, not declaratively.
-{ pkgs, ... }:
+{
+  config,
+  pkgs,
+  lib,
+  ...
+}:
 
 let
   listDomain = "lists.maynardchess.club";
-  mailHost = "mail.maynardchess.club";
+  # SMTP name (MX target, SPF, PTR): never proxied, so Cloudflare cannot intercept port 25.
+  mailHost = "mx.maynardchess.club";
+  # Public web names, both proxied through the Cloudflare Tunnel to loopback nginx.
+  mailWebHost = "mail.maynardchess.club";
+  forumsWebHost = "forums.maynardchess.club";
   webPort = 8088;
   dkimSelector = "lists";
   dkimDir = "/var/lib/opendkim/keys";
@@ -27,6 +42,27 @@ let
   tlsDir = "/var/lib/postfix-tls";
   tunnelToken = "/etc/credstore/cloudflared-mailman-token";
 
+  # Landing page for https://mail.maynardchess.club/: its only link goes to /mailman/.
+  landingPage = pkgs.writeTextDir "index.html" ''
+    <!DOCTYPE html>
+    <html lang="en">
+    <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Maynard Chess Mail</title>
+    <style>
+      body { font-family: system-ui, sans-serif; margin: 4rem auto; max-width: 32rem; padding: 0 1rem; text-align: center; }
+      a.button { display: inline-block; padding: 0.75rem 1.5rem; border-radius: 0.5rem; background: #2b5d34; color: #fff; text-decoration: none; font-size: 1.25rem; }
+    </style>
+    </head>
+    <body>
+    <h1>Maynard Chess Mail</h1>
+    <p><a class="button" href="/mailman/">Mailman</a></p>
+    </body>
+    </html>
+  '';
+
+  uwsgiSocket = "unix:/run/mailman-web.socket";
   dkimDns = pkgs.writeShellApplication {
     name = "mailman-dkim-dns";
     runtimeInputs = [
@@ -147,7 +183,10 @@ in
   services.mailman = {
     enable = true;
     siteOwner = "djbclark@gmail.com";
-    webHosts = [ listDomain ];
+    webHosts = [
+      mailWebHost
+      forumsWebHost
+    ];
     serve.enable = true;
     hyperkitty.enable = true;
     webSettings = {
@@ -157,10 +196,89 @@ in
         "HTTP_X_FORWARDED_PROTO"
         "https"
       ];
-      CSRF_TRUSTED_ORIGINS = [ "https://${listDomain}" ];
+      CSRF_TRUSTED_ORIGINS = [
+        "https://${mailWebHost}"
+        "https://${forumsWebHost}"
+      ];
       ACCOUNT_DEFAULT_HTTP_PROTOCOL = "https";
       DEFAULT_FROM_EMAIL = "noreply@${listDomain}";
     };
+  };
+
+  # mail.maynardchess.club: landing page at /, Mailman web UI under /mailman/.
+  services.nginx.virtualHosts.${mailWebHost}.locations = {
+    "= /" = {
+      root = landingPage;
+      extraConfig = "try_files /index.html =404;";
+    };
+    # Everything else outside /mailman/ and /static/ goes back to the landing page.
+    "/" = {
+      uwsgiPass = lib.mkForce null;
+      return = "302 /";
+    };
+    "= /mailman" = {
+      return = "301 /mailman/";
+    };
+    "/mailman/" = {
+      uwsgiPass = uwsgiSocket;
+      # A location that sets any uwsgi_param drops the http-level uwsgi_params (REQUEST_METHOD,
+      # PATH_INFO, ...), so include them again here.
+      extraConfig = ''
+        include ${pkgs.nginx}/conf/uwsgi_params;
+        rewrite ^/mailman(/.*)$ $1 break;
+        uwsgi_param SCRIPT_NAME /mailman;
+        uwsgi_param HTTP_X_FORWARDED_PROTO https;
+      '';
+    };
+    # Django's STATIC_URL is /static/ on both hosts (not prefixed by SCRIPT_NAME).
+    "/static/".alias = "/var/lib/mailman-web-static/";
+    # Harmless alias in case a page ever refers to static files under the prefix.
+    "/mailman/static/".alias = "/var/lib/mailman-web-static/";
+  };
+
+  # forums.maynardchess.club: HyperKitty forum interface; / goes to /archives/.
+  services.nginx.virtualHosts.${forumsWebHost}.locations = {
+    "= /" = {
+      return = "302 /archives/";
+    };
+    # Same uwsgi_params re-include as above (location-level uwsgi_param drops inherited ones).
+    "/".extraConfig = ''
+      include ${pkgs.nginx}/conf/uwsgi_params;
+      uwsgi_param HTTP_X_FORWARDED_PROTO https;
+    '';
+  };
+
+  # Keep Django's Site (used for absolute archive links in mail) on the forums host, and map the
+  # lists.maynardchess.club mail domain to it. Idempotent.
+  systemd.services.mailman-web-site = {
+    description = "Point the mailman-web Django Site at ${forumsWebHost}";
+    after = [ "mailman-web-setup.service" ];
+    requires = [ "mailman-web-setup.service" ];
+    before = [
+      "mailman-uwsgi.service"
+      "hyperkitty.service"
+    ];
+    wantedBy = [ "multi-user.target" ];
+    serviceConfig = {
+      Type = "oneshot";
+      RemainAfterExit = true;
+      User = config.services.mailman.webUser;
+      Group = "mailman";
+      WorkingDirectory = "/var/lib/mailman-web";
+    };
+    path = [
+      (config.services.mailman.packageSet.buildEnvs { withHyperkitty = true; }).webEnv
+      pkgs.coreutils
+    ];
+    script = ''
+      mailman-web shell -c '
+      from django.contrib.sites.models import Site
+      from django_mailman3.models import MailDomain
+      site, _ = Site.objects.update_or_create(id=1, defaults={"domain": "${forumsWebHost}", "name": "Maynard Chess forums"})
+      MailDomain.objects.update_or_create(mail_domain="${listDomain}", defaults={"site": site})
+      print("site", site.domain)
+      '
+    '';
   };
 
   # Loopback only: never bind nginx on public or tailnet addresses (public 443 is ade-nats-cloud).
@@ -170,10 +288,15 @@ in
       "[::1]"
     ];
     defaultHTTPListenPort = webPort;
+    # nginx listens on 8088 behind the tunnel; keep its own redirects (e.g. /mailman -> /mailman/)
+    # relative so they never expose :8088 or http:// to browsers.
+    appendHttpConfig = ''
+      absolute_redirect off;
+    '';
   };
 
   systemd.services.cloudflared-mailman = {
-    description = "Cloudflare Tunnel for https://${listDomain} -> 127.0.0.1:${toString webPort}";
+    description = "Cloudflare Tunnel for https://${mailWebHost} and https://${forumsWebHost} -> 127.0.0.1:${toString webPort}";
     after = [
       "network-online.target"
       "nginx.service"

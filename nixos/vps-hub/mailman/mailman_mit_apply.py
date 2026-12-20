@@ -103,6 +103,9 @@ def apply(stage, new_owner):
                 # MM 2.1 "Accept" for nonmembers means normal processing, i.e. MM 3 defer.
                 mlist.default_nonmember_action = Action.defer if generic == "accept" else Action[generic]
             mlist.send_welcome_message = bool(g.get("send_welcome_msg", saved_welcome))
+            # Web UI prefix for Mailman's $base_url / $*_url template substitutions: Postorius lives at
+            # https://mail.maynardchess.club/mailman/mailman3/ (patterns $base_url/lists/$list_id).
+            mlist.domain.base_url = "https://mail.maynardchess.club/mailman/mailman3"
 
             # Bans.
             bans = IBanManager(mlist)
@@ -187,5 +190,6 @@ def apply(stage, new_owner):
         "archive_policy": mlist.archive_policy.name,
         "reply_goes_to_list": mlist.reply_goes_to_list.name,
         "subject_prefix": mlist.subject_prefix,
+        "domain_base_url": mlist.domain.base_url,
         "max_message_size": mlist.max_message_size,
     }, indent=1))

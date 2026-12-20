@@ -373,7 +373,7 @@ hosts:
       - {port: 8024, bind: "127.0.0.1", owner: site, service: mailman-lmtp, status: planned,
          note: "Mailman 3 LMTP from Postfix. Loopback only."}
       - {port: 8088, bind: "127.0.0.1", owner: site, service: mailman-web, status: planned,
-         note: "Postorius/HyperKitty via nginx on 127.0.0.1:8088 and [::1]:8088, reached only through the cloudflared-mailman Cloudflare Tunnel (https://lists.maynardchess.club)."}
+         note: "Postorius/HyperKitty via nginx on 127.0.0.1:8088 and [::1]:8088, reached only through the cloudflared-mailman Cloudflare Tunnel (https://mail.maynardchess.club/mailman/ and https://forums.maynardchess.club/)."}
       - {port: 8891, bind: "127.0.0.1", owner: site, service: opendkim-milter, status: planned,
          note: "OpenDKIM milter for lists.maynardchess.club (selector lists). Loopback only."}
       - {port: 18507, bind: "127.0.0.1", owner: site, service: mailman-uwsgi-http, status: planned,
