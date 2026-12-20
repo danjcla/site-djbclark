@@ -21,6 +21,7 @@
     ./ade-nats.nix
     ./ade-nats-cloud.nix
     ./hermes.nix
+    ./mailman.nix
     ../modules/google-proxy.nix
   ];
 
