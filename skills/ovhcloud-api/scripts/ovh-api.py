@@ -63,15 +63,86 @@ _LOOPBACK_HOSTS = ("127.0.0.1", "::1", "localhost")
 _METHOD_RE = re.compile(r"\A[A-Z]{1,16}\Z")
 _DIGITS_RE = re.compile(r"\A[0-9]{1,12}\Z")
 _HEX4_RE = re.compile(r"\A[0-9a-fA-F]{4}\Z")
-_AUTH_HDR_RE = re.compile(
-    r"(?i)\b((?:proxy-)?authorization)(['\"]?\s*[:=]\s*['\"]?)"
-    r"([A-Za-z0-9._~+/=:-]+"
-    r"(?:[ \t]+(?!(?:proxy-)?authorization\b)(?![A-Za-z][A-Za-z0-9_-]*['\"]?\s*:(?:[\s'\"]|$))"
-    r"[A-Za-z0-9._~+/=:-]+)?)"
-)
+_AUTH_KEY_RE = re.compile(r"(?i)\b((?:proxy-)?authorization)(['\"]?[ \t]*[:=][ \t]*)(['\"]?)")
+_HEADER_NAME_RE = re.compile(r"[A-Za-z][A-Za-z0-9_-]*['\"]?[ \t]*:(?:[ \t'\"]|$)")
+_AUTH_PARAM_KEY_RE = re.compile(r"[A-Za-z][A-Za-z0-9_.-]*[ \t]*=")
 _BARE_FRAG_RE = re.compile(r"#([A-Za-z0-9_.-]+)=[^\s\"'<>`{}|^]*")
 _BARE_FRAG_PROMOTED_RE = re.compile(r"#([A-Za-z0-9_.-]+)=[\s\S]*")
+_MATRIX_PARAM_RE = re.compile(r";([A-Za-z0-9_.-]+)=([^;/?#]*)")
+_QUERY_KV_RE = re.compile(r"([?&;])([A-Za-z0-9_.%-]+)=([^&#;]*)")
 _TOKEN_SPLIT_RE = re.compile(r"([\s\"'<>`{}|^]+)")
+_IPV6_CHARS = frozenset("0123456789abcdefABCDEF:.")
+_HOST_LABEL_RE = re.compile(r"\A[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\Z")
+_PORT_RE = re.compile(r"\A[1-9][0-9]{0,4}\Z")
+_SECRET_PARAM_NAMES = frozenset({
+    "accesstoken",
+    "accesskey",
+    "apikey",
+    "appkey",
+    "applicationkey",
+    "applicationsecret",
+    "appsecret",
+    "auth",
+    "authorization",
+    "authtoken",
+    "bearer",
+    "clientsecret",
+    "code",
+    "consumerkey",
+    "cookie",
+    "credential",
+    "credentials",
+    "csrftoken",
+    "idtoken",
+    "jsessionid",
+    "jwt",
+    "key",
+    "oauthconsumerkey",
+    "oauthsignature",
+    "oauthtoken",
+    "oauthverifier",
+    "pass",
+    "passwd",
+    "password",
+    "pat",
+    "phpsessid",
+    "privatekey",
+    "pwd",
+    "refreshtoken",
+    "sas",
+    "secret",
+    "sess",
+    "sessid",
+    "session",
+    "sessionid",
+    "sid",
+    "sig",
+    "signature",
+    "tok",
+    "token",
+    "xamzcredential",
+    "xamzsecuritytoken",
+    "xamzsignature",
+    "xgoogcredential",
+    "xgoogsignature",
+    "xovhapplication",
+    "xovhconsumer",
+    "xovhsignature",
+    "xsrftoken",
+})
+_SECRET_PARAM_SUFFIXES = (
+    "apikey",
+    "authkey",
+    "authtoken",
+    "jsessionid",
+    "passwd",
+    "password",
+    "secret",
+    "sessionid",
+    "signature",
+    "token",
+)
+_BILLABLE_PREFIXES = ("/v1", "/v2", "/1.0", "/v1.0")
 
 _PEM_BEGIN = "-----BEGIN "
 _PEM_END = "-----END "
@@ -187,6 +258,10 @@ def _strip_ansi_and_controls(text: str, *, allow_newlines: bool = True) -> str:
                 out.append(" ")
             i += 1
             continue
+        if code == 0x09:  # HTAB: preserve word boundaries for header redaction.
+            out.append(" ")
+            i += 1
+            continue
         if code < 0x20 or 0x7F <= code <= 0x9F or 0xD800 <= code <= 0xDFFF:
             i += 1
             continue
@@ -249,8 +324,106 @@ def _redact_pem_blocks(text: str) -> str:
     return "".join(out)
 
 
+def _skip_hws(text: str, i: int, n: int) -> int:
+    while i < n and text[i] in (" ", "\t"):
+        i += 1
+    return i
+
+
+def _consume_quoted(text: str, start: int, quote_ch: str, n: int) -> int:
+    i = start + 1
+    while i < n:
+        ch = text[i]
+        if ch in ("\r", "\n"):
+            return i
+        if ch == "\\":
+            i += 2 if i + 1 < n and text[i + 1] not in ("\r", "\n") else 1
+            continue
+        if ch == quote_ch:
+            return i + 1
+        i += 1
+    return n
+
+
+def _consume_auth_param_value(text: str, i: int, n: int) -> int:
+    i = _skip_hws(text, i, n)
+    if i < n and text[i] in ('"', "'"):
+        return _consume_quoted(text, i, text[i], n)
+    while i < n and text[i] not in " \t\r\n,\"'<>":
+        i += 1
+    return i
+
+
 def _redact_auth_headers(text: str) -> str:
-    return _AUTH_HDR_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}[REDACTED]", text)
+    if "author" not in text.lower():
+        return text
+    n = len(text)
+    out: list[str] = []
+    pos = 0
+    while pos < n:
+        m = _AUTH_KEY_RE.search(text, pos)
+        if m is None:
+            out.append(text[pos:])
+            break
+        out.append(text[pos:m.end()])
+        i = m.end()
+        open_q = m.group(3)
+        if open_q:
+            end_q = _consume_quoted(text, i - 1, open_q, n)
+            out.append("[REDACTED]")
+            if end_q > i and text[end_q - 1] == open_q:
+                out.append(open_q)
+            pos = end_q
+            continue
+        if i < n and text[i] in ("\r", "\n"):
+            pos = i
+            continue
+        pm = _AUTH_PARAM_KEY_RE.match(text, i)
+        if pm is not None:
+            i = _consume_auth_param_value(text, pm.end(), n)
+        else:
+            while i < n and text[i] not in " \t\r\n,;\"'<>()":
+                i += 1
+        if i == m.end():
+            pos = i
+            continue
+        j = _skip_hws(text, i, n)
+        if (
+            j > i
+            and j < n
+            and text[j] not in ("\r", "\n", ",", ";")
+            and _AUTH_KEY_RE.match(text, j) is None
+            and _HEADER_NAME_RE.match(text, j) is None
+        ):
+            if text[j] in ('"', "'"):
+                i = _consume_quoted(text, j, text[j], n)
+            else:
+                pm2 = _AUTH_PARAM_KEY_RE.match(text, j)
+                if pm2 is not None:
+                    i = _consume_auth_param_value(text, pm2.end(), n)
+                else:
+                    k = j
+                    while k < n and text[k] not in " \t\r\n,;\"'<>()":
+                        k += 1
+                    if k > j:
+                        i = k
+        while i < n:
+            j = _skip_hws(text, i, n)
+            if j < n and text[j] in (",", ";"):
+                j = _skip_hws(text, j + 1, n)
+            elif j == i:
+                break
+            if j >= n or text[j] in ("\r", "\n"):
+                break
+            if _AUTH_KEY_RE.match(text, j) is not None or _HEADER_NAME_RE.match(text, j) is not None:
+                break
+            pm = _AUTH_PARAM_KEY_RE.match(text, j)
+            if pm is None:
+                break
+            i = _consume_auth_param_value(text, pm.end(), n)
+        out.append("[REDACTED]")
+        pos = i
+    return "".join(out)
 
 
 def _bounded_unquote_replace(text: str, max_passes: int = MAX_UNQUOTE_PASSES) -> str:
@@ -261,6 +434,155 @@ def _bounded_unquote_replace(text: str, max_passes: int = MAX_UNQUOTE_PASSES) ->
             break
         cur = nxt
     return cur
+
+
+def _is_secret_key(raw_key: str) -> bool:
+    if "%" in raw_key:
+        raw_key = _bounded_unquote_replace(raw_key)
+    norm = raw_key.lower().replace("_", "").replace("-", "").replace(".", "")
+    if not norm:
+        return False
+    return norm in _SECRET_PARAM_NAMES or norm.endswith(_SECRET_PARAM_SUFFIXES)
+
+
+def _has_matrix_secret(text: str) -> bool:
+    if ";" not in text or "=" not in text:
+        return False
+    return any(_is_secret_key(m.group(1)) for m in _MATRIX_PARAM_RE.finditer(text))
+
+
+def _redact_matrix_secrets(text: str) -> str:
+    if ";" not in text or "=" not in text:
+        return text
+    return _MATRIX_PARAM_RE.sub(
+        lambda m: f";{m.group(1)}=[REDACTED]" if _is_secret_key(m.group(1)) else m.group(0),
+        text,
+    )
+
+
+def _has_bare_secret_query(text: str) -> bool:
+    if "?" not in text or "=" not in text:
+        return False
+    q_start = text.find("?")
+    return any(_is_secret_key(m.group(2)) for m in _QUERY_KV_RE.finditer(text, q_start))
+
+
+def _redact_bare_query_secrets(text: str) -> str:
+    if "?" not in text or "=" not in text:
+        return text
+    q_start = text.find("?")
+    prefix = text[:q_start]
+    q_and_rest = text[q_start:]
+    f_idx = q_and_rest.find("#")
+    if f_idx != -1:
+        q_part = q_and_rest[:f_idx]
+        f_part = q_and_rest[f_idx:]
+    else:
+        q_part = q_and_rest
+        f_part = ""
+    q_part = _QUERY_KV_RE.sub(
+        lambda m: f"{m.group(1)}{m.group(2)}=[REDACTED]" if _is_secret_key(m.group(2)) else m.group(0),
+        q_part,
+    )
+    return prefix + q_part + f_part
+
+
+def _split_valid_host_port(candidate: str) -> tuple[str, bool] | None:
+    """Return (host, is_split_safe) for a valid host[:port], or None."""
+    if not candidate:
+        return None
+    if candidate.startswith("["):
+        close = candidate.find("]")
+        if close == -1:
+            return None
+        inner = candidate[1:close]
+        if ":" not in inner or not all(c in _IPV6_CHARS for c in inner):
+            return None
+        rest = candidate[close + 1:]
+        if rest:
+            if not rest.startswith(":"):
+                return None
+            port_s = rest[1:]
+            if _PORT_RE.fullmatch(port_s) is None or int(port_s) > 65535:
+                return None
+        return inner, True
+    host = candidate
+    if ":" in candidate:
+        host, port_s = candidate.rsplit(":", 1)
+        if ":" in host or _PORT_RE.fullmatch(port_s) is None or int(port_s) > 65535:
+            return None
+    if not host or len(host) > 253 or host.startswith(".") or host.endswith("."):
+        return None
+    labels = host.split(".")
+    if not all(_HOST_LABEL_RE.fullmatch(lbl) is not None for lbl in labels):
+        return None
+    is_split_safe = len(labels) > 1 or host.lower() == "localhost"
+    return host, is_split_safe
+
+
+def _find_scheme_start(tok: str, sep: int, min_pos: int) -> int | None:
+    low = max(min_pos, sep - 32)
+    k = sep
+    while k > low and (
+        ("A" <= tok[k - 1] <= "Z")
+        or ("a" <= tok[k - 1] <= "z")
+        or ("0" <= tok[k - 1] <= "9")
+        or tok[k - 1] in "+.-"
+    ):
+        k -= 1
+    while k < sep and not (("A" <= tok[k] <= "Z") or ("a" <= tok[k] <= "z")):
+        k += 1
+    if k >= sep:
+        return None
+    return k
+
+
+def _is_valid_url_split(
+    tok: str,
+    auth_start: int,
+    scheme_start: int,
+    next_sep: int,
+    first_delim: int,
+    first_delim_ch: str,
+) -> bool:
+    if scheme_start <= auth_start:
+        return False
+    # Treat `scheme://@host` as userinfo (e.g. `usr://@example.test`), not a nested URL.
+    if next_sep + 3 < len(tok) and tok[next_sep + 3] == "@":
+        return False
+    prev_ch = tok[scheme_start - 1]
+    if first_delim != -1 and first_delim < scheme_start and first_delim_ch in ("?", "#"):
+        return prev_ch in (",", ";")
+    if prev_ch in (",", ";"):
+        delim_end = (
+            first_delim
+            if first_delim != -1 and first_delim < scheme_start - 1
+            else scheme_start - 1
+        )
+        before_delim = tok[auth_start:delim_end]
+        at_pos = before_delim.rfind("@")
+        host_cand = before_delim[at_pos + 1:] if at_pos != -1 else before_delim
+        hp = _split_valid_host_port(host_cand)
+        return hp is not None and hp[1]
+    if first_delim != -1 and first_delim < scheme_start and first_delim_ch == "/":
+        before_slash = tok[auth_start:first_delim]
+        at_pos = before_slash.rfind("@")
+        host_cand = before_slash[at_pos + 1:] if at_pos != -1 else before_slash
+        hp = _split_valid_host_port(host_cand)
+        return hp is not None and hp[1]
+    return False
+
+
+def _find_last_nonslash_at(tok: str, lo: int, hi: int) -> int:
+    end = hi
+    while end > lo:
+        idx = tok.rfind("@", lo, end)
+        if idx == -1:
+            return -1
+        if idx == lo or tok[idx - 1] != "/":
+            return idx
+        end = idx
+    return -1
 
 
 def _redact_urls_in_token(tok: str) -> str:
@@ -274,36 +596,75 @@ def _redact_urls_in_token(tok: str) -> str:
             break
         auth_start = sep + 3
         out.append(tok[pos:auth_start])
-        auth_end = n
-        for delim in ("/", "?", "#"):
-            idx = tok.find(delim, auth_start)
-            if idx != -1 and idx < auth_end:
-                auth_end = idx
-        authority = tok[auth_start:auth_end]
-        at_idx = authority.rfind("@")
+
+        first_slash = tok.find("/", auth_start)
+        first_q = tok.find("?", auth_start)
+        first_f = tok.find("#", auth_start)
+        first_delim = -1
+        first_delim_ch = ""
+        for idx, ch in ((first_slash, "/"), (first_q, "?"), (first_f, "#")):
+            if idx != -1 and (first_delim == -1 or idx < first_delim):
+                first_delim = idx
+                first_delim_ch = ch
+
+        url_end = n
+        search_pos = auth_start
+        while search_pos < n:
+            next_sep = tok.find("://", search_pos)
+            if next_sep == -1:
+                break
+            scheme_start = _find_scheme_start(tok, next_sep, auth_start)
+            if scheme_start is not None and _is_valid_url_split(
+                tok, auth_start, scheme_start, next_sep, first_delim, first_delim_ch
+            ):
+                url_end = scheme_start
+                break
+            search_pos = next_sep + 3
+
+        q_idx = first_q if (first_q != -1 and first_q < url_end) else -1
+        f_idx = first_f if (first_f != -1 and first_f < url_end) else -1
+        trailing_sep = ""
+        if q_idx != -1 and (f_idx == -1 or q_idx < f_idx):
+            pre_qf_end = q_idx
+            suffix = "?[REDACTED]"
+            if url_end < n and tok[url_end - 1] in (",", ";"):
+                trailing_sep = tok[url_end - 1]
+        elif f_idx != -1:
+            pre_qf_end = f_idx
+            suffix = "#[REDACTED]"
+            if url_end < n and tok[url_end - 1] in (",", ";"):
+                trailing_sep = tok[url_end - 1]
+        else:
+            pre_qf_end = url_end
+            suffix = ""
+            if (
+                url_end < n
+                and tok[url_end - 1] in (",", ";")
+                and (first_delim == -1 or first_delim >= url_end)
+            ):
+                pre_qf_end = url_end - 1
+                trailing_sep = tok[url_end - 1]
+
+        before_slash_end = (
+            first_slash if (first_slash != -1 and first_slash < pre_qf_end) else pre_qf_end
+        )
+        before_slash_s = tok[auth_start:before_slash_end]
+        at_in_before = before_slash_s.rfind("@")
+        host_before = before_slash_s[at_in_before + 1:] if at_in_before != -1 else before_slash_s
+        if _split_valid_host_port(host_before) is not None:
+            at_idx = _find_last_nonslash_at(tok, auth_start, pre_qf_end)
+        else:
+            at_idx = tok.rfind("@", auth_start, pre_qf_end)
         if at_idx != -1:
             out.append("[REDACTED]@")
-            out.append(authority[at_idx + 1:])
+            out.append(_redact_matrix_secrets(tok[at_idx + 1:pre_qf_end]))
         else:
-            out.append(authority)
-        if auth_end >= n:
-            pos = n
-            break
-        q_idx = tok.find("?", auth_end)
-        f_idx = tok.find("#", auth_end)
-        if q_idx != -1 and (f_idx == -1 or q_idx < f_idx):
-            out.append(tok[auth_end:q_idx])
-            out.append("?[REDACTED]")
-            pos = n
-            break
-        if f_idx != -1:
-            out.append(tok[auth_end:f_idx])
-            out.append("#[REDACTED]")
-            pos = n
-            break
-        # No query or fragment after authority; continue in case path nests another URL.
-        out.append(tok[auth_end])
-        pos = auth_end + 1
+            out.append(_redact_matrix_secrets(tok[auth_start:pre_qf_end]))
+        if suffix:
+            out.append(suffix)
+        if trailing_sep:
+            out.append(trailing_sep)
+        pos = url_end
     return "".join(out)
 
 
@@ -327,6 +688,8 @@ def _redact_urls_and_fragments(
                 "://" in dec
                 or _BARE_FRAG_RE.search(dec) is not None
                 or (dec.startswith("/") and "?" in dec and "=" in dec)
+                or _has_bare_secret_query(dec)
+                or _has_matrix_secret(dec)
                 or any(s in dec for s in clean_secrets)
             ):
                 cand = dec
@@ -339,6 +702,10 @@ def _redact_urls_and_fragments(
         if cand.startswith("/") and "?" in cand and "=" in cand:
             q_idx = cand.find("?")
             cand = cand[:q_idx] + "?[REDACTED]"
+        elif "?" in cand and "=" in cand:
+            cand = _redact_bare_query_secrets(cand)
+        if ";" in cand and "=" in cand:
+            cand = _redact_matrix_secrets(cand)
         if promoted:
             cand = _strip_ansi_and_controls(cand, allow_newlines=allow_newlines)
             cand = _redact_pem_blocks(cand)
@@ -449,13 +816,31 @@ def _normalize_and_validate_path(path: object) -> tuple[str, str, str]:
     return path_only, path_passes[-1], query
 
 
+def _strip_matrix_segments(path_only: str) -> str:
+    if ";" not in path_only:
+        return path_only
+    return "/".join(seg.split(";", 1)[0] for seg in path_only.split("/"))
+
+
 def _is_billable(unquoted_path_only: str) -> bool:
-    low = unquoted_path_only.lower()
-    candidates = [low]
-    if low in ("/v1", "/v2"):
-        candidates.append("/")
-    elif low.startswith(("/v1/", "/v2/")):
-        candidates.append(low[3:])
+    if type(unquoted_path_only) is not str:
+        return False
+    path_only = unquoted_path_only.partition("?")[0]
+    variants = [path_only]
+    cur = path_only
+    for _ in range(MAX_UNQUOTE_PASSES):
+        nxt = urllib.parse.unquote(cur, encoding="utf-8", errors="replace")
+        if nxt == cur:
+            break
+        variants.append(nxt)
+        cur = nxt
+    candidates: list[str] = []
+    for variant in variants:
+        low = _strip_matrix_segments(variant).lower()
+        candidates.append(low)
+        for prefix in _BILLABLE_PREFIXES:
+            if low.startswith(prefix + "/"):
+                candidates.append(low[len(prefix):])
     return any(c == b or c.startswith(b + "/") for c in candidates for b in BILLABLE)
 
 
@@ -479,11 +864,11 @@ def is_destructive(path: str) -> str | None:
         cur = nxt
     for variant in variants:
         for seg in variant.strip("/").split("/"):
-            low = seg.lower()
-            if low in DESTRUCTIVE:
+            base_seg = seg.lower().split(";", 1)[0]
+            if base_seg in DESTRUCTIVE:
                 return seg
-            # `/snapshot/create` and similar verb-after-noun forms.
-            if low.split(":")[0] in DESTRUCTIVE:
+            # `/snapshot/create`, `/reboot:now`, `/reboot;v=1:now` and similar forms.
+            if base_seg.split(":", 1)[0] in DESTRUCTIVE:
                 return seg
     return None
 

@@ -224,6 +224,54 @@ def test_is_destructive_preserves_segment_semantics():
     assert ovh_api.is_destructive("/vps/x/reboot?foo=1") == "reboot"
     assert ovh_api.is_destructive("/vps/x/re%62oot") == "reboot"
     assert ovh_api.is_destructive("/vps/x/snapshot%3acreate") == "snapshot:create"
+    assert ovh_api.is_destructive("/vps/x/foo;reboot=1") is None
+
+
+@pytest.mark.parametrize(
+    "billable_path",
+    [
+        "/order;foo=bar",
+        "/order;foo=bar/cart",
+        "/order%3Bfoo=bar",
+        "/order%253Bfoo=bar",
+        "/v1/order;foo=bar",
+        "/v1;x=1/order;foo=bar",
+        "/v2/billing;a=1/invoices",
+        "/1.0/order",
+        "/1.0/order;foo=bar",
+        "/v1.0/order",
+        "/v1.0;a=1/order;b=2",
+        "/%761/%6frder%3Bfoo=bar",
+    ],
+)
+def test_billable_gate_blocks_matrix_and_version_prefixes(billable_path, capsys):
+    assert ovh_api._is_billable(billable_path) is True
+    rc = ovh_api.main(["GET", billable_path])
+    assert rc == 2
+    assert "billable" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("non_billable_path", ["/orders;foo=bar", "/v1foo/order", "/1.0foo/order"])
+def test_billable_gate_matrix_preserves_non_billable(non_billable_path):
+    assert ovh_api._is_billable(non_billable_path) is False
+
+
+@pytest.mark.parametrize(
+    "destructive_path",
+    [
+        "/vps/x/reboot;v=1",
+        "/vps/x/reboot%3Bv=1",
+        "/vps/x/re%62oot%253Bv=1",
+        "/vps/x/reboot:now;v=1",
+        "/vps/x/reboot;foo:bar",
+        "/vps/x/REBOOT;v=1",
+    ],
+)
+def test_destructive_gate_blocks_matrix_suffixes(destructive_path, capsys):
+    assert ovh_api.is_destructive(destructive_path) is not None
+    rc = ovh_api.main(["--allow-write", "POST", destructive_path])
+    assert rc == 2
+    assert "destructive" in capsys.readouterr().err
 
 
 def test_env_validation_rejects_bad_creds_without_echo(monkeypatch, capsys):
@@ -615,3 +663,218 @@ def test_keyboard_interrupt_returns_130(monkeypatch):
 
     monkeypatch.setattr(ovh_api, "_run", boom)
     assert ovh_api.main(["GET", "/me"]) == 130
+
+
+def test_sanitizer_wave2_url_and_userinfo_vectors():
+    scheme = "https" + "://"
+    s1 = "VAL_" + "ONE_" + "9X"
+    s2 = "VAL_" + "TWO_" + "8Y"
+    u1 = "usr" + "1"
+    u2 = "usr" + "2"
+
+    cases = [
+        (
+            "comma_cred_cred",
+            scheme + u1 + ":" + s1 + "@a.example.test/p," + scheme + u2 + ":" + s2 + "@b.example.test/q",
+            (s1, s2),
+        ),
+        (
+            "semi_cred_cred",
+            scheme + u1 + ":" + s1 + "@a.example.test/p;" + scheme + u2 + ":" + s2 + "@b.example.test/q",
+            (s1, s2),
+        ),
+        (
+            "comma_cred_cred_no_path",
+            scheme + u1 + ":" + s1 + "@a.example.test," + scheme + u2 + ":" + s2 + "@b.example.test",
+            (s1, s2),
+        ),
+        (
+            "comma_clean_cred",
+            scheme + "a.example.test/p," + scheme + u2 + ":" + s1 + "@b.example.test/q",
+            (s1,),
+        ),
+        (
+            "semi_clean_cred",
+            scheme + "a.example.test/p;" + scheme + u2 + ":" + s1 + "@b.example.test/q",
+            (s1,),
+        ),
+        (
+            "comma_query_cred",
+            scheme + "a.example.test/p?page=1," + scheme + u2 + ":" + s1 + "@b.example.test/q",
+            (s1,),
+        ),
+        (
+            "comma_no_host_cred",
+            scheme + u1 + ":" + s1 + "," + scheme + u2 + ":" + s2 + "@b.example.test/q",
+            (s1, s2),
+        ),
+        (
+            "comma_digit_cred",
+            scheme + u1 + ":1234," + scheme + u2 + ":" + s2 + "@b.example.test/q",
+            ("1234", s2),
+        ),
+        (
+            "at_slash_s_w",
+            scheme + u1 + "@s/w@evil.test/p",
+            ("s/w", u1),
+        ),
+        (
+            "at_slash_scom_w",
+            scheme + u1 + "@s.com/w@evil.test/p",
+            ("s.com/w", u1),
+        ),
+        (
+            "colon_slash_pw",
+            scheme + u1 + ":" + "s.com/w@evil.test/p",
+            ("s.com/w", u1),
+        ),
+        (
+            "slash_only_pw",
+            scheme + "alice/" + s1 + "@evil.test/p",
+            (s1,),
+        ),
+        (
+            "empty_user_slash_pw",
+            scheme + "usr" + ":/@example.test/p",
+            ("usr",),
+        ),
+        (
+            "dbl_slash_pw",
+            scheme + "usr" + "://@example.test/p",
+            ("usr",),
+        ),
+        (
+            "nested_path_url",
+            scheme + "a.example.test/r/" + scheme + u1 + ":" + s1 + "@b.example.test/q",
+            (s1,),
+        ),
+        (
+            "go_nested_url",
+            scheme + "a.example.test/go_" + scheme + u1 + ":" + s1 + "@b.example.test/q",
+            (s1,),
+        ),
+        (
+            "semi_matrix_url",
+            scheme + "example.test/app;" + "jsession" + "id=" + s1,
+            (s1,),
+        ),
+        (
+            "semi_matrix_url_next",
+            scheme + "example.test/app;" + "jsession" + "id=" + s1 + "/home",
+            (s1,),
+        ),
+        (
+            "semi_matrix_bare",
+            "/app;" + "jsession" + "id=" + s1,
+            (s1,),
+        ),
+        (
+            "semi_matrix_pct",
+            urllib.parse.quote("/app;" + "jsession" + "id=" + s1, safe=""),
+            (s1,),
+        ),
+        (
+            "comma_pct_cred_cred",
+            urllib.parse.quote(
+                scheme + u1 + ":" + s1 + "@a.example.test/p," + scheme + u2 + ":" + s2 + "@b.example.test/q",
+                safe="",
+            ),
+            (s1, s2),
+        ),
+        (
+            "bare_q_acc_tok",
+            "cb ?access" + "_tok" + "en=" + s1,
+            (s1,),
+        ),
+        (
+            "bare_q_tok",
+            "cb ?tok" + "en=" + s1,
+            (s1,),
+        ),
+        (
+            "bare_q_pct",
+            "cb " + urllib.parse.quote("?access" + "_tok" + "en=" + s1, safe=""),
+            (s1,),
+        ),
+        (
+            "bare_q_double_pct_key",
+            "cb ?access" + "%255F" + "tok" + "en=" + s1,
+            (s1,),
+        ),
+        (
+            "bare_frag_acc_tok",
+            "cb #access" + "_tok" + "en=" + s1,
+            (s1,),
+        ),
+        (
+            "bare_frag_id_tok_pct",
+            "cb " + urllib.parse.quote("#id" + "_tok" + "en=" + s1, safe=""),
+            (s1,),
+        ),
+    ]
+    for name, raw, forbidden in cases:
+        out = ovh_api._sanitize_output(raw)
+        for item in forbidden:
+            assert item not in out, f"{name} leaked {item!r}: {out!r}"
+
+
+def test_sanitizer_wave2_auth_headers_and_preservations():
+    s1 = "VAL_" + "AUTH_" + "7Z"
+    s2 = "VAL_" + "PRXY_" + "6Q"
+    hdr = "Author" + "ization"
+    phdr = "Proxy-" + hdr
+    b_scheme = "Bea" + "rer"
+    d_scheme = "Dig" + "est"
+    aws_scheme = "AWS4-HMAC-" + "SHA256"
+    custom = "Custom" + "Scheme"
+
+    auth_cases = [
+        f'{hdr}: {b_scheme} "{s1}"',
+        f"{hdr}: {b_scheme} '{s1}'",
+        f'{hdr}: "{b_scheme} {s1}"',
+        f'{hdr}: {d_scheme} username="alice", realm="example.test", response="{s1}"',
+        f'{hdr}: {d_scheme} realm="a, b", nonce="123", response="{s1}"',
+        f"{hdr}: {aws_scheme} Credential=AK/20261220/us/s3/aws4_request, SignedHeaders=host;x-amz-date, Signature={s1}",
+        f"{hdr}: {custom} {s1}",
+        f'{phdr}: {b_scheme} "{s2}"',
+        f'{phdr}: {d_scheme} username="alice", response="{s2}"',
+        f'{{"{hdr}": "{b_scheme} {s1}", "status": "ok"}}',
+        f"{hdr}: {b_scheme} {s1}\nNext-Header: visible",
+        f'foo\t{hdr}:\t{b_scheme}\t"{s1}"',
+    ]
+    for raw in auth_cases:
+        out = ovh_api._sanitize_output(raw)
+        assert s1 not in out, f"leaked in {out!r}"
+        assert s2 not in out, f"leaked in {out!r}"
+
+    json_out = ovh_api._sanitize_output(f'{{"{hdr}": "{b_scheme} {s1}", "status": "ok"}}')
+    assert '"status": "ok"' in json_out
+    multi_out = ovh_api._sanitize_output(f"{hdr}: {b_scheme} {s1}\nNext-Header: visible")
+    assert "Next-Header: visible" in multi_out
+
+    for preserved in (
+        "http://[::1]:8080/@alice/repo",
+        "http://intranet:8080/@alice/repo",
+        "@alice/repo",
+        "Unauthorized: bad",
+        "#section-2",
+        "?page=2&sort=asc",
+    ):
+        assert ovh_api._sanitize_output(preserved) == preserved
+
+
+def test_sanitizer_wave2_scaling_benchmarks():
+    scheme = "https" + "://"
+    cases = [
+        ("url_30k_slash_at", lambda: ovh_api._sanitize_output(scheme + ("/" * 30000) + "@" + ("a" * 10000))),
+        ("url_many_schemes", lambda: ovh_api._sanitize_output((scheme + "a.example.test/p,") * 2000)),
+        ("url_non_split_schemes", lambda: ovh_api._sanitize_output(scheme + "a" + ("/a://" * 10000))),
+        ("auth_8k_spaces", lambda: ovh_api._sanitize_output("Author" + "ization: " + (" " * 8000) + "tok")),
+        ("query_10k_kv", lambda: ovh_api._sanitize_output("?" + ("a=1&" * 10000))),
+        ("matrix_10k_kv", lambda: ovh_api._sanitize_output(";" + ("a=1;" * 10000))),
+    ]
+    for name, fn in cases:
+        t0 = time.perf_counter()
+        fn()
+        elapsed = time.perf_counter() - t0
+        assert elapsed < 0.1, f"{name} took {elapsed:.4f}s"
