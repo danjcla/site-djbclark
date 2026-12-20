@@ -87,6 +87,7 @@ _SECRET_KEYS = frozenset(
         "oauth_token",
         "bearer_token",
         "csrf_token",
+        "jsessionid",
         "x-amz-signature",
         "x-amz-security-token",
         "x-amz-credential",
@@ -97,6 +98,18 @@ _SECRET_KEYS = frozenset(
 _MULTI_PART_AUTH_SCHEMES = frozenset({"digest", "aws4-hmac-sha256"})
 _URL_HARD_STOPS = frozenset(" \t\n\r'\"<>)}`\\|")
 _KV_STOPS = frozenset(" \t\n\r'\"<>)}`\\|&;,]")
+_KV_BARE_BOUNDARIES = frozenset(" \t\n\r'\"<>)}`\\|&;,]?#([{/:")
+_PCT_DELIM_CODES = {
+    "23": "#",
+    "3f": "?",
+    "3F": "?",
+    "26": "&",
+    "3b": ";",
+    "3B": ";",
+    "3d": "=",
+    "3D": "=",
+}
+_PCT_DELIM_LAST = frozenset("36bBdDfF")
 _HOST_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._")
 _SCHEME_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+.-")
 _KEY_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-")
@@ -104,6 +117,7 @@ _PEM_LABEL_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 -_")
 _AUTH_TOKEN_STOPS = frozenset(" \t\n\r,;)]}>\"'")
 _C1_STR_INTROS = frozenset({"\x90", "\x98", "\x9d", "\x9e", "\x9f"})
 _ESC_STR_INTROS = frozenset({"P", "X", "]", "^", "_"})
+_DIR_FSYNC_IGNORED_ERRNOS = frozenset({errno.EINVAL, errno.EROFS, errno.ENOTSUP})
 
 
 def _is_ascii_alpha(ch: str) -> bool:
@@ -346,7 +360,12 @@ def _redact_auth_headers(text: str) -> str:
         if text[j] in ('"', "'"):
             quote = text[j]
             q_end = j + 1
-            while q_end < n and text[q_end] != quote and text[q_end] not in ("\n", "\r"):
+            while q_end < n and text[q_end] not in ("\n", "\r"):
+                if text[q_end] == "\\" and q_end + 1 < n and text[q_end + 1] not in ("\n", "\r"):
+                    q_end += 2
+                    continue
+                if text[q_end] == quote:
+                    break
                 q_end += 1
             if q_end < n and text[q_end] == quote:
                 inner = text[j + 1 : q_end]
@@ -375,10 +394,51 @@ def _redact_auth_headers(text: str) -> str:
             k += 1
         if t1_lower in _MULTI_PART_AUTH_SCHEMES and k < n and text[k] not in ("\n", "\r", ";"):
             end_pos = k
-            while end_pos < n and text[end_pos] not in ("\n", "\r", ";"):
+            in_q = ""
+            while end_pos < n and text[end_pos] not in ("\n", "\r"):
+                ec = text[end_pos]
+                if in_q:
+                    if ec == "\\" and end_pos + 1 < n and text[end_pos + 1] not in ("\n", "\r"):
+                        end_pos += 2
+                        continue
+                    if ec == in_q:
+                        in_q = ""
+                elif ec == ";":
+                    break
+                elif ec in ('"', "'"):
+                    in_q = ec
                 end_pos += 1
             out.append(_REDACTED)
             pos = end_pos
+            continue
+        if k > t1_end and k < n and text[k] in ('"', "'"):
+            quote = text[k]
+            q_end = k + 1
+            while q_end < n and text[q_end] not in ("\n", "\r"):
+                if text[q_end] == "\\" and q_end + 1 < n and text[q_end + 1] not in ("\n", "\r"):
+                    q_end += 2
+                    continue
+                if text[q_end] == quote:
+                    q_end += 1
+                    break
+                q_end += 1
+            out.append(_REDACTED)
+            pos = q_end
+            continue
+        if k > t1_end and k + 1 < n and text[k] == "\\" and text[k + 1] in ('"', "'"):
+            quote = text[k + 1]
+            q_end = k + 2
+            while q_end < n and text[q_end] not in ("\n", "\r"):
+                if text[q_end] == "\\" and q_end + 1 < n:
+                    if text[q_end + 1] == quote:
+                        q_end += 2
+                        break
+                    if text[q_end + 1] not in ("\n", "\r"):
+                        q_end += 2
+                        continue
+                q_end += 1
+            out.append(_REDACTED)
+            pos = q_end
             continue
         if k > t1_end and k < n and text[k] not in _AUTH_TOKEN_STOPS:
             t2_end = k
@@ -392,15 +452,66 @@ def _redact_auth_headers(text: str) -> str:
     return "".join(out)
 
 
-def _scan_auth_and_at(text: str, after: int, n: int) -> tuple[int, int, int, bool]:
-    """Return (delim_idx, at_idx, scan_end, stopped_at_scheme) for URL authority scanning."""
+def _match_pct_delim(text: str, i: int, n: int) -> tuple[str, int, int]:
+    """If text[i:] encodes ?, #, &, ;, or = (up to MAX_UNQUOTE_PASSES), return (char, end, passes)."""
+    if i >= n or text[i] != "%":
+        return "", -1, 0
+    k = i + 1
+    passes = 1
+    while passes < MAX_UNQUOTE_PASSES and k + 2 <= n and text[k : k + 2] == "25":
+        k += 2
+        passes += 1
+    if k + 2 > n:
+        return "", -1, 0
+    ch = _PCT_DELIM_CODES.get(text[k : k + 2])
+    if ch is None:
+        return "", -1, 0
+    return ch, k + 2, passes
+
+
+def _find_key_start(text: str, eq_pos: int, pos: int) -> tuple[int, bool]:
+    """Walk back from eq_pos (never before pos) to locate the parameter key start and validity."""
+    kmin = max(pos, eq_pos - 128)
+    k = eq_pos
+    key_chars = _KEY_CHARS
+    pct_codes = _PCT_DELIM_CODES
+    pct_last = _PCT_DELIM_LAST
+    while k > kmin:
+        ch = text[k - 1]
+        if ch not in key_chars and ch != "%":
+            break
+        if k >= 3 and ch in pct_last:
+            tail_code = text[k - 2 : k]
+            if tail_code in pct_codes:
+                q = k - 2
+                passes = 1
+                while passes < MAX_UNQUOTE_PASSES and q >= 2 and text[q - 2 : q] == "25":
+                    q -= 2
+                    passes += 1
+                if q >= 1 and text[q - 1] == "%":
+                    return k, pct_codes[tail_code] != "="
+        k -= 1
+    if k == 0 or text[k - 1] in _KV_BARE_BOUNDARIES:
+        return k, True
+    return k, False
+
+
+def _scan_auth_and_at(
+    text: str, after: int, n: int, no_at_until: int
+) -> tuple[int, int, int, int, int]:
+    """Return (delim_idx, at_idx, slash_at, scan_end, no_at_until) for URL authority scanning."""
     delim_idx = -1
     at_idx = -1
+    slash_at = -1
     in_bracket = False
     j = after
     while j < n:
         ch = text[j]
         if ch in _URL_HARD_STOPS:
+            break
+        if ch in ("?", "#"):
+            if delim_idx == -1:
+                delim_idx = j
             break
         if delim_idx != -1 and ch in (",", ";"):
             break
@@ -418,83 +529,194 @@ def _scan_auth_and_at(text: str, after: int, n: int) -> tuple[int, int, int, boo
                 while sstart > min_s and text[sstart - 1] in _SCHEME_CHARS:
                     sstart -= 1
                 if sstart > after and text[sstart - 1] in (",", ";"):
-                    delim_idx = sstart - 1
-                else:
-                    delim_idx = sstart
-            return delim_idx, at_idx, j, True
-        elif ch == "@" and at_idx == -1:
-            at_idx = j
-            if delim_idx != -1:
-                break
-        elif ch in ("/", "?", "#") and delim_idx == -1:
+                    return sstart - 1, at_idx, slash_at, j, no_at_until
+                if after >= no_at_until:
+                    k = j + 3
+                    after_scheme = k
+                    found_at = -1
+                    while k < n:
+                        kc = text[k]
+                        if kc in _URL_HARD_STOPS or kc in (",", ";", "?", "#"):
+                            break
+                        if kc == ":" and k + 2 < n and text[k + 1] == "/" and text[k + 2] == "/":
+                            if found_at != -1:
+                                break
+                            k += 3
+                            after_scheme = k
+                            continue
+                        if kc == "@" and (k == after_scheme or text[k - 1] != "/"):
+                            found_at = k
+                        k += 1
+                    if found_at != -1:
+                        return j, found_at, slash_at, k, no_at_until
+                    no_at_until = max(no_at_until, k)
+                delim_idx = sstart
+            return delim_idx, at_idx, slash_at, j, no_at_until
+        elif ch == "@":
+            if delim_idx == -1 or text[j - 1] != "/":
+                at_idx = j
+            elif slash_at == -1:
+                slash_at = j
+        elif ch == "/" and delim_idx == -1:
             delim_idx = j
-            if ch in ("?", "#"):
-                break
         j += 1
     if delim_idx == -1:
         delim_idx = j
-    return delim_idx, at_idx, j, False
+    return delim_idx, at_idx, slash_at, j, no_at_until
 
 
 def _scrub_kv_params(text: str, depth: int) -> str:
-    n = len(text)
-    if "?" not in text and "#" not in text and "&" not in text:
+    has_pct_eq = "%" in text and ("3d" in text or "3D" in text)
+    if "=" not in text and not has_pct_eq:
         return text
+    n = len(text)
+    find = text.find
+    ne = find("=", 0)
+    n3d = find("3d", 0) if has_pct_eq else -1
+    n3D = find("3D", 0) if has_pct_eq else -1
+    next_pct = find("%", 0)
     out: list[str] = []
+    emit_pos = 0
     pos = 0
+    last_clean_vend = 0
+    secret_keys = _SECRET_KEYS
+    kv_stops = _KV_STOPS
+    key_chars = _KEY_CHARS
+    bare_bounds = _KV_BARE_BOUNDARIES
+    lower_tbl = _ASCII_LOWER_TABLE
+    redacted = _REDACTED
+    redacted_len = len(redacted)
     while pos < n:
-        ch = text[pos]
-        if ch not in ("?", "#", "&"):
-            # Advance rapidly to next delimiter.
-            nq = text.find("?", pos)
-            nh = text.find("#", pos)
-            na = text.find("&", pos)
-            cands = [x for x in (nq, nh, na) if x != -1]
-            if not cands:
-                out.append(text[pos:])
+        if 0 <= ne < pos:
+            ne = find("=", pos)
+        peq_pos = -1
+        peq_end = -1
+        peq_passes = 0
+        while n3d != -1 or n3D != -1:
+            if 0 <= n3d < pos:
+                n3d = find("3d", pos)
+                continue
+            if 0 <= n3D < pos:
+                n3D = find("3D", pos)
+                continue
+            if n3d != -1 and (n3D == -1 or n3d < n3D):
+                t = n3d
+                is_lower = True
+            else:
+                t = n3D
+                is_lower = False
+            if ne != -1 and t > ne:
                 break
-            nxt = min(cands)
-            out.append(text[pos:nxt])
-            pos = nxt
+            q = t
+            passes = 1
+            while passes < MAX_UNQUOTE_PASSES and q >= 2 and text[q - 2 : q] == "25":
+                q -= 2
+                passes += 1
+            if q >= 1 and text[q - 1] == "%" and q - 1 >= pos:
+                peq_pos = q - 1
+                peq_end = t + 2
+                peq_passes = passes
+                break
+            if is_lower:
+                n3d = find("3d", t + 2)
+            else:
+                n3D = find("3D", t + 2)
+        if peq_pos != -1 and (ne == -1 or peq_pos < ne):
+            eq_pos = peq_pos
+            eq_end = peq_end
+            eq_passes = peq_passes
+        elif ne != -1:
+            eq_pos = ne
+            eq_end = ne + 1
+            eq_passes = 0
+        else:
+            break
+        vstart = eq_end
+        if 0 <= next_pct < vstart:
+            next_pct = find("%", vstart)
+        can_check_val = depth < 3 and vstart >= last_clean_vend and next_pct != -1
+        # Fast path: 1-char key directly preceded by start-of-string or an unambiguous delimiter.
+        if (
+            eq_pos > pos
+            and text[eq_pos - 1] in key_chars
+            and (eq_pos == 1 or text[eq_pos - 2] in bare_bounds)
+        ):
+            kstart = eq_pos - 1
+            valid_boundary = True
+        else:
+            kstart, valid_boundary = _find_key_start(text, eq_pos, pos)
+        if not valid_boundary or kstart == eq_pos:
+            pos = vstart
             continue
-        kstart = pos + 1
-        j = kstart
-        klimit = min(n, kstart + 64)
-        while j < klimit and (text[j] in _KEY_CHARS or text[j] == "%"):
-            j += 1
-        if j == kstart or j >= n or text[j] != "=":
-            out.append(ch)
-            pos += 1
+        klen = eq_pos - kstart
+        is_secret = False
+        if klen >= 3:
+            raw_key = text[kstart:eq_pos]
+            if "%" in raw_key:
+                key_lower = _unquote_bounded(raw_key).translate(lower_tbl)
+            elif raw_key.islower():
+                key_lower = raw_key
+            else:
+                key_lower = raw_key.translate(lower_tbl)
+            is_secret = key_lower in secret_keys
+        if is_secret:
+            if text.startswith(redacted, vstart):
+                pos = vstart + redacted_len
+                continue
+            vend = vstart
+            while vend < n:
+                vc = text[vend]
+                if vc in kv_stops or vc == "?" or vc == "#":
+                    break
+                if vc == ":" and vend + 2 < n and text[vend + 1] == "/" and text[vend + 2] == "/":
+                    break
+                if eq_passes > 0 and vc == "%":
+                    pch, _, ppasses = _match_pct_delim(text, vend, n)
+                    if pch in ("?", "#", "&", ";") and ppasses <= eq_passes:
+                        break
+                vend += 1
+            out.append(text[emit_pos:vstart])
+            out.append(redacted)
+            emit_pos = vend
+            pos = vend
             continue
-        raw_key = text[kstart:j]
-        decoded_key = _unquote_bounded(raw_key) if "%" in raw_key else raw_key
-        key_lower = decoded_key.translate(_ASCII_LOWER_TABLE)
-        vstart = j + 1
+        if not can_check_val:
+            pos = vstart
+            continue
         vend = vstart
         while vend < n:
             vc = text[vend]
-            if vc in _KV_STOPS or vc in ("?", "#"):
+            if vc in kv_stops or vc == "?" or vc == "#":
                 break
             if vc == ":" and vend + 2 < n and text[vend + 1] == "/" and text[vend + 2] == "/":
                 break
+            if eq_passes > 0 and vc == "%":
+                pch, _, ppasses = _match_pct_delim(text, vend, n)
+                if pch in ("?", "#", "&", ";") and ppasses <= eq_passes:
+                    break
             vend += 1
-        if key_lower in _SECRET_KEYS:
-            if text.startswith(_REDACTED, vstart):
-                out.append(text[pos : vstart + len(_REDACTED)])
-                pos = vstart + len(_REDACTED)
-            else:
-                out.append(text[pos:vstart] + _REDACTED)
-                pos = vend
-            continue
-        val = text[vstart:vend]
-        if depth < 3 and "%" in val:
+        if next_pct < vend:
+            val = text[vstart:vend]
             decoded_val = _unquote_bounded(val)
-            if decoded_val != val and _scrub_urls_and_kv(decoded_val, depth + 1) != decoded_val:
-                out.append(text[pos:vstart] + _REDACTED)
-                pos = vend
-                continue
-        out.append(text[pos:vstart])
+            if decoded_val != val:
+                if "://" in decoded_val:
+                    scrubbed_val = _scrub_urls(decoded_val, depth + 1)
+                else:
+                    scrubbed_val = decoded_val
+                if "=" in scrubbed_val or ("%" in scrubbed_val and ("3d" in scrubbed_val or "3D" in scrubbed_val)):
+                    scrubbed_val = _scrub_kv_params(scrubbed_val, depth + 1)
+                if scrubbed_val != decoded_val:
+                    out.append(text[emit_pos:vstart])
+                    out.append(redacted)
+                    emit_pos = vend
+                    pos = vend
+                    continue
+            last_clean_vend = vend
         pos = vstart
+    if emit_pos == 0:
+        return text
+    if emit_pos < n:
+        out.append(text[emit_pos:])
     return "".join(out)
 
 
@@ -504,6 +726,7 @@ def _scrub_urls(text: str, depth: int) -> str:
         return text
     out: list[str] = []
     pos = 0
+    no_at_until = 0
     find = text.find
     scheme_chars = _SCHEME_CHARS
     while pos < n:
@@ -525,10 +748,12 @@ def _scrub_urls(text: str, depth: int) -> str:
             continue
         after = idx + 3
         out.append(text[pos:after])
-        delim_idx, at_idx, scan_end, _ = _scan_auth_and_at(text, after, n)
+        delim_idx, at_idx, slash_at, scan_end, no_at_until = _scan_auth_and_at(
+            text, after, n, no_at_until
+        )
         raw_cand = text[after:delim_idx]
         # Strip trailing comma/semicolon from candidate only when no '@' userinfo is present.
-        if at_idx == -1:
+        if at_idx == -1 and slash_at == -1:
             c_trim = raw_cand.rstrip(",;")
             if c_trim != raw_cand:
                 delim_idx = after + len(c_trim)
@@ -542,20 +767,20 @@ def _scrub_urls(text: str, depth: int) -> str:
             # e.g. file:///path or scheme:///@alice
             pos = delim_idx
             continue
+        if at_idx != -1 and at_idx < scan_end:
+            # Non-slash '@' after '/' (or chained '://') indicates embedded userinfo/password.
+            out.append(_REDACTED + "@")
+            pos = at_idx + 1
+            continue
         if _is_valid_host_port(raw_cand):
-            # Guard valid-numeric-port slash-pw like scheme://user:8080/pw@example.com
-            if ":" in raw_cand and delim_idx < n and text[delim_idx] == "/" and at_idx > delim_idx + 1:
-                out.append(_REDACTED + "@")
-                pos = at_idx + 1
-                continue
             out.append(text[after:delim_idx])
             pos = delim_idx
             continue
-        # Candidate failed strict host[:port] validation (e.g. slash-only pw, dotted,
+        # Candidate failed strict host[:port] validation (e.g. dangling colon, dotted,
         # leading-zero port, port 0, or malformed userinfo).
-        if at_idx != -1 and at_idx < scan_end:
+        if slash_at != -1 and slash_at < scan_end:
             out.append(_REDACTED + "@")
-            pos = at_idx + 1
+            pos = slash_at + 1
             continue
         if raw_cand:
             out.append(_REDACTED)
@@ -1777,6 +2002,14 @@ def report(
             print(f"  ! {_sanitize_text(r)}")
 
 
+def _fsync_dir(fd: int) -> None:
+    try:
+        os.fsync(fd)
+    except OSError as exc:
+        if exc.errno not in _DIR_FSYNC_IGNORED_ERRNOS:
+            raise
+
+
 def _ensure_dir_nofollow(path: Path) -> int:
     raw = _validate_path_text(path, "farm")
     if raw == "/" or raw.endswith("/"):
@@ -1800,7 +2033,7 @@ def _ensure_dir_nofollow(path: Path) -> int:
             except FileExistsError:
                 pass
             if created:
-                os.fsync(parent_fd)
+                _fsync_dir(parent_fd)
             try:
                 dir_fd = os.open(leaf, _DIR_OPEN_FLAGS, dir_fd=parent_fd)
             except OSError as exc:
@@ -1820,7 +2053,7 @@ def _ensure_dir_nofollow(path: Path) -> int:
                 ) from exc
             raise
         if created:
-            os.fsync(dir_fd)
+            _fsync_dir(dir_fd)
         return dir_fd
     finally:
         os.close(parent_fd)
@@ -1842,7 +2075,7 @@ def _mkdir_p_at(root_fd: int, parts: list[str]) -> int:
                 except FileExistsError:
                     pass
                 if created:
-                    os.fsync(cur_fd)
+                    _fsync_dir(cur_fd)
                 try:
                     next_fd = os.open(part, _DIR_OPEN_FLAGS, dir_fd=cur_fd)
                 except OSError as exc:
@@ -1862,7 +2095,7 @@ def _mkdir_p_at(root_fd: int, parts: list[str]) -> int:
                     ) from exc
                 raise
             if created:
-                os.fsync(next_fd)
+                _fsync_dir(next_fd)
             os.close(cur_fd)
             cur_fd = next_fd
         return cur_fd

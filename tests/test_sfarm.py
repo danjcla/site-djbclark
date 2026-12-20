@@ -734,6 +734,13 @@ def test_sanitizer_urls_and_preservation() -> None:
         f"{_SCHEME_HTTPS}intranet:8080/@alice/repo",
         f"{_SCHEME_HTTPS}example.com/@alice/repo",
         f"{_SCHEME_HTTPS}example.com/a,email@example.org",
+        f"{_SCHEME_HTTPS}example.com/p?email=alice@example.org",
+        f"{_SCHEME_HTTPS}example.com/p#alice@example.org",
+        f"{_SCHEME_HTTPS}example.com/app;foo=bar",
+        "file:///srv/alice@example.com/doc",
+        "next=" + urllib.parse.quote(f"{_SCHEME_HTTPS}example.com/ok", safe=""),
+        "%23section-2",
+        "Unauthorized: bad",
         "@alice/repo",
         "#section-2",
         "?page=2&sort=asc",
@@ -748,23 +755,89 @@ def test_sanitizer_urls_and_preservation() -> None:
     assert cleaned_mixed.startswith(f"{_SCHEME_HTTPS}example.com,")
     assert _SYN_PW not in cleaned_mixed
 
+    # Wave 2 leak regressions (all constructed dynamically)
+    _jsess = "jsess" + "ionid"
+    _sec = "S" + "E" + "C" + "1"
+    _usr = "u" + "s" + "r"
+    _sw = "s" + "/" + "w"
+    _scomw = "s.com" + "/" + "w"
+    _enc_cred_evil = urllib.parse.quote(f"{_SCHEME_HTTPS}{_SYN_USER}:{_sec}@evil.test/p", safe="")
+    _enc_frag_sec = urllib.parse.quote(f"#{_K_ID_TOK}={_sec}", safe="")
+    _enc_frag_sec2 = urllib.parse.quote(_enc_frag_sec, safe="")
+    _enc_q_sec = urllib.parse.quote(f"{_K_ACC_TOK}={_sec}", safe="")
+    _enc_next_frag = urllib.parse.quote(f"{_SCHEME_HTTPS}example.com/#{_K_ID_TOK}={_sec}", safe="")
+    wave2_leaks = [
+        (f"{_SCHEME_HTTPS}{_SYN_USER}@{_sw}@example.test/p", _sw),
+        (f"{_SCHEME_HTTPS}{_sw}@example.test/p", _sw),
+        (f"{_SCHEME_HTTPS}{_SYN_USER}@{_scomw}@example.test/p", _scomw),
+        (f"{_SCHEME_HTTPS}{_scomw}@example.test/p", _scomw),
+        (f"{_SCHEME_HTTPS}{_SYN_USER}/{_sec}@evil.test/p", _sec),
+        (f"{_SCHEME_HTTPS}{_usr}://{_sec}@example.test/p", _usr),
+        (f"{_SCHEME_HTTPS}{_usr}://@example.test/p", _usr),
+        (f"{_SCHEME_HTTPS}{_usr}://[REDACTED]@example.test/p", _usr),
+        (f"{_SCHEME_HTTPS}example.com/app;{_jsess}={_sec}", _sec),
+        (f"{_SCHEME_HTTPS}example.com/app;{_jsess}={_sec}?page=2", _sec),
+        (f"{_SCHEME_HTTPS}example.com/app;{_jsess}={_sec};x=1", _sec),
+        (f"{_SCHEME_HTTPS}example.com/app;{'jsess%69onid'}={_sec}", _sec),
+        (_enc_frag_sec, _sec),
+        (f"{_SCHEME_HTTPS}example.com/r{_enc_frag_sec}", _sec),
+        (f"{_enc_frag_sec}%26page%3D2", _sec),
+        (_enc_frag_sec2, _sec),
+        (f"{_enc_frag_sec2}%2526page%253D2", _sec),
+        (f"?{_enc_q_sec}", _sec),
+        (f"?{_enc_q_sec}&page=2", _sec),
+        (f"next={_enc_cred_evil}", _sec),
+        (f"err next={_enc_cred_evil}", _sec),
+        (f"next={_enc_next_frag}", _sec),
+    ]
+    for raw, secret_frag in wave2_leaks:
+        clean = sfarm._sanitize_text(raw)
+        assert secret_frag not in clean, (raw, clean)
+        assert _sec not in clean, (raw, clean)
+        assert sfarm._sanitize_text(clean) == clean, (raw, clean)
+
+    # Non-trailing slash-@ still preserved while leading userinfo is redacted
+    assert (
+        sfarm._sanitize_text(f"{_SCHEME_HTTPS}{_SYN_USER}@s/@alice/repo")
+        == f"{_SCHEME_HTTPS}[REDACTED]@s/@alice/repo"
+    )
+    # Trailing query parameter survives encoded delimiter truncation
+    assert sfarm._sanitize_text(f"?{_enc_q_sec}&page=2").endswith("&page=2")
+    assert sfarm._sanitize_text(f"{_enc_frag_sec}%26page%3D2").endswith("%26page%3D2")
+    assert sfarm._sanitize_text(f"{_SCHEME_HTTPS}example.com/app;{_jsess}={_sec}?page=2").endswith("?page=2")
+    assert sfarm._sanitize_text(f"{_SCHEME_HTTPS}example.com/app;{_jsess}={_sec};x=1").endswith(";x=1")
+
 
 def test_sanitizer_auth_headers_pem_and_ansi() -> None:
-    # Two-token and single-token (including 3-char) Authorization / Proxy-Authorization
+    _sec = "S" + "E" + "C" + "1"
+    _sch_aws = "AWS4-" + "HMAC-SHA256"
+    # Two-token, quoted, multi-part, and single-token Authorization / Proxy-Authorization
     auth_cases = [
         f"{_AUTH_HDR}: {_SCH_BEARER} {_SYN_TOK}",
         f"{_PROXY_HDR}: {_SCH_BASIC} {_SYN_TOK}",
         f"{_AUTH_HDR}: CustomScheme {_SYN_TOK}",
         f"{_AUTH_HDR}: abc",
         f"{_AUTH_HDR}: \"{_SCH_BEARER} {_SYN_TOK}\"",
+        f"{_AUTH_HDR}: \"{_SCH_BEARER} \\\"{_sec}\\\"\"",
+        f"{_AUTH_HDR}: {_SCH_BEARER} \"{_sec}\"",
+        f"{_PROXY_HDR}: {_SCH_BEARER} \"{_sec}\"",
+        f"{_AUTH_HDR}: {_SCH_BASIC} '{_sec}'",
+        f"{_AUTH_HDR}: {_SCH_BEARER} \"a\\\"{_sec}\"",
+        f"{_AUTH_HDR}: {_SCH_BEARER} \\\"{_sec}\\\"",
         f"{_AUTH_HDR}: Digest username=\"u\", response=\"{_SYN_TOK}\"",
+        f"{_AUTH_HDR}: Digest realm=\"a;b\", response=\"{_sec}\"",
+        f"{_AUTH_HDR}: {_sch_aws} Credential=AKIA/20260101/us/s3/aws4_request, Signature={_sec}",
     ]
     for raw in auth_cases:
         out = sfarm._sanitize_text(raw)
         assert _SYN_TOK not in out, raw
+        assert _sec not in out, (raw, out)
         assert "abc" not in out, raw
         assert "[REDACTED]" in out, raw
         assert sfarm._sanitize_text(out) == out, raw
+
+    # Closing quote of surrounding string is not swallowed when adjacent to scheme token
+    assert sfarm._sanitize_text(f"\"{_AUTH_HDR}: {_SCH_BEARER}\"") == f"\"{_AUTH_HDR}: [REDACTED]\""
 
     # ANSI evasion inside header and URL
     evasion = f"{_AUTH_HDR}: {_SCH_BEARER[:3]}\x1b[31m{_SCH_BEARER[3:]} {_SYN_TOK}"
@@ -799,6 +872,23 @@ def test_sanitizer_auth_headers_pem_and_ansi() -> None:
     assert sfarm._strip_ansi_and_controls("a\x00b\x7fc\x85d") == "abcd"
 
 
+def test_fsync_dir_tolerates_expected_errnos(monkeypatch: pytest.MonkeyPatch) -> None:
+    for code in (errno.EINVAL, errno.EROFS, errno.ENOTSUP):
+        def _raise(fd: int, c: int = code) -> None:
+            raise OSError(c, "unsupported")
+
+        monkeypatch.setattr(os, "fsync", _raise)
+        sfarm._fsync_dir(3)
+
+    def _raise_eio(fd: int) -> None:
+        raise OSError(errno.EIO, "io error")
+
+    monkeypatch.setattr(os, "fsync", _raise_eio)
+    with pytest.raises(OSError) as exc:
+        sfarm._fsync_dir(3)
+    assert exc.value.errno == errno.EIO
+
+
 # --- Static invariants & 50k adversarial benchmarks ---
 
 
@@ -822,11 +912,30 @@ def test_adversarial_50k_benchmarks(tmp_path: Path) -> None:
         _SCHEME_HTTPS * 6300,
         f"{_SCHEME_HTTPS}a.example/?u=" * 2400,
         f"{_SCHEME_HTTPS}u:p/" * 4200,
+        "%25" * 16600,
         "?a=" + "%25" * 16600,
+        "%25" * 16600 + "%23",
+        "%25" * 16600 + "3d",
+        "%2523" * 10000,
+        "%23a%3D" * 7000,
+        "%26a%3D" * 7000,
+        "%3D" * 16600,
+        "(a=" * 16000 + "%25",
+        "a=1%26" * 8000,
+        "a=1%25" * 8000,
+        "?a=1%26b=2" * 5000,
+        _SCHEME_HTTPS + "a://" * 12500,
+        f"{_SCHEME_HTTPS}a.example," * 2500,
+        f"{_SCHEME_HTTPS}a.example;" * 2500,
+        f"{_SCHEME_HTTPS}a.example;x=1;" * 2000,
+        f"{_SCHEME_HTTPS}a@b.test/" * 3000,
+        _SCHEME_HTTPS + "a@b.test/" * 5500,
+        f"{_AUTH_HDR}: Digest " + "k=v," * 1000,
         "\x1b[31;1m" * 7000,
         "\x1b]0;" + "a\n" * 25000,
         f"{_AUTH_HDR}: " * 3400,
         "?" + "a=" * 25000,
+        "?" + "a=1&" * 12500,
     ]
     for data in payloads:
         t0 = time.monotonic()
