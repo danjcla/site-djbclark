@@ -16,9 +16,12 @@ stayturgid_device_id: "{{ inventory_hostname }}"
 stayturgid_automation_mode: ""
 
 # Mac as last peer for Fire Handsets/Shizuku bootstrap (device → Mac SSH).
+# This is the Mac named mac. bigmac is a different machine and must not share
+# this HostName: OpenSSH keeps one address per Host block, so listing both
+# names here sends `ssh mac` and `ssh bigmac` to the same address.
 stayturgid_mac_peer:
-  tailscale: "100.97.8.124"
-  lan: "192.168.68.59"
+  tailscale: "100.75.47.12"
+  lan: "192.168.68.69"
   user: "djbclark"
   port: 22
   help_cmd: "python3 ${OPS_ROOT:-/Users/djbclark/ops}/stayturgid/control/bin/fire_peer_help.py"
@@ -32,8 +35,6 @@ stayturgid_control_ssh_user: "djbclark"
 stayturgid_control_tailscale_ip: "{{ stayturgid_mac_peer.tailscale }}"
 stayturgid_control_lan_ip: "{{ stayturgid_mac_peer.lan }}"
 stayturgid_control_ssh_aliases:
-  - bigmac
-  - bigmac.greyhound-sidemirror.ts.net
   - mac
   - macbook
   - mac.greyhound-sidemirror.ts.net
