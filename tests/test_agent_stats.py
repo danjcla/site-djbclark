@@ -654,3 +654,293 @@ def test_report_omits_paseo_when_empty(tmp_path: Path, monkeypatch: pytest.Monke
     assert actionable is False
     assert "PASEO TURN USAGE" not in text
     assert "Nothing notable" in text
+
+
+def test_legacy_db_migration_preserves_session_usage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sqlite3
+
+    db_path = tmp_path / "legacy.sqlite3"
+    conn = sqlite3.connect(db_path)
+    conn.executescript("""
+    CREATE TABLE sample (
+      id INTEGER PRIMARY KEY, collected_at TEXT NOT NULL, host TEXT);
+    CREATE TABLE session_usage (
+      session_id TEXT NOT NULL, day TEXT NOT NULL, cwd TEXT,
+      messages INTEGER, input_tokens INTEGER, cache_write INTEGER,
+      cache_read INTEGER, output_tokens INTEGER, thinking_tokens INTEGER,
+      last_seen TEXT, PRIMARY KEY (session_id));
+    INSERT INTO session_usage
+      (session_id, day, cwd, messages, input_tokens, cache_write,
+       cache_read, output_tokens, thinking_tokens, last_seen)
+      VALUES ('legacy-sess', '2026-12-19', '/repo/legacy', 3, 1200, 200,
+              800, 150, 20, '2026-12-19T12:00:00Z');
+    """)
+    conn.commit()
+    conn.close()
+
+    monkeypatch.setattr(agent_stats, "DB", db_path)
+    db = agent_stats.connect()
+    try:
+        tables = {
+            r["name"]
+            for r in db.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+            ).fetchall()
+        }
+        assert "paseo_turn_usage" in tables
+        indexes = {
+            r["name"]
+            for r in db.execute("PRAGMA index_list('paseo_turn_usage')").fetchall()
+        }
+        assert "paseo_usage_day" in indexes
+        sess_rows = db.execute("SELECT * FROM session_usage").fetchall()
+        assert len(sess_rows) == 1
+        assert sess_rows[0]["session_id"] == "legacy-sess"
+        assert sess_rows[0]["cwd"] == "/repo/legacy"
+        assert sess_rows[0]["input_tokens"] == 1200
+        assert sess_rows[0]["cache_read"] == 800
+    finally:
+        db.close()
+
+
+def test_huge_ints_negative_and_float_tokens_rejected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_path = tmp_path / "stats.sqlite3"
+    turn_dir = tmp_path / "turn-usage"
+    turn_dir.mkdir()
+    now_ms = int(datetime.now(UTC).replace(microsecond=0).timestamp() * 1000)
+    two_pow_63 = 1 << 63
+    max_sqlite_int = (1 << 63) - 1
+
+    # Only invalid values: >= 2**63, 10**20, 10**400, negatives, non-int floats
+    _write_json(turn_dir / "agent-overflow-only.json", [
+        {
+            "turnId": "t-1",
+            "endedAt": now_ms,
+            "usage": {
+                "inputTokens": two_pow_63,
+                "cachedInputTokens": 10**20,
+                "outputTokens": 10**400,
+                "totalCostUsd": two_pow_63,
+                "contextWindowMaxTokens": two_pow_63,
+                "contextWindowUsedTokens": 10**20,
+            },
+        },
+        {
+            "turnId": "t-2",
+            "endedAt": now_ms + 1000,
+            "usage": {"inputTokens": 10**20, "totalCostUsd": 10**20},
+        },
+    ])
+    _write_json(turn_dir / "agent-negative-only.json", [
+        {
+            "turnId": "t-1",
+            "endedAt": now_ms,
+            "usage": {
+                "inputTokens": -100,
+                "cachedInputTokens": -1,
+                "outputTokens": -50,
+                "totalCostUsd": -5.0,
+                "contextWindowMaxTokens": -1,
+                "contextWindowUsedTokens": -50,
+            },
+        },
+    ])
+    _write_json(turn_dir / "agent-float-token-only.json", [
+        {
+            "turnId": "t-1",
+            "endedAt": now_ms,
+            "usage": {
+                "inputTokens": 12.75,
+                "cachedInputTokens": 10.0,
+                "outputTokens": 1.5,
+                "contextWindowMaxTokens": 200000.0,
+                "contextWindowUsedTokens": 1234.5,
+            },
+        },
+    ])
+    # Mixed valid + later invalid fields must preserve valid values and not crash collect()
+    _write_json(turn_dir / "agent-mixed-bounds.json", [
+        {
+            "turnId": "t-1",
+            "endedAt": now_ms,
+            "usage": {
+                "inputTokens": max_sqlite_int,
+                "cachedInputTokens": 500,
+                "outputTokens": 50,
+                "totalCostUsd": 5,
+                "contextWindowMaxTokens": 200000,
+                "contextWindowUsedTokens": 1000,
+            },
+        },
+        {
+            "turnId": "t-2",
+            "endedAt": now_ms + 1000,
+            "usage": {
+                "inputTokens": two_pow_63,
+                "cachedInputTokens": 12.75,
+                "outputTokens": -50,
+                "totalCostUsd": 10**20,
+                "contextWindowMaxTokens": -1,
+                "contextWindowUsedTokens": 10**20,
+            },
+        },
+        {
+            "turnId": "t-3",
+            "endedAt": now_ms + 2000,
+            "usage": {
+                "inputTokens": -100,
+                "totalCostUsd": -5.0,
+            },
+        },
+    ])
+    # Negative zero cost normalizes to +0.0; cost above MAX_COST_USD rejected
+    _write_json(turn_dir / "agent-cost-edges.json", [
+        {"turnId": "t-1", "endedAt": now_ms, "usage": {"totalCostUsd": -0.0}},
+        {"turnId": "t-2", "endedAt": now_ms + 1000, "usage": {"totalCostUsd": 1e12 + 1}},
+        {"turnId": "t-3", "endedAt": now_ms + 2000, "usage": {"totalCostUsd": 10**400}},
+    ])
+
+    monkeypatch.setattr(agent_stats, "DB", db_path)
+    monkeypatch.setattr(agent_stats, "AIUSE_SNAPSHOT", tmp_path / "missing-aiuse.json")
+    monkeypatch.setattr(agent_stats, "PROJECTS", tmp_path / "missing-projects")
+    monkeypatch.setattr(agent_stats, "WATCHED_FILES", [])
+    monkeypatch.setattr(agent_stats, "read_cron", list)
+    monkeypatch.setattr(agent_stats, "read_insights", list)
+    monkeypatch.setattr(agent_stats, "read_config", list)
+    monkeypatch.setenv("PASEO_TURN_USAGE_DIR", str(turn_dir))
+
+    res = agent_stats.collect()
+    assert res["paseo_agents"] == 2
+
+    db = agent_stats.connect()
+    try:
+        rows = {
+            r["agent_id"]: r
+            for r in db.execute("SELECT * FROM paseo_turn_usage").fetchall()
+        }
+    finally:
+        db.close()
+
+    assert set(rows) == {"agent-mixed-bounds", "agent-cost-edges"}
+    mixed = rows["agent-mixed-bounds"]
+    assert mixed["turns_total"] == 3
+    assert mixed["turns_with_usage"] == 1
+    assert mixed["input_tokens"] == max_sqlite_int
+    assert mixed["cached_input_tokens"] == 500
+    assert mixed["output_tokens"] == 50
+    assert mixed["total_cost_usd"] == 5.0
+    assert isinstance(mixed["total_cost_usd"], float)
+    assert mixed["context_window_max_tokens"] == 200000
+    assert mixed["context_window_used_tokens"] == 1000
+
+    import math
+
+    edge = rows["agent-cost-edges"]
+    assert edge["turns_with_usage"] == 1
+    assert edge["total_cost_usd"] == 0.0
+    assert math.copysign(1.0, edge["total_cost_usd"]) == 1.0
+
+
+def test_collect_closes_db_on_exception(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_path = tmp_path / "stats.sqlite3"
+    real_connect = agent_stats.connect
+    tracker: dict[str, Any] = {}
+
+    class _TrackingConn:
+        def __init__(self, conn: Any) -> None:
+            self._conn = conn
+            self.closed = False
+
+        def close(self) -> Any:
+            self.closed = True
+            return self._conn.close()
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self._conn, name)
+
+    def _wrapped_connect() -> Any:
+        wrapped = _TrackingConn(real_connect())
+        tracker["conn"] = wrapped
+        return wrapped
+
+    monkeypatch.setattr(agent_stats, "DB", db_path)
+    monkeypatch.setattr(agent_stats, "connect", _wrapped_connect)
+    monkeypatch.setattr(agent_stats, "AIUSE_SNAPSHOT", tmp_path / "missing-aiuse.json")
+    monkeypatch.setattr(agent_stats, "PROJECTS", tmp_path / "missing-projects")
+    monkeypatch.setattr(agent_stats, "WATCHED_FILES", [])
+    monkeypatch.setattr(agent_stats, "read_config", list)
+
+    def _boom() -> list[dict[str, Any]]:
+        raise RuntimeError("simulated collector failure")
+
+    monkeypatch.setattr(agent_stats, "read_paseo_turns", _boom)
+
+    with pytest.raises(RuntimeError, match="simulated collector failure"):
+        agent_stats.collect()
+
+    assert tracker["conn"].closed is True
+
+
+def test_report_guards_cost_overflow_null_costs_and_partial_ctx(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    recent_iso = datetime.now(UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+    day = recent_iso[:10]
+
+    # Case 1: Pre-existing huge rows summing to +inf must not emit $inf
+    overflow_db = tmp_path / "overflow.sqlite3"
+    monkeypatch.setattr(agent_stats, "DB", overflow_db)
+    db = agent_stats.connect()
+    try:
+        db.executemany(
+            """INSERT INTO paseo_turn_usage
+               (agent_id, day, turns_total, turns_with_usage, total_cost_usd,
+                context_window_used_tokens, context_window_max_tokens, last_seen)
+               VALUES (?, ?, 1, 1, ?, NULL, NULL, ?)""",
+            [
+                ("agent-huge-1", day, 1e308, recent_iso),
+                ("agent-huge-2", day, 1e308, recent_iso),
+            ],
+        )
+        db.commit()
+    finally:
+        db.close()
+
+    overflow_text, _ = agent_stats.report(hours=24)
+    assert "$inf" not in overflow_text
+    assert "latest cost" not in overflow_text
+    assert "agent-huge-1:" in overflow_text
+    assert "agent-huge-2:" in overflow_text
+
+    # Case 2: All-NULL costs + partial context window formatting
+    null_db = tmp_path / "null_cost.sqlite3"
+    monkeypatch.setattr(agent_stats, "DB", null_db)
+    db = agent_stats.connect()
+    try:
+        db.executemany(
+            """INSERT INTO paseo_turn_usage
+               (agent_id, day, turns_total, turns_with_usage, total_cost_usd,
+                context_window_used_tokens, context_window_max_tokens, last_seen)
+               VALUES (?, ?, 2, 2, NULL, ?, ?, ?)""",
+            [
+                ("agent-used-only", day, 4096, None, recent_iso),
+                ("agent-cap-only", day, None, 200000, recent_iso),
+            ],
+        )
+        db.commit()
+    finally:
+        db.close()
+
+    null_text, actionable = agent_stats.report(hours=24)
+    assert actionable is False
+    header = next(line for line in null_text.splitlines() if "PASEO TURN USAGE" in line)
+    assert header == "🤖 PASEO TURN USAGE last 24h — 2 agents, 4 turns with usage"
+    assert "$" not in header
+    assert "agent-used-only: ctx 4096/?, cost n/a, 2 turns" in null_text
+    assert "agent-cap-only: ctx ?/200000, cost n/a, 2 turns" in null_text

@@ -48,6 +48,8 @@ AIUSE_SNAPSHOT = Path.home() / ".cache/aiuse/snapshots/latest.json"
 PROJECTS = Path.home() / ".claude/projects"
 AGENT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$")
 PASEO_TURN_USAGE_MAX_BYTES = 16 * 1024 * 1024
+MAX_SQLITE_INT = (1 << 63) - 1
+MAX_COST_USD = 1e12
 PASEO_USAGE_FIELDS: tuple[tuple[str, str], ...] = (
     ("inputTokens", "input_tokens"),
     ("cachedInputTokens", "cached_input_tokens"),
@@ -235,6 +237,28 @@ def _is_finite_number(value: Any) -> bool:
         return False
 
 
+def _parse_usage_value(dst_col: str, value: Any) -> int | float | None:
+    if isinstance(value, bool):
+        return None
+    if dst_col == "total_cost_usd":
+        if isinstance(value, int):
+            if value < 0 or value > MAX_COST_USD:
+                return None
+            cost = float(value)
+        elif isinstance(value, float):
+            if not math.isfinite(value) or value < 0 or value > MAX_COST_USD:
+                return None
+            cost = value
+        else:
+            return None
+        if not math.isfinite(cost):
+            return None
+        return 0.0 if cost == 0.0 else cost
+    if isinstance(value, int) and 0 <= value <= MAX_SQLITE_INT:
+        return value
+    return None
+
+
 def _ms_to_utc_iso(ms: float) -> str | None:
     try:
         dt = datetime.fromtimestamp(ms / 1000.0, UTC)
@@ -322,9 +346,9 @@ def read_paseo_turns(since_days: int = 7, turn_dir: Path | None = None) -> list[
             has_usage = False
             if isinstance(usage, dict):
                 for src_key, dst_col in PASEO_USAGE_FIELDS:
-                    val = usage.get(src_key)
-                    if _is_finite_number(val):
-                        latest_usage[dst_col] = val
+                    parsed = _parse_usage_value(dst_col, usage.get(src_key))
+                    if parsed is not None:
+                        latest_usage[dst_col] = parsed
                         has_usage = True
                         if dst_col == "total_cost_usd":
                             cost_as_of = ended_iso
@@ -434,69 +458,71 @@ def read_insights() -> list[tuple[str, str, int, str]]:
 
 def collect() -> dict[str, Any]:
     db = connect()
-    cur = db.execute("INSERT INTO sample (collected_at, host) VALUES (?,?)",
-                     (now(), os.uname().nodename))
-    sid = cur.lastrowid
-    q = read_quota()
-    db.executemany("INSERT INTO quota (sample_id, provider, window_label, remaining_pct,"
-                   " billing_kind) VALUES (?,?,?,?,?)", [(sid, *r) for r in q])
-    f = read_files()
-    db.executemany("INSERT INTO file_size (sample_id, path, lines, bytes, limit_lines, over)"
-                   " VALUES (?,?,?,?,?,?)", [(sid, *r) for r in f])
-    cfg = read_config()
-    drifted = 0
-    rows = []
-    for key, value in cfg:
-        exp = EXPECTED.get(key)
-        d = int(exp is not None and value != exp)
-        drifted += d
-        rows.append((sid, key, value, exp, d))
-    db.executemany("INSERT INTO config_value (sample_id, key, value, expected, drifted)"
-                   " VALUES (?,?,?,?,?)", rows)
-    s = read_sessions()
-    db.executemany("""INSERT INTO session_usage
-        (session_id, day, cwd, messages, input_tokens, cache_write, cache_read,
-         output_tokens, thinking_tokens, last_seen)
-        VALUES (:session_id,:day,:cwd,:messages,:input_tokens,:cache_write,
-                :cache_read,:output_tokens,:thinking_tokens,:last_seen)
-        ON CONFLICT(session_id) DO UPDATE SET
-          messages=excluded.messages, input_tokens=excluded.input_tokens,
-          cache_write=excluded.cache_write, cache_read=excluded.cache_read,
-          output_tokens=excluded.output_tokens,
-          thinking_tokens=excluded.thinking_tokens,
-          last_seen=excluded.last_seen, day=excluded.day, cwd=excluded.cwd""", s)
-    pt = read_paseo_turns()
-    db.executemany("""INSERT INTO paseo_turn_usage
-        (agent_id, day, cwd, turns_total, turns_with_usage, model,
-         input_tokens, cached_input_tokens, output_tokens, total_cost_usd,
-         context_window_max_tokens, context_window_used_tokens, cost_as_of,
-         last_seen)
-        VALUES (:agent_id,:day,:cwd,:turns_total,:turns_with_usage,:model,
-                :input_tokens,:cached_input_tokens,:output_tokens,
-                :total_cost_usd,:context_window_max_tokens,
-                :context_window_used_tokens,:cost_as_of,:last_seen)
-        ON CONFLICT(agent_id) DO UPDATE SET
-          day=excluded.day, cwd=excluded.cwd,
-          turns_total=excluded.turns_total,
-          turns_with_usage=excluded.turns_with_usage,
-          model=excluded.model,
-          input_tokens=excluded.input_tokens,
-          cached_input_tokens=excluded.cached_input_tokens,
-          output_tokens=excluded.output_tokens,
-          total_cost_usd=excluded.total_cost_usd,
-          context_window_max_tokens=excluded.context_window_max_tokens,
-          context_window_used_tokens=excluded.context_window_used_tokens,
-          cost_as_of=excluded.cost_as_of,
-          last_seen=excluded.last_seen""", pt)
-    cj = read_cron()
-    db.executemany("INSERT INTO cron_job (sample_id, name, mode, model, schedule,"
-                   " costs_tokens) VALUES (?,?,?,?,?,?)", [(sid, *r) for r in cj])
-    ins = read_insights()
-    db.executemany("INSERT INTO insights_report (path, generated_at, bytes, seen_at)"
-                   " VALUES (?,?,?,?) ON CONFLICT(path) DO UPDATE SET"
-                   " bytes=excluded.bytes, generated_at=excluded.generated_at", ins)
-    db.commit()
-    db.close()
+    try:
+        cur = db.execute("INSERT INTO sample (collected_at, host) VALUES (?,?)",
+                         (now(), os.uname().nodename))
+        sid = cur.lastrowid
+        q = read_quota()
+        db.executemany("INSERT INTO quota (sample_id, provider, window_label, remaining_pct,"
+                       " billing_kind) VALUES (?,?,?,?,?)", [(sid, *r) for r in q])
+        f = read_files()
+        db.executemany("INSERT INTO file_size (sample_id, path, lines, bytes, limit_lines, over)"
+                       " VALUES (?,?,?,?,?,?)", [(sid, *r) for r in f])
+        cfg = read_config()
+        drifted = 0
+        rows = []
+        for key, value in cfg:
+            exp = EXPECTED.get(key)
+            d = int(exp is not None and value != exp)
+            drifted += d
+            rows.append((sid, key, value, exp, d))
+        db.executemany("INSERT INTO config_value (sample_id, key, value, expected, drifted)"
+                       " VALUES (?,?,?,?,?)", rows)
+        s = read_sessions()
+        db.executemany("""INSERT INTO session_usage
+            (session_id, day, cwd, messages, input_tokens, cache_write, cache_read,
+             output_tokens, thinking_tokens, last_seen)
+            VALUES (:session_id,:day,:cwd,:messages,:input_tokens,:cache_write,
+                    :cache_read,:output_tokens,:thinking_tokens,:last_seen)
+            ON CONFLICT(session_id) DO UPDATE SET
+              messages=excluded.messages, input_tokens=excluded.input_tokens,
+              cache_write=excluded.cache_write, cache_read=excluded.cache_read,
+              output_tokens=excluded.output_tokens,
+              thinking_tokens=excluded.thinking_tokens,
+              last_seen=excluded.last_seen, day=excluded.day, cwd=excluded.cwd""", s)
+        pt = read_paseo_turns()
+        db.executemany("""INSERT INTO paseo_turn_usage
+            (agent_id, day, cwd, turns_total, turns_with_usage, model,
+             input_tokens, cached_input_tokens, output_tokens, total_cost_usd,
+             context_window_max_tokens, context_window_used_tokens, cost_as_of,
+             last_seen)
+            VALUES (:agent_id,:day,:cwd,:turns_total,:turns_with_usage,:model,
+                    :input_tokens,:cached_input_tokens,:output_tokens,
+                    :total_cost_usd,:context_window_max_tokens,
+                    :context_window_used_tokens,:cost_as_of,:last_seen)
+            ON CONFLICT(agent_id) DO UPDATE SET
+              day=excluded.day, cwd=excluded.cwd,
+              turns_total=excluded.turns_total,
+              turns_with_usage=excluded.turns_with_usage,
+              model=excluded.model,
+              input_tokens=excluded.input_tokens,
+              cached_input_tokens=excluded.cached_input_tokens,
+              output_tokens=excluded.output_tokens,
+              total_cost_usd=excluded.total_cost_usd,
+              context_window_max_tokens=excluded.context_window_max_tokens,
+              context_window_used_tokens=excluded.context_window_used_tokens,
+              cost_as_of=excluded.cost_as_of,
+              last_seen=excluded.last_seen""", pt)
+        cj = read_cron()
+        db.executemany("INSERT INTO cron_job (sample_id, name, mode, model, schedule,"
+                       " costs_tokens) VALUES (?,?,?,?,?,?)", [(sid, *r) for r in cj])
+        ins = read_insights()
+        db.executemany("INSERT INTO insights_report (path, generated_at, bytes, seen_at)"
+                       " VALUES (?,?,?,?) ON CONFLICT(path) DO UPDATE SET"
+                       " bytes=excluded.bytes, generated_at=excluded.generated_at", ins)
+        db.commit()
+    finally:
+        db.close()
     return {"sample": sid, "quota_rows": len(q), "files": len(f),
             "config_keys": len(cfg), "drifted": drifted, "sessions": len(s),
             "paseo_agents": len(pt),
@@ -561,8 +587,18 @@ def report(hours: int = 24) -> tuple[str, bool]:
         p_turns = sum(r["turns_with_usage"] for r in paseo_rows)
         costs = [r["total_cost_usd"] for r in paseo_rows
                  if r["total_cost_usd"] is not None]
-        cost_part = (f"  latest cost ${sum(costs):.2f} ({len(costs)}/{len(paseo_rows)} agents)"
-                     if costs else "")
+        if costs:
+            try:
+                total_cost = sum(costs)
+                cost_finite = math.isfinite(total_cost)
+            except (OverflowError, TypeError):
+                total_cost = math.nan
+                cost_finite = False
+        else:
+            total_cost = None
+            cost_finite = False
+        cost_part = (f"  latest cost ${total_cost:.2f} ({len(costs)}/{len(paseo_rows)} agents)"
+                     if total_cost is not None and cost_finite else "")
         lines.append(f"🤖 PASEO TURN USAGE last {hours}h — {len(paseo_rows)} agents, "
                      f"{p_turns} turns with usage{cost_part}")
         for r in paseo_rows:
@@ -576,10 +612,10 @@ def report(hours: int = 24) -> tuple[str, bool]:
                 ctx_str = f"ctx ?/{cap}"
             else:
                 ctx_str = "ctx n/a"
-            cost_str = (f"${r['total_cost_usd']:.2f}"
-                        if r["total_cost_usd"] is not None else "cost n/a")
-            if (r["total_cost_usd"] is not None and r["cost_as_of"]
-                    and r["cost_as_of"] < since):
+            raw_cost = r["total_cost_usd"]
+            has_cost = _is_finite_number(raw_cost)
+            cost_str = f"${raw_cost:.2f}" if has_cost else "cost n/a"
+            if has_cost and r["cost_as_of"] and r["cost_as_of"] < since:
                 cost_str += f" (as of {r['cost_as_of']})"
             lines.append(f"    {r['agent_id']}: {ctx_str}, {cost_str}, "
                          f"{r['turns_with_usage']} turns")
