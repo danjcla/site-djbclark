@@ -72,6 +72,8 @@ class ParsePollIntervalTests(unittest.TestCase):
             "-1",
             "0",
             "1e500",
+            "1e308",
+            "86400.1",
             True,
             False,
             None,
@@ -86,6 +88,7 @@ class ParsePollIntervalTests(unittest.TestCase):
         self.assertEqual(wrapper._parse_poll_interval("0.25", 2.0), 0.25)
         self.assertEqual(wrapper._parse_poll_interval(1, 2.0), 1.0)
         self.assertEqual(wrapper._parse_poll_interval(0.5, 2.0), 0.5)
+        self.assertEqual(wrapper._parse_poll_interval("86400.0", 2.0), 86_400.0)
 
     def test_bad_env_does_not_crash_import(self) -> None:
         mod_name = "herdr_agent_wrapper_bad_env"

@@ -29,6 +29,9 @@ import threading
 import time
 
 
+_MAX_POLL_INTERVAL_SECONDS = 86_400.0
+
+
 def _parse_poll_interval(raw: object, default: float = 2.0) -> float:
     if isinstance(raw, bool) or not isinstance(raw, (int, float, str)):
         return default
@@ -36,7 +39,7 @@ def _parse_poll_interval(raw: object, default: float = 2.0) -> float:
         val = float(raw)
     except (TypeError, ValueError, OverflowError):
         return default
-    if not math.isfinite(val) or val <= 0:
+    if not math.isfinite(val) or val <= 0 or val > _MAX_POLL_INTERVAL_SECONDS:
         return default
     return val
 
