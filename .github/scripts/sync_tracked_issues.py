@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import errno
+import ipaddress
 import json
 import math
 import os
@@ -42,6 +43,7 @@ MAX_JSON_DEPTH = 64
 MAX_JSON_NODES = 100_000
 MAX_JSON_INT_DIGITS = 4300
 MAX_ERROR_TEXT_LEN = 1024
+MAX_ERROR_SCAN_CHARS = 65_536
 MAX_QUERY_LEN = 2048
 MAX_ISSUE_NUMBER = 10**12
 MAX_REPO_LEN = 256
@@ -58,18 +60,47 @@ _DARWIN_SYSTEM_LINKS = frozenset({"var", "tmp", "etc"})
 
 _DISALLOWED_UNICODE_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp"})
 _WHITESPACE_CONTROLS = frozenset({"\t", "\n", "\r", "\v", "\f", "\x85", "\u2028", "\u2029"})
+_URL_CUT_SEPS = (
+    " ",
+    "\t",
+    "\n",
+    "\r",
+    "\v",
+    "\f",
+    "\x85",
+    "\u2028",
+    "\u2029",
+    '"',
+    "'",
+    "<",
+    ">",
+)
 _SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
 _ANSI_ST_RE = re.compile(
     r"(?:\x1b[\]PX^_]|[\x90\x98\x9d\x9e\x9f])[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c|$)"
 )
 _ANSI_CSI_RE = re.compile(r"(?:\x1b\[|\x9b)[0-?]*[ -/]*(?:[@-~]|$)")
-_ANSI_CHARSET_RE = re.compile(r"\x1b[ -/]+[@-~]")
-_ANSI_ESC_RE = re.compile(r"\x1b[@-Z\\-_]")
-_URL_CREDS_RE = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*://)[^\s\"'<>]+@")
+_ANSI_CHARSET_RE = re.compile(r"\x1b[ -/]+(?:[0-~]|\Z)")
+_ANSI_ESC_RE = re.compile(r"\x1b[0-~]")
+_SCHEME_START_RE = re.compile(r"(?<![A-Za-z0-9+.-])([A-Za-z][A-Za-z0-9+.-]*://)")
+_URL_STOP_RE = re.compile(r"[\s\"'<>]")
+_HOST_LABEL_RE = re.compile(r"\A[A-Za-z0-9_](?:[A-Za-z0-9_-]*[A-Za-z0-9_])?\Z")
+_SECRET_QUERY_RE = re.compile(
+    r"([?&#;](?:"
+    r"access_token|refresh_token|id_token|auth_token|api_token|client_token|"
+    r"private_token|oauth_token|session_token|csrf_token|xsrf_token|"
+    r"token|api_key|apikey|x-api-key|access_key|secret_key|private_key|"
+    r"api_secret|client_secret|secret|password|passwd|pwd|auth_code|"
+    r"authorization|auth|sig|signature|credential|credentials|"
+    r"x-amz-signature|x-amz-security-token|x-amz-credential|"
+    r"x-goog-signature|x-goog-credential|aws_secret_access_key|aws_access_key_id"
+    r")=)([^&#;\s\"'<>]*)",
+    re.IGNORECASE,
+)
 _WHITESPACE_RUN_RE = re.compile(r" {2,}")
-_REPO_OWNER_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?$")
-_REPO_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
-_AUTHOR_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\[bot\])?$")
+_REPO_OWNER_RE = re.compile(r"\A[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?\Z")
+_REPO_NAME_RE = re.compile(r"\A[A-Za-z0-9._-]+\Z")
+_AUTHOR_RE = re.compile(r"\A[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\[bot\])?\Z")
 
 # Daniel's GitHub login, plus every org from `gh api user/orgs` on 2026-11-23
 # (America/New_York). The workflow's GITHUB_TOKEN cannot list those orgs as
@@ -108,7 +139,200 @@ def _check_no_surrogate(text: str, label: str) -> None:
         raise ValueError(f"{label} contains lone surrogate")
 
 
+def _split_before_qf(body: str) -> tuple[str, str]:
+    q_idx = body.find("?")
+    h_idx = body.find("#")
+    if q_idx == -1 and h_idx == -1:
+        return body, ""
+    if q_idx == -1:
+        cut = h_idx
+    elif h_idx == -1:
+        cut = q_idx
+    else:
+        cut = min(q_idx, h_idx)
+    return body[:cut], body[cut:]
+
+
+def _split_host_port(authority: str) -> tuple[str, str | None] | None:
+    if not authority:
+        return None
+    if authority.startswith("["):
+        close_idx = authority.find("]")
+        if close_idx <= 1:
+            return None
+        host = authority[1:close_idx]
+        rest = authority[close_idx + 1 :]
+        if not rest:
+            return host, None
+        if not rest.startswith(":"):
+            return None
+        return host, rest[1:]
+    if authority.count(":") > 1:
+        return None
+    if ":" in authority:
+        host, port = authority.split(":", 1)
+        return host, port
+    return authority, None
+
+
+def _is_valid_port_text(port: str) -> bool:
+    if not port or len(port) > 5 or not port.isascii() or not port.isdigit():
+        return False
+    if port.startswith("0"):
+        return False
+    return 1 <= int(port) <= 65535
+
+
+def _is_valid_hostname_text(host: str) -> bool:
+    if not host or len(host) > 253:
+        return False
+    if host.startswith(".") or host.endswith(".") or ".." in host:
+        return False
+    for label in host.split("."):
+        if not label or len(label) > 63 or not _HOST_LABEL_RE.match(label):
+            return False
+    return True
+
+
+def _is_qualified_host(host_port: str) -> bool:
+    parsed = _split_host_port(host_port)
+    if parsed is None:
+        return False
+    host, port = parsed
+    if port is not None and not _is_valid_port_text(port):
+        return False
+    if host_port.startswith("["):
+        try:
+            ipaddress.IPv6Address(host)
+        except ValueError:
+            return False
+        return True
+    if not _is_valid_hostname_text(host):
+        return False
+    return "." in host or host.lower() == "localhost"
+
+
+def _analyze_url_authority(before_qf: str) -> tuple[bool, str]:
+    if "@" not in before_qf:
+        return False, before_qf
+    slash_idx = before_qf.find("/")
+    if slash_idx == -1:
+        last_at = before_qf.rfind("@")
+        return True, "***@" + before_qf[last_at + 1 :]
+    auth_part = before_qf[:slash_idx]
+    path_part = before_qf[slash_idx:]
+    if "@" in auth_part:
+        last_at_in_auth = auth_part.rfind("@")
+        host_after_auth = auth_part[last_at_in_auth + 1 :]
+        if "@" not in path_part:
+            return True, "***@" + before_qf[last_at_in_auth + 1 :]
+        if path_part.startswith("/@") and _is_qualified_host(host_after_auth):
+            return True, "***@" + before_qf[last_at_in_auth + 1 :]
+        last_at = before_qf.rfind("@")
+        return True, "***@" + before_qf[last_at + 1 :]
+    # No '@' before the first '/': distinguish clean host[:port]/@path from
+    # non-RFC slash-containing credentials such as user:pa/ss@host/path.
+    parsed = _split_host_port(auth_part)
+    if parsed is None:
+        last_at = before_qf.rfind("@")
+        return True, "***@" + before_qf[last_at + 1 :]
+    host, port = parsed
+    is_ipv6 = auth_part.startswith("[")
+    if port is not None and not _is_valid_port_text(port):
+        last_at = before_qf.rfind("@")
+        return True, "***@" + before_qf[last_at + 1 :]
+    if is_ipv6:
+        try:
+            ipaddress.IPv6Address(host)
+        except ValueError:
+            last_at = before_qf.rfind("@")
+            return True, "***@" + before_qf[last_at + 1 :]
+        host_qualified = True
+    else:
+        if not _is_valid_hostname_text(host):
+            last_at = before_qf.rfind("@")
+            return True, "***@" + before_qf[last_at + 1 :]
+        host_qualified = "." in host or host.lower() == "localhost"
+    at_in_path = path_part.find("@")
+    next_slash = path_part.find("/", at_in_path + 1)
+    raw_after_at = (
+        path_part[at_in_path + 1 :] if next_slash == -1 else path_part[at_in_path + 1 : next_slash]
+    )
+    after_at = raw_after_at.rstrip(",;)`")
+    after_at_is_host = _is_qualified_host(after_at)
+    starts_seg_at = path_part[at_in_path - 1] == "/"
+    if not host_qualified and port is None:
+        if path_part.startswith("/@") and not after_at_is_host:
+            return False, before_qf
+        last_at = before_qf.rfind("@")
+        return True, "***@" + before_qf[last_at + 1 :]
+    if port is not None and after_at_is_host:
+        last_at = before_qf.rfind("@")
+        return True, "***@" + before_qf[last_at + 1 :]
+    if not starts_seg_at and after_at_is_host:
+        last_at = before_qf.rfind("@")
+        return True, "***@" + before_qf[last_at + 1 :]
+    return False, before_qf
+
+
+def _redact_url_creds(text: str) -> str:
+    matches = list(_SCHEME_START_RE.finditer(text))
+    if not matches:
+        return _SECRET_QUERY_RE.sub(r"\1***", text)
+    out: list[str] = []
+    pos = 0
+    in_url_query = False
+    last_idx = len(matches) - 1
+    for idx, match in enumerate(matches):
+        if match.start() > pos:
+            gap = text[pos : match.start()]
+            out.append(_SECRET_QUERY_RE.sub(r"\1***", gap))
+            in_url_query = False
+        next_start = matches[idx + 1].start() if idx < last_idx else len(text)
+        stop_match = _URL_STOP_RE.search(text, match.end(), next_start)
+        body_end = stop_match.start() if stop_match is not None else next_start
+        body = text[match.end() : body_end]
+        trailing_sep = ""
+        if idx < last_idx and body_end == next_start and body and body[-1] in (",", ";"):
+            trailing_sep = body[-1]
+            body = body[:-1]
+        before_qf, qf = _split_before_qf(body)
+        _, redacted_before = _analyze_url_authority(before_qf)
+        if in_url_query:
+            redacted_body = _SECRET_QUERY_RE.sub(r"\1***", redacted_before + qf)
+        elif qf:
+            redacted_body = redacted_before + _SECRET_QUERY_RE.sub(r"\1***", qf)
+        else:
+            redacted_body = redacted_before
+        out.append(match.group(1))
+        out.append(redacted_body)
+        if trailing_sep:
+            out.append(trailing_sep)
+        pos = body_end
+        in_url_query = (
+            idx < last_idx
+            and body_end == next_start
+            and not trailing_sep
+            and (in_url_query or bool(qf))
+        )
+    if pos < len(text):
+        out.append(_SECRET_QUERY_RE.sub(r"\1***", text[pos:]))
+    return "".join(out)
+
+
 def _sanitize_stderr_text(text: str, max_len: int = MAX_ERROR_TEXT_LEN) -> str:
+    if len(text) > MAX_ERROR_SCAN_CHARS:
+        cut = text[:MAX_ERROR_SCAN_CHARS]
+        if text[MAX_ERROR_SCAN_CHARS] not in _URL_CUT_SEPS:
+            # Avoid leaving a partial URL credential token split across the scan cap.
+            last_sep = max(cut.rfind(sep) for sep in _URL_CUT_SEPS)
+            tail = cut[last_sep + 1 :]
+            last_scheme = None
+            for match in _SCHEME_START_RE.finditer(tail):
+                last_scheme = match
+            if last_scheme is not None:
+                cut = cut[: last_sep + 1 + last_scheme.start()] + last_scheme.group(1) + "***"
+        text = cut
     cleaned = _ANSI_ST_RE.sub("", text)
     cleaned = _ANSI_CSI_RE.sub("", cleaned)
     cleaned = _ANSI_CHARSET_RE.sub("", cleaned)
@@ -122,7 +346,7 @@ def _sanitize_stderr_text(text: str, max_len: int = MAX_ERROR_TEXT_LEN) -> str:
         else:
             chars.append(ch)
     sanitized = "".join(chars)
-    sanitized = _URL_CREDS_RE.sub(r"\1***@", sanitized)
+    sanitized = _redact_url_creds(sanitized)
     sanitized = _WHITESPACE_RUN_RE.sub(" ", sanitized).strip()
     if len(sanitized) > max_len:
         return sanitized[:max_len]
@@ -207,6 +431,8 @@ def _validate_issue_number_str(value: Any, field: str = "number") -> str:
         text = _validate_clean_str(value, field, allow_empty=False, max_len=20)
         if not text.isascii() or not text.isdigit():
             raise ValueError(f"{field} must contain only ASCII digits")
+        if text.startswith("0"):
+            raise ValueError(f"{field} must not have leading zeros")
         parsed = int(text)
         if parsed < 1 or parsed > MAX_ISSUE_NUMBER:
             raise ValueError(f"{field} must be between 1 and {MAX_ISSUE_NUMBER}")
@@ -218,11 +444,25 @@ def _validate_url(value: Any, field: str = "url", *, allow_empty: bool = False) 
     url = _validate_clean_str(value, field, allow_empty=allow_empty, max_len=MAX_URL_LEN)
     if not url:
         return url
+    if any(ch.isspace() for ch in url):
+        raise ValueError(f"{field} must not contain whitespace")
     parts = urlsplit(url)
     if parts.scheme not in ("https", "http") or not parts.hostname:
         raise ValueError(f"{field} must be an http or https URL with a hostname")
-    if parts.username is not None or parts.password is not None:
+    try:
+        port = parts.port
+    except ValueError as exc:
+        raise ValueError(f"{field} has an invalid port") from exc
+    if port is not None and not (1 <= port <= 65535):
+        raise ValueError(f"{field} has an invalid port")
+    if parts.username is not None or parts.password is not None or "@" in parts.netloc:
         raise ValueError(f"{field} must not contain embedded credentials")
+    scheme_sep = url.find("://")
+    if scheme_sep != -1:
+        before_qf, _ = _split_before_qf(url[scheme_sep + 3 :])
+        has_creds, _ = _analyze_url_authority(before_qf)
+        if has_creds:
+            raise ValueError(f"{field} must not contain embedded credentials")
     return url
 
 
@@ -246,7 +486,10 @@ def _validate_search_params(query: str, page: int, per_page: int) -> tuple[str, 
 def _validate_timeout(timeout: Any) -> float:
     if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
         raise TypeError("timeout must be a positive finite number")
-    result = float(timeout)
+    try:
+        result = float(timeout)
+    except (OverflowError, ValueError, TypeError) as exc:
+        raise ValueError("timeout must be a positive finite number") from exc
     if not math.isfinite(result) or result <= 0:
         raise ValueError("timeout must be a positive finite number")
     return result
@@ -420,6 +663,8 @@ def _validate_path_arg(path: Path | str) -> tuple[Path, str]:
     if raw.endswith(os.sep) or (os.altsep is not None and raw.endswith(os.altsep)):
         raise ValueError("path must refer to a file, not a directory")
     path_obj = Path(raw)
+    if ".." in path_obj.parts:
+        raise ValueError("path must not contain '..' traversal segments")
     name = path_obj.name
     if not name or name in (".", ".."):
         raise ValueError("path must end with a regular file name")
@@ -436,10 +681,21 @@ def _open_darwin_system_dir(cur_fd: int, part: str, dir_flags: int, path_str: st
     if target not in (f"private/{part}", f"/private/{part}"):
         raise OSError(errno.ELOOP, f"refusing unexpected symlink target for {part!r}", path_str)
     private_fd = -1
+    target_fd = -1
     try:
         private_fd = os.open("private", dir_flags, dir_fd=cur_fd)
-        return os.open(part, dir_flags, dir_fd=private_fd)
+        priv_st = os.fstat(private_fd)
+        if not stat.S_ISDIR(priv_st.st_mode) or priv_st.st_uid != 0:
+            raise OSError(errno.ELOOP, "refusing untrusted 'private' directory", path_str)
+        target_fd = os.open(part, dir_flags, dir_fd=private_fd)
+        target_st = os.fstat(target_fd)
+        if not stat.S_ISDIR(target_st.st_mode) or target_st.st_uid != 0:
+            raise OSError(errno.ELOOP, f"refusing untrusted directory for {part!r}", path_str)
+        result_fd = target_fd
+        target_fd = -1
+        return result_fd
     finally:
+        _safe_close(target_fd)
         _safe_close(private_fd)
 
 
@@ -729,6 +985,11 @@ def fetch_search_page(
         )
     except subprocess.TimeoutExpired as exc:
         raise RuntimeError(f"gh api search/issues timed out (page {clean_page})") from exc
+    except (OSError, subprocess.SubprocessError) as exc:
+        detail = _sanitize_stderr_text(str(exc))
+        raise RuntimeError(
+            f"gh api search/issues failed to run (page {clean_page}): {detail}"
+        ) from exc
     if proc.returncode != 0:
         err = _sanitize_stderr_text(proc.stderr or proc.stdout or "")
         raise RuntimeError(f"gh api search/issues failed (page {clean_page}): {err}")

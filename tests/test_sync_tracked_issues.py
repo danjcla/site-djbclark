@@ -775,6 +775,15 @@ def test_darwin_system_link_guard(monkeypatch):
 
     monkeypatch.setattr(os, "open", fake_open)
     monkeypatch.setattr(os, "close", lambda fd: closed.append(fd))
+    orig_fstat = os.fstat
+    fstats = {}
+
+    def fake_fstat(fd):
+        if fd in {entry[2] for entry in opened}:
+            return fstats.get(fd, make_stat(stat.S_IFDIR | 0o755, 0))
+        return orig_fstat(fd)
+
+    monkeypatch.setattr(os, "fstat", fake_fstat)
 
     fd, name = sti._open_parent_dir_fd(pathlib.Path("/var/folders/file.json"))
     assert name == "file.json"
@@ -782,6 +791,22 @@ def test_darwin_system_link_guard(monkeypatch):
     assert opened[2][1] == opened[1][2]
     assert fd == opened[-1][2]
     assert opened[1][2] in closed
+
+    # Non-root or non-directory private/target fd is rejected and closed.
+    for bad_idx, bad_stat in (
+        (1, make_stat(stat.S_IFDIR | 0o755, 501)),
+        (1, make_stat(stat.S_IFREG | 0o644, 0)),
+        (2, make_stat(stat.S_IFDIR | 0o755, 501)),
+        (2, make_stat(stat.S_IFREG | 0o644, 0)),
+    ):
+        opened.clear()
+        closed.clear()
+        fstats.clear()
+        fstats[100 + bad_idx] = bad_stat
+        with pytest.raises(OSError) as exc:
+            sti._open_parent_dir_fd(pathlib.Path("/var/file.json"))
+        assert exc.value.errno == errno.ELOOP
+        assert (100 + bad_idx) in closed
 
     # Non-root-owned /var symlink is rejected.
     monkeypatch.setattr(os, "lstat", lambda part, dir_fd=None: make_stat(stat.S_IFLNK | 0o777, 501))
@@ -1002,3 +1027,214 @@ def test_main_returns_130_on_keyboard_interrupt(monkeypatch):
 
     monkeypatch.setattr(sti, "cmd_search_qualifiers", raise_interrupt)
     assert sti.main(["search-qualifiers"]) == 130
+
+
+def test_sanitize_stderr_linear_time_and_scan_cap():
+    import time
+
+    for payload in (
+        "a" * 50_000,
+        "a" * 65_536,
+        "a" * 100_000,
+        "\x1b" + " " * 50_000,
+        "\x1b" + " " * 65_536,
+    ):
+        start = time.perf_counter()
+        result = sti._sanitize_stderr_text(payload)
+        elapsed = time.perf_counter() - start
+        assert elapsed < 0.1, f"sanitization too slow: {elapsed:.4f}s"
+        assert len(result) <= sti.MAX_ERROR_TEXT_LEN
+
+    # Mid-token URL credentials crossing MAX_ERROR_SCAN_CHARS must not leak.
+    long_secret_url = "prefix https://alice:supersecret" + ("x" * 70_000) + "@evil.example/p"
+    redacted = sti._sanitize_stderr_text(long_secret_url, max_len=100_000)
+    assert redacted == "prefix https://***"
+    assert "supersecret" not in redacted
+    assert "alice" not in redacted
+
+    # Second URL crossing scan cap leaves first complete URL redacted independently.
+    two_urls = (
+        "ok https://u1:s1@a.example/x,https://u2:supersecret"
+        + ("y" * 70_000)
+        + "@b.example/y"
+    )
+    redacted_two = sti._sanitize_stderr_text(two_urls, max_len=100_000)
+    assert "https://***@a.example/x," in redacted_two
+    assert "https://***" in redacted_two
+    assert "s1" not in redacted_two
+    assert "supersecret" not in redacted_two
+
+
+def test_sanitize_stderr_structured_url_and_query_redaction():
+    # Clean @user paths and query emails are preserved intact.
+    preserved = (
+        "https://github.com/@djbclark/repo",
+        "https://example.com:8443/@alice/pkg",
+        "https://[::1]:8080/@alice/repo",
+        "https://intranet:8080/@alice/repo",
+        "https://github.com/npm/@scope/pkg",
+        "https://example.com/p?email=a@b.com",
+    )
+    for url in preserved:
+        assert sti._sanitize_stderr_text(url) == url
+
+    # Comma/semicolon-adjacent URLs, nested URLs, underscore hosts, backticks,
+    # and RFC/non-RFC slash passwords are redacted independently.
+    cases = (
+        (
+            "https://u:p@a.test/x,https://u:p@b.test/y",
+            "https://***@a.test/x,https://***@b.test/y",
+        ),
+        (
+            "https://a.test/x,https://u:p@b.test/y",
+            "https://a.test/x,https://***@b.test/y",
+        ),
+        (
+            "https://a.test/x;https://u:p@b.test/y",
+            "https://a.test/x;https://***@b.test/y",
+        ),
+        (
+            "https://example.com/proxy/https://u:p/w@evil.com/x",
+            "https://example.com/proxy/https://***@evil.com/x",
+        ),
+        (
+            "foo_https://user:pass@example.com/x",
+            "foo_https://***@example.com/x",
+        ),
+        (
+            "https://user:p`s@example.com/x",
+            "https://***@example.com/x",
+        ),
+        (
+            "https://user:pa/ss@my_host.internal/x",
+            "https://***@my_host.internal/x",
+        ),
+        (
+            "https://user:p@s/w@evil.com/x",
+            "https://***@evil.com/x",
+        ),
+        (
+            "https://alice.smith:1234/@evil.com/path",
+            "https://***@evil.com/path",
+        ),
+        (
+            "https://alice:1234/@evil.com/path",
+            "https://***@evil.com/path",
+        ),
+        (
+            "https://user:080/@evil.com/path",
+            "https://***@evil.com/path",
+        ),
+        (
+            "https://alice/secret@evil.com/path",
+            "https://***@evil.com/path",
+        ),
+        (
+            "https://alice.smith/secret@evil.com/path",
+            "https://***@evil.com/path",
+        ),
+        (
+            "https://u:p@evil.com/@alice/pkg",
+            "https://***@evil.com/@alice/pkg",
+        ),
+        (
+            "https://example.com/x?token=SECRET",
+            "https://example.com/x?token=***",
+        ),
+        (
+            "https://example.com/x?a=1&access_token=SECRET&b=2",
+            "https://example.com/x?a=1&access_token=***&b=2",
+        ),
+        (
+            "https://example.com/x?api_key=SECRET#frag",
+            "https://example.com/x?api_key=***#frag",
+        ),
+        (
+            "https://example.com/x?TOKEN=SECRET&email=a@b.com",
+            "https://example.com/x?TOKEN=***&email=a@b.com",
+        ),
+        (
+            "https://a.test/x?token=SECRET,https://b.test/y",
+            "https://a.test/x?token=***,https://b.test/y",
+        ),
+        (
+            "https://example.com/cb?url=https://clean.example/p&access_token=SECRET",
+            "https://example.com/cb?url=https://clean.example/p&access_token=***",
+        ),
+        (
+            "GET /repos/a/b?token=SECRET",
+            "GET /repos/a/b?token=***",
+        ),
+        (
+            "\x1b7ok\x1b8\x1b !b\x1b/def",
+            "okef",
+        ),
+    )
+    for raw, expected in cases:
+        assert sti._sanitize_stderr_text(raw) == expected
+
+
+def test_validation_edge_cases_and_subprocess_errors(monkeypatch):
+    import pytest
+
+    # Huge integer timeout raises ValueError rather than OverflowError.
+    with pytest.raises(ValueError):
+        sti._validate_timeout(10**400)
+
+    # Regex anchors reject trailing newlines directly.
+    assert sti._REPO_OWNER_RE.match("acme\n") is None
+    assert sti._REPO_NAME_RE.match("foo\n") is None
+    assert sti._AUTHOR_RE.match("alice\n") is None
+
+    # URL validator rejects internal whitespace, invalid ports, and slash creds.
+    for bad_url in (
+        "https://github.com /a",
+        "https://example.com/a b",
+        "https://example.com:99999/path",
+        "https://example.com:0/path",
+        "https://user:pa/ss@example.com/x",
+        "https://alice.smith:1234/@evil.com/path",
+        "https://alice/secret@evil.com/path",
+    ):
+        with pytest.raises(ValueError):
+            sti._validate_url(bad_url)
+
+    for good_url in (
+        "https://github.com/@djbclark/repo",
+        "https://example.com:8443/@alice/pkg",
+        "https://example.com/p?email=a@b.com",
+    ):
+        assert sti._validate_url(good_url) == good_url
+
+    # Path validator rejects '..' traversal segments.
+    for bad_path in (pathlib.Path("a/../b.json"), pathlib.Path("/var/../etc/passwd")):
+        with pytest.raises(ValueError):
+            sti._validate_path_arg(bad_path)
+    assert sti._validate_path_arg(pathlib.Path("a..b.json"))[1] == "a..b.json"
+
+    # Issue number strings reject leading zeros.
+    for bad_num in ("001", "01", "00", "0123"):
+        with pytest.raises(ValueError):
+            sti._validate_issue_number_str(bad_num)
+    assert sti._validate_issue_number_str("10") == "10"
+
+    # fetch_search_page normalizes OSError and SubprocessError with sanitization.
+    def missing_gh(cmd, **kwargs):
+        raise FileNotFoundError("no gh at https://u:secret@example.com/gh")
+
+    monkeypatch.setattr(subprocess, "run", missing_gh)
+    with pytest.raises(RuntimeError) as exc_info:
+        sti.fetch_search_page("is:issue", 1, 10)
+    assert "failed to run" in str(exc_info.value)
+    assert "secret" not in str(exc_info.value)
+    assert "https://***@example.com/gh" in str(exc_info.value)
+
+    def subproc_err(cmd, **kwargs):
+        raise subprocess.SubprocessError("boom https://example.com/?token=SECRET")
+
+    monkeypatch.setattr(subprocess, "run", subproc_err)
+    with pytest.raises(RuntimeError) as exc_info:
+        sti.fetch_search_page("is:issue", 1, 10)
+    assert "failed to run" in str(exc_info.value)
+    assert "SECRET" not in str(exc_info.value)
+    assert "https://example.com/?token=***" in str(exc_info.value)
