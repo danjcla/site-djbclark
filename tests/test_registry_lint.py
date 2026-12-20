@@ -551,7 +551,7 @@ class RegistryLintHardeningTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp_str:
             tmp = Path(tmp_str)
             target = self._write(tmp, "ports.yml", "hosts: {}\n")
-            with patch("registry_lint.yaml.safe_load", side_effect=RecursionError("deep")), \
+            with patch("registry_lint.yaml.load", side_effect=RecursionError("deep")), \
                  self.assertRaisesRegex(ValueError, "YAML nesting too deep"):
                 registry_lint._load_yaml_data(target)
 
@@ -940,6 +940,135 @@ class RegistryLintHardeningTest(unittest.TestCase):
 
         with patch("registry_lint.lint_ports", side_effect=KeyboardInterrupt):
             self.assertEqual(registry_lint.main([]), 130)
+
+    def test_load_yaml_data_rejects_duplicate_and_unhashable_keys(self):
+        bad_docs = [
+            (
+                textwrap.dedent(
+                    """\
+                    hosts:
+                      mac:
+                        ports:
+                          - {port: 8080, owner: a, service: s1, status: active}
+                          - {port: 8080, owner: b, service: s2, status: active}
+                      mac:
+                        ports: []
+                    """
+                ),
+                "duplicate key 'mac'",
+            ),
+            (
+                "a: &a {x: 1}\nb: &b {y: 2}\nc:\n  <<: *a\n  <<: *b\n",
+                "duplicate merge key '<<'",
+            ),
+            (
+                "x: &x {k: 1}\ny: &y {m: 2}\nwrap:\n  <<: &a\n    <<: *x\n    <<: *y\n",
+                "duplicate merge key '<<'",
+            ),
+            (
+                "a: &a {k: 1}\nb: &b {k: 2}\nc:\n  <<: [*a, *b]\n",
+                "duplicate key 'k'",
+            ),
+            (
+                "1: int-key\ntrue: bool-key\n",
+                "duplicate key",
+            ),
+            (
+                "[a, b]: 1\n",
+                "unhashable key",
+            ),
+            (
+                "{a: 1}: 2\n",
+                "unhashable key",
+            ),
+        ]
+        for yml, expected in bad_docs:
+            with tempfile.TemporaryDirectory() as tmp_str:
+                tmp = Path(tmp_str)
+                target = self._write(tmp, "ports.yml", yml)
+                with self.assertRaisesRegex(yaml.constructor.ConstructorError, expected):
+                    registry_lint._load_yaml_data(target)
+
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            self._write(tmp, "registry/ports.yml", bad_docs[0][0])
+            with patch("registry_lint.REPO", tmp), \
+                 self.assertRaises(yaml.constructor.ConstructorError):
+                registry_lint.lint_ports([])
+
+    def test_lint_ports_rejects_non_str_and_blank_service(self):
+        yml = textwrap.dedent(
+            """\
+            hosts:
+              mac:
+                ports:
+                  - {port: 8080, owner: site, service: [bad], status: active}
+                  - {port: 8081, owner: site, service: 123, status: active}
+                  - {port: 8082, owner: site, service: null, status: active}
+                  - {port: 8083, owner: site, service: "", status: active}
+                  - {port: 8084, owner: site, service: "   ", status: active}
+                  - {port: 8085, owner: site, service: valid-svc, status: active}
+            """
+        )
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            self._write(tmp, "registry/ports.yml", yml)
+            with patch("registry_lint.REPO", tmp):
+                findings: list[str] = []
+                registry_lint.lint_ports(findings)
+        self.assertEqual(len(findings), 5, findings)
+        self.assertTrue(any("port 8080 invalid service ['bad']" in f for f in findings), findings)
+        self.assertTrue(any("port 8081 invalid service 123" in f for f in findings), findings)
+        self.assertTrue(any("port 8082 invalid service None" in f for f in findings), findings)
+        self.assertTrue(any("port 8083 invalid service ''" in f for f in findings), findings)
+        self.assertTrue(any("port 8084 invalid service '   '" in f for f in findings), findings)
+
+    def test_reconcile_sanitizes_cmdlines_service_host_and_git_refs(self):
+        bad_host = "mac\x1b[31m\nHOST"
+        yml = (
+            "hosts:\n"
+            '  "mac\\x1b[31m\\nHOST":\n'
+            "    ports:\n"
+            '      - {port: 9090, owner: site, service: "svc\\x1b[31m\\nFAKE", status: active}\n'
+        )
+
+        def fake_git(cmd, **_kwargs):
+            if "HEAD" in cmd:
+                return MagicMock(stdout="head\x1b[31m\nREF1\n")
+            return MagicMock(stdout="orig\x1b[32m\rREF2\n")
+
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            self._write(tmp, "registry/ports.yml", yml)
+            buf = io.StringIO()
+            with patch("registry_lint.REPO", tmp), \
+                 patch("registry_lint.sys.platform", "darwin"), \
+                 patch("registry_lint.shutil.which", return_value="/usr/sbin/lsof"), \
+                 patch("registry_lint.live_listen_ports", return_value={8080: [("42", "cmd")]}), \
+                 patch("registry_lint.pid_cmdline", return_value="evil\x1b[31m\nFAKECMD"), \
+                 patch("registry_lint.subprocess.run", side_effect=fake_git), \
+                 contextlib.redirect_stdout(buf):
+                rc = registry_lint.reconcile(bad_host)
+            self.assertEqual(rc, 0)
+            out = buf.getvalue()
+            self.assertNotIn("\x1b", out)
+            self.assertNotIn("\r", out)
+            self.assertIn("mac[31m HOST", out)
+            self.assertIn("head[31m REF1", out)
+            self.assertIn("orig[32m REF2", out)
+            self.assertIn("    - 8080 (evil[31m FAKECMD)\n", out)
+            self.assertIn("    - 9090 (svc[31m FAKE)\n", out)
+
+            buf = io.StringIO()
+            with patch("registry_lint.REPO", tmp), \
+                 patch("registry_lint.sys.platform", "darwin"), \
+                 patch("registry_lint.shutil.which", return_value="/usr/sbin/lsof"), \
+                 contextlib.redirect_stdout(buf):
+                rc = registry_lint.reconcile("nope\x1b[33m\nMISS")
+            self.assertEqual(rc, 0)
+            missing_out = buf.getvalue()
+            self.assertNotIn("\x1b", missing_out)
+            self.assertIn("no host 'nope[33m MISS' in registry/ports.yml\n", missing_out)
 
 
 if __name__ == '__main__':

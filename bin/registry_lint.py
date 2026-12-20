@@ -36,6 +36,7 @@ import subprocess
 import sys
 import tomllib
 from collections import defaultdict
+from collections.abc import Hashable
 from pathlib import Path
 
 import yaml
@@ -132,10 +133,66 @@ def _read_regular_text(path: Path, *, max_bytes: int | None = None) -> str:
     return b"".join(chunks).decode("utf-8", errors="strict")
 
 
+class _StrictSafeLoader(yaml.SafeLoader):
+    """SafeLoader subclass that rejects duplicate keys, duplicate merge keys,
+    and unhashable keys in YAML mappings."""
+
+    def flatten_mapping(self, node: yaml.MappingNode) -> None:
+        if (
+            not getattr(node, "_flattened", False)
+            and sum(1 for k, _v in node.value if k.tag == "tag:yaml.org,2002:merge") > 1
+        ):
+            raise yaml.constructor.ConstructorError(
+                "while constructing a mapping",
+                node.start_mark,
+                "found duplicate merge key '<<'",
+                node.start_mark,
+            )
+        super().flatten_mapping(node)
+
+    def construct_mapping(self, node: yaml.MappingNode, deep: bool = False) -> dict:
+        if not isinstance(node, yaml.MappingNode):
+            raise yaml.constructor.ConstructorError(
+                None,
+                None,
+                f"expected a mapping node, but found {node.id}",
+                node.start_mark,
+            )
+        self.flatten_mapping(node)
+        mapping: dict = {}
+        for key_node, value_node in node.value:
+            key = self.construct_object(key_node, deep=deep)
+            if not isinstance(key, Hashable):
+                raise yaml.constructor.ConstructorError(
+                    "while constructing a mapping",
+                    node.start_mark,
+                    "found unhashable key",
+                    key_node.start_mark,
+                )
+            try:
+                is_dup = key in mapping
+            except TypeError as exc:
+                raise yaml.constructor.ConstructorError(
+                    "while constructing a mapping",
+                    node.start_mark,
+                    "found unhashable key",
+                    key_node.start_mark,
+                ) from exc
+            if is_dup:
+                raise yaml.constructor.ConstructorError(
+                    "while constructing a mapping",
+                    node.start_mark,
+                    f"found duplicate key {key!r}",
+                    key_node.start_mark,
+                )
+            mapping[key] = self.construct_object(value_node, deep=deep)
+        return mapping
+
+
 def _load_yaml_data(path: Path) -> object:
     text = _read_regular_text(path)
     try:
-        return yaml.safe_load(text)
+        return yaml.load(text, Loader=_StrictSafeLoader)
     except RecursionError as exc:
         raise ValueError("YAML nesting too deep") from exc
 
@@ -186,6 +243,9 @@ def lint_ports(findings: list[str]) -> None:
             owner = entry["owner"]
             if not isinstance(owner, str):
                 findings.append(f"{host}: port {port} invalid owner {owner!r}")
+            service = entry["service"]
+            if not isinstance(service, str) or not service.strip():
+                findings.append(f"{host}: port {port} invalid service {service!r}")
             bind = entry.get("bind", "*")
             if "bind" in entry and not isinstance(bind, str):
                 findings.append(f"{host}: port {port} invalid bind {bind!r}")
@@ -619,14 +679,14 @@ def reconcile(host: str = "mac") -> int:
         return 0
     hosts = data.get("hosts")
     if not isinstance(hosts, dict):
-        print(f"registry-reconcile: no host {host!r} in registry/ports.yml")
+        print(f"registry-reconcile: no host {_sanitize_line(host)!r} in registry/ports.yml")
         return 0
     hostdata = hosts.get(host)
     if hostdata is None:
-        print(f"registry-reconcile: no host {host!r} in registry/ports.yml")
+        print(f"registry-reconcile: no host {_sanitize_line(host)!r} in registry/ports.yml")
         return 0
     if not isinstance(hostdata, dict):
-        print(f"registry-reconcile: host {host!r} entry in registry/ports.yml must be a mapping")
+        print(f"registry-reconcile: host {_sanitize_line(host)!r} entry in registry/ports.yml must be a mapping")
         return 0
 
     raw_ports = hostdata.get("ports")
@@ -678,8 +738,8 @@ def reconcile(host: str = "mac") -> int:
         ).stdout.strip()
         if head and origin_master and head != origin_master:
             print(
-                f"registry-reconcile: NOTE this checkout ({head}) differs from "
-                f"origin/master ({origin_master}) -- undeclared-live findings below "
+                f"registry-reconcile: NOTE this checkout ({_sanitize_line(head)}) differs from "
+                f"origin/master ({_sanitize_line(origin_master)}) -- undeclared-live findings below "
                 f"may reflect release/branch lag rather than real drift"
             )
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError):
@@ -692,15 +752,16 @@ def reconcile(host: str = "mac") -> int:
         cmdlines = [pid_cmdline(pid) or cmd for pid, cmd in holders]
         if any(pat in cmdline for pat in ephemeral_patterns for cmdline in cmdlines):
             continue
-        who = ", ".join(sorted(set(cmdlines))) or "?"
+        sanitized_cmdlines = [s for s in (_sanitize_line(c) for c in cmdlines) if s]
+        who = ", ".join(sorted(set(sanitized_cmdlines))) or "?"
         undeclared.append(f"{port} ({who})")
 
     stale: list[str] = []
     for port, entry in sorted(declared.items()):
         if entry.get("status") == "active" and port not in live:
-            stale.append(f"{port} ({entry.get('service', '?')})")
+            stale.append(f"{port} ({_sanitize_line(entry.get('service', '?'))})")
 
-    print(f"registry-reconcile: host={host!r} declared={len(declared)} live={len(live)}")
+    print(f"registry-reconcile: host={_sanitize_line(host)!r} declared={len(declared)} live={len(live)}")
     if undeclared:
         print("  live but undeclared (possible new/unregistered listener):")
         for line in undeclared:
