@@ -32,6 +32,7 @@ from herdr_lifecycle import HerdrLifecycleReporter
 
 _MAX_SESSION_BYTES = 1024 * 1024
 _MAX_MESSAGE_CHARS = 500
+_MAX_POLL_INTERVAL_SECONDS = 86_400.0
 
 
 def _validate_poll_interval(value: Any) -> float:
@@ -43,6 +44,10 @@ def _validate_poll_interval(value: Any) -> float:
         raise ValueError(f"poll interval must be a positive finite number, got {value!r}") from exc
     if not math.isfinite(interval) or interval <= 0:
         raise ValueError(f"poll interval must be a positive finite number, got {value!r}")
+    if interval > _MAX_POLL_INTERVAL_SECONDS:
+        raise ValueError(
+            f"poll interval must be <= {_MAX_POLL_INTERVAL_SECONDS} seconds, got {value!r}"
+        )
     return interval
 
 

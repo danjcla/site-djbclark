@@ -256,12 +256,42 @@ class RunTests(unittest.TestCase):
         self._tmp.cleanup()
 
     def test_invalid_poll_interval_raises_without_release(self) -> None:
-        bad_values = [True, False, 0, 0.0, -1, -0.5, float("nan"), float("inf"), float("-inf"), "2", None]
+        bad_values = [
+            True,
+            False,
+            0,
+            0.0,
+            -1,
+            -0.5,
+            float("nan"),
+            float("inf"),
+            float("-inf"),
+            "2",
+            None,
+            86_400.1,
+            1e308,
+        ]
         for bad in bad_values:
             with self.subTest(bad=bad):
                 with self.assertRaises(ValueError):
+                    supervisor_mod._validate_poll_interval(bad)
+                with self.assertRaises(ValueError):
                     self.sup.run(bad)
         self.assertEqual(self.reporter.released, 0)
+
+    def test_max_poll_interval_accepted(self) -> None:
+        max_poll = supervisor_mod._MAX_POLL_INTERVAL_SECONDS
+        self.assertEqual(max_poll, 86_400.0)
+        self.assertEqual(supervisor_mod._validate_poll_interval(max_poll), 86_400.0)
+
+        def stop_on_sleep(interval: float) -> None:
+            self.assertEqual(interval, 86_400.0)
+            self.sup.stop()
+
+        with mock.patch.object(supervisor_mod.time, "sleep", side_effect=stop_on_sleep) as mock_sleep:
+            self.sup.run(86_400.0)
+        mock_sleep.assert_called_once_with(86_400.0)
+        self.assertEqual(self.reporter.released, 1)
 
     def test_state_deduplication_and_positive_mode(self) -> None:
         base_ns = 1_700_000_000_000_000_000
@@ -386,7 +416,7 @@ class RunTests(unittest.TestCase):
 
 class MainTests(unittest.TestCase):
     def test_invalid_poll_exits_2(self) -> None:
-        for raw_poll in ("0", "-1", "nan", "inf", "-inf"):
+        for raw_poll in ("0", "-1", "nan", "inf", "-inf", "86400.1", "1e308"):
             with self.subTest(raw_poll=raw_poll):
                 stderr = io.StringIO()
                 with redirect_stderr(stderr):
