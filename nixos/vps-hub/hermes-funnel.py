@@ -6,14 +6,17 @@ import http.client
 import json
 import os
 import re
+import stat
 import subprocess
 import sys
 from copy import deepcopy
+from pathlib import Path
 
 
 PORT = "8443"
 PATH = "/hermes-mcp"
 BACKEND = "http://127.0.0.1:18791"
+MIGRATION = Path("/var/lib/hermes-migration")
 
 
 def tailscale_json(cli, *args):
@@ -117,7 +120,29 @@ def check_held(config, hostname):
     verify_serve_routes(config, hostname)
 
 
+def require_cutover_permits():
+    for name in ("staging.ready", "cutover.ready", "funnel.ready"):
+        try:
+            permit = (MIGRATION / name).lstat()
+        except FileNotFoundError:
+            raise ValueError(
+                f"{name} is required before reconciling the Hermes route"
+            ) from None
+        if (
+            not stat.S_ISREG(permit.st_mode)
+            or permit.st_uid != 0
+            or permit.st_mode & 0o022
+        ):
+            raise ValueError(
+                f"{name} must be a root-owned regular file without group/other writes"
+            )
+    for name in ("gateway.hold", "xai-refresher.hold"):
+        if os.path.lexists(MIGRATION / name):
+            raise ValueError(f"clear {name} before reconciling the Hermes route")
+
+
 def reconcile(cli):
+    require_cutover_permits()
     hostname, before = host_config(cli)
     address = f"{hostname}:{PORT}"
     healthy = state(before, address)
@@ -126,6 +151,7 @@ def reconcile(cli):
     if healthy:
         print("Hermes Funnel route verified")
         return
+    require_cutover_permits()
     subprocess.run(
         [
             cli,
@@ -149,7 +175,7 @@ def reconcile(cli):
 
 def remove_route(cli):
     for name in ("cutover.ready", "funnel.ready"):
-        if os.path.lexists(f"/var/lib/hermes-migration/{name}"):
+        if os.path.lexists(MIGRATION / name):
             raise ValueError(f"clear {name} before removing the Hermes route")
     for unit in ("hermes-funnel.timer", "hermes-funnel.service"):
         observed = subprocess.check_output(
