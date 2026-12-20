@@ -3,6 +3,9 @@
 
 from __future__ import annotations
 
+import argparse
+import contextlib
+import io
 import json
 import random
 import signal
@@ -11,6 +14,7 @@ import string
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -832,14 +836,26 @@ class TestCooperativeDeadline(SearchTestCase):
     def test_quiet_hours_precedence_with_deadline(self) -> None:
         self.add("quiet one")
         self.add("quiet two")
-        # Quiet hours short-circuit before deadline even when budget is 0.
-        r1 = self.index.build(
-            check_quiet_hours=True, quiet_hours_start=0, quiet_hours_end=24,
-            deadline=0.0, clock=lambda: 100.0,
-        )
+        # Quiet hours short-circuit before deadline even when budget is 0,
+        # skipping pending() when the deadline has already expired.
+        with mock.patch.object(self.index, "pending", wraps=self.index.pending) as pending_spy:
+            r1 = self.index.build(
+                check_quiet_hours=True, quiet_hours_start=0, quiet_hours_end=24,
+                deadline=0.0, clock=lambda: 100.0,
+            )
         self.assertEqual(r1["indexed"], 0)
         self.assertEqual(r1["skipped"], "quiet_hours")
-        self.assertEqual(r1["remaining"], 2)
+        self.assertIsNone(r1["remaining"])
+        self.assertEqual(pending_spy.call_count, 0)
+
+        # Quiet hours with remaining budget still reports pending().
+        r_unexpired = self.index.build(
+            check_quiet_hours=True, quiet_hours_start=0, quiet_hours_end=24,
+            deadline=100.0, clock=lambda: 0.0,
+        )
+        self.assertEqual(r_unexpired["indexed"], 0)
+        self.assertEqual(r_unexpired["skipped"], "quiet_hours")
+        self.assertEqual(r_unexpired["remaining"], 2)
 
         # Quiet hours starting after commit #1 while budget remains stops as quiet_hours.
         with mock.patch.object(search, "in_quiet_hours", side_effect=[False, True]):
@@ -851,6 +867,47 @@ class TestCooperativeDeadline(SearchTestCase):
         self.assertEqual(r2["indexed"], 1)
         self.assertEqual(r2["stopped"], "quiet_hours")
         self.assertEqual(r2["remaining"], 1)
+
+    def test_quiet_hours_entry_and_stop_skip_pending_when_deadline_expired(self) -> None:
+        self.add("qh expired 1")
+        self.add("qh expired 2")
+        with (
+            mock.patch.object(self.index, "_pending_batch", wraps=self.index._pending_batch) as batch_spy,
+            mock.patch.object(self.index, "pending", wraps=self.index.pending) as pending_spy,
+        ):
+            r_entry = self.index.build(
+                check_quiet_hours=True, quiet_hours_start=0, quiet_hours_end=24,
+                deadline=5.0, clock=lambda: 5.0,
+            )
+        self.assertEqual(
+            r_entry,
+            {"indexed": 0, "cas_missing": 0, "remaining": None, "skipped": "quiet_hours"},
+        )
+        self.assertEqual(batch_spy.call_count, 0)
+        self.assertEqual(pending_spy.call_count, 0)
+
+        now = [0.0]
+        orig_put = self.index._put_text
+
+        def ticking_put(event_id: str, body: str) -> None:
+            orig_put(event_id, body)
+            now[0] = 1.0
+
+        with (
+            mock.patch.object(self.index, "_put_text", side_effect=ticking_put),
+            mock.patch.object(search, "in_quiet_hours", side_effect=[False, True]),
+            mock.patch.object(self.index, "pending", wraps=self.index.pending) as pending_spy,
+        ):
+            r_stop = self.index.build(
+                progress=1, pace_ms=0,
+                check_quiet_hours=True,
+                deadline=1.0, clock=lambda: now[0],
+            )
+        self.assertEqual(
+            r_stop,
+            {"indexed": 1, "cas_missing": 0, "remaining": None, "stopped": "quiet_hours"},
+        )
+        self.assertEqual(pending_spy.call_count, 0)
 
     def test_stop_check_commits_partial_and_skips_next_cas(self) -> None:
         for i in range(6):
@@ -978,20 +1035,230 @@ class TestCooperativeDeadline(SearchTestCase):
 
     def test_invalid_time_budget_seconds_fails_closed(self) -> None:
         root = Path(self._tmp.name)
-        for idx, raw_val in enumerate(("-1", "nan", "inf", "-inf")):
+        bad_cases = [
+            ["--time-budget-seconds=-1"],
+            ["--time-budget-seconds", "-1"],
+            ["--time-budget-seconds=nan"],
+            ["--time-budget-seconds=inf"],
+            ["--time-budget-seconds=-inf"],
+        ]
+        for idx, budget_args in enumerate(bad_cases):
             db_path = root / f"bad-{idx}.sqlite3"
             cas_path = root / f"bad-cas-{idx}"
             proc = subprocess.run(
                 [
                     sys.executable, "-I", str(Path(search.__file__).resolve()),
                     "--db", str(db_path), "--cas", str(cas_path),
-                    "index", f"--time-budget-seconds={raw_val}",
+                    "index", *budget_args,
                 ],
                 capture_output=True, text=True, timeout=30, check=False,
             )
-            self.assertEqual(proc.returncode, 2, f"expected rc=2 for {raw_val!r}: {proc.stderr}")
+            self.assertEqual(proc.returncode, 2, f"expected rc=2 for {budget_args!r}: {proc.stderr}")
             self.assertIn("--time-budget-seconds", proc.stderr)
-            self.assertFalse(db_path.exists(), f"DB must not be created for {raw_val!r}")
+            self.assertFalse(db_path.exists(), f"DB must not be created for {budget_args!r}")
+
+        # Negative zero (-0.0) is accepted as 0 and exits 0 before querying.
+        for idx, budget_args in enumerate((["--time-budget-seconds=-0.0"], ["--time-budget-seconds", "-0.0"])):
+            db_path = root / f"negzero-{idx}.sqlite3"
+            cas_path = root / f"negzero-cas-{idx}"
+            proc = subprocess.run(
+                [
+                    sys.executable, "-I", str(Path(search.__file__).resolve()),
+                    "--db", str(db_path), "--cas", str(cas_path),
+                    "index", "--no-quiet-hours", *budget_args,
+                ],
+                capture_output=True, text=True, timeout=30, check=False,
+            )
+            self.assertEqual(proc.returncode, 0, f"expected rc=0 for {budget_args!r}: {proc.stderr}")
+            self.assertEqual(
+                self._parse_closing_json(proc.stdout),
+                {"indexed": 0, "cas_missing": 0, "remaining": None, "skipped": "deadline"},
+            )
+
+    def test_pre_batch_sigterm_skips_quiet_hours_and_exits_143(self) -> None:
+        self.add("pre-batch sigterm event")
+        with (
+            mock.patch.object(self.index, "_pending_batch", wraps=self.index._pending_batch) as batch_spy,
+            mock.patch.object(self.index, "pending", wraps=self.index.pending) as pending_spy,
+        ):
+            r_plain = self.index.build(stop_check=lambda: True)
+        self.assertEqual(
+            r_plain,
+            {"indexed": 0, "cas_missing": 0, "remaining": None, "skipped": "sigterm"},
+        )
+        self.assertEqual(batch_spy.call_count, 0)
+        self.assertEqual(pending_spy.call_count, 0)
+
+        with (
+            mock.patch.object(search, "in_quiet_hours", return_value=True) as qh_spy,
+            mock.patch.object(self.index, "_pending_batch", wraps=self.index._pending_batch) as batch_spy,
+            mock.patch.object(self.index, "pending", wraps=self.index.pending) as pending_spy,
+        ):
+            r_qh = self.index.build(
+                check_quiet_hours=True,
+                quiet_hours_start=0,
+                quiet_hours_end=24,
+                stop_check=lambda: True,
+            )
+        self.assertEqual(
+            r_qh,
+            {"indexed": 0, "cas_missing": 0, "remaining": None, "skipped": "sigterm"},
+        )
+        self.assertEqual(qh_spy.call_count, 0)
+        self.assertEqual(batch_spy.call_count, 0)
+        self.assertEqual(pending_spy.call_count, 0)
+
+        # Verify _run() returns 143 and restores the handler when SIGTERM fires pre-batch.
+        args = argparse.Namespace(
+            command="index",
+            limit=None,
+            commit_every=10,
+            fetch_batch=10,
+            pace_ms=0,
+            fast=False,
+            quiet_hours=True,
+            quiet_hours_start=0,
+            quiet_hours_end=24,
+            force=False,
+            time_budget_seconds=None,
+        )
+        initial_handler = signal.getsignal(signal.SIGTERM)
+        orig_signal = signal.signal
+
+        def trigger_immediately(signum: int, handler):
+            prev = orig_signal(signum, handler)
+            if signum == signal.SIGTERM and callable(handler) and handler is not initial_handler:
+                handler(signal.SIGTERM, None)
+            return prev
+
+        stdout_buf = io.StringIO()
+        with (
+            mock.patch.object(signal, "signal", side_effect=trigger_immediately),
+            mock.patch.object(search.SearchIndex, "_pending_batch", wraps=self.index._pending_batch) as batch_spy,
+            mock.patch.object(search.SearchIndex, "pending", wraps=self.index.pending) as pending_spy,
+            contextlib.redirect_stdout(stdout_buf),
+        ):
+            rc = search._run(args, self.store)
+        self.assertEqual(rc, 143)
+        self.assertIs(signal.getsignal(signal.SIGTERM), initial_handler)
+        self.assertEqual(batch_spy.call_count, 0)
+        self.assertEqual(pending_spy.call_count, 0)
+        self.assertEqual(
+            self._parse_closing_json(stdout_buf.getvalue()),
+            {"indexed": 0, "cas_missing": 0, "remaining": None, "skipped": "sigterm"},
+        )
+
+    def test_invalid_deadline_in_build_raises_value_error(self) -> None:
+        for bad in (True, False, float("nan"), float("inf"), float("-inf"), "10"):
+            with self.assertRaises(ValueError, msg=f"expected ValueError for deadline={bad!r}"):
+                self.index.build(deadline=bad)  # type: ignore[arg-type]
+
+    def test_sig_ign_and_non_main_thread_do_not_override_or_fail(self) -> None:
+        root = Path(self._tmp.name)
+        # 1. Subprocess with SIGTERM set to SIG_IGN keeps SIG_IGN throughout _run().
+        ign_db = root / "sigign.sqlite3"
+        ign_cas = root / "sigign-cas"
+        setup_ign = s1.EvidenceStore(ign_db, ign_cas)
+        setup_ign.put_event(
+            producer="claude-code",
+            source_uri="file:///ign.jsonl",
+            source_locator="i0",
+            raw=json.dumps({"content": "sigign event"}).encode(),
+            ts_utc="2026-08-23T21:00:00Z",
+            role="user",
+            origin="human",
+            source_seq=0,
+        )
+        setup_ign.close()
+
+        bin_dir = str(Path(search.__file__).resolve().parent)
+        driver = (
+            "import signal, sys\n"
+            f"sys.path.insert(0, {bin_dir!r})\n"
+            "import s1_search\n"
+            "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+            "calls = []\n"
+            "orig_signal = signal.signal\n"
+            "def spy_signal(signum, handler):\n"
+            "    calls.append((signum, handler))\n"
+            "    return orig_signal(signum, handler)\n"
+            "signal.signal = spy_signal\n"
+            "orig_build = s1_search.SearchIndex.build\n"
+            "def spy_build(self, **kwargs):\n"
+            "    assert signal.getsignal(signal.SIGTERM) is signal.SIG_IGN, 'SIG_IGN overridden'\n"
+            "    return orig_build(self, **kwargs)\n"
+            "s1_search.SearchIndex.build = spy_build\n"
+            "rc = s1_search.main([\n"
+            f"    '--db', {str(ign_db)!r}, '--cas', {str(ign_cas)!r},\n"
+            "    'index', '--no-quiet-hours', '--pace-ms', '0',\n"
+            "])\n"
+            "assert calls == [], f'signal.signal should not be called under SIG_IGN: {calls!r}'\n"
+            "assert signal.getsignal(signal.SIGTERM) is signal.SIG_IGN\n"
+            "raise SystemExit(rc)\n"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-I", "-c", driver],
+            capture_output=True, text=True, timeout=30, check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        payload = self._parse_closing_json(proc.stdout)
+        self.assertEqual(payload["indexed"], 1)
+        self.assertEqual(payload["remaining"], 0)
+
+        # 2. Running _run() on a worker thread skips signal registration safely.
+        thr_db = root / "thread.sqlite3"
+        thr_cas = root / "thread-cas"
+        setup_thr = s1.EvidenceStore(thr_db, thr_cas)
+        setup_thr.put_event(
+            producer="claude-code",
+            source_uri="file:///thr.jsonl",
+            source_locator="t0",
+            raw=json.dumps({"content": "thread event"}).encode(),
+            ts_utc="2026-08-23T21:00:00Z",
+            role="user",
+            origin="human",
+            source_seq=0,
+        )
+        setup_thr.close()
+
+        args = argparse.Namespace(
+            command="index",
+            limit=None,
+            commit_every=10,
+            fetch_batch=10,
+            pace_ms=0,
+            fast=False,
+            quiet_hours=False,
+            quiet_hours_start=7,
+            quiet_hours_end=23,
+            force=False,
+            time_budget_seconds=None,
+        )
+        initial_handler = signal.getsignal(signal.SIGTERM)
+        errors: list[BaseException] = []
+        rc_box: list[int] = []
+        stdout_buf = io.StringIO()
+
+        def worker() -> None:
+            worker_store = s1.EvidenceStore(thr_db, thr_cas)
+            try:
+                with contextlib.redirect_stdout(stdout_buf):
+                    rc_box.append(search._run(args, worker_store))
+            except BaseException as exc:  # noqa: BLE001
+                errors.append(exc)
+            finally:
+                worker_store.close()
+
+        thread = threading.Thread(target=worker)
+        thread.start()
+        thread.join(timeout=10)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(errors, [])
+        self.assertEqual(rc_box, [0])
+        self.assertIs(signal.getsignal(signal.SIGTERM), initial_handler)
+        thr_payload = self._parse_closing_json(stdout_buf.getvalue())
+        self.assertEqual(thr_payload["indexed"], 1)
+        self.assertEqual(thr_payload["remaining"], 0)
 
 
 if __name__ == "__main__":

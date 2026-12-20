@@ -286,11 +286,19 @@ def last_json(text: str) -> dict[str, Any]:
     return {}
 
 
+_LOG_STATUS_KEYS = ("stopped", "skipped")
+
+
 def counts(result: dict[str, Any]) -> str:
-    return " ".join(
-        f"{k}={v}" for k, v in result.items()
-        if isinstance(v, (int, float)) and not isinstance(v, bool)
-    )
+    parts: list[str] = []
+    for k, v in result.items():
+        if isinstance(v, (int, float)) and not isinstance(v, bool):
+            parts.append(f"{k}={v}")
+        elif k in _LOG_STATUS_KEYS and isinstance(v, str):
+            sanitized = re.sub(r"[^A-Za-z0-9._-]+", "_", v).strip("_")
+            if sanitized:
+                parts.append(f"{k}={sanitized}")
+    return " ".join(parts)
 
 
 def tail(path: Path, n: int = 20) -> list[str]:

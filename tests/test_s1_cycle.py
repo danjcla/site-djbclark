@@ -292,6 +292,58 @@ class TestCycle(CycleTestCase):
         self.assertEqual([args for _, _, args in mod.STEPS], before)
         self.assertNotIn("--time-budget-seconds", mod.STEPS[-1][2])
 
+    def test_counts_includes_sanitized_stopped_and_skipped(self) -> None:
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("s1_cycle_counts_test", CYCLE)
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        self.assertEqual(
+            mod.counts(
+                {
+                    "dry_run": False,
+                    "indexed": 12,
+                    "cas_missing": 1,
+                    "remaining": None,
+                    "stopped": "deadline",
+                    "note": "ignored",
+                }
+            ),
+            "indexed=12 cas_missing=1 stopped=deadline",
+        )
+        self.assertEqual(
+            mod.counts(
+                {
+                    "indexed": 0,
+                    "skipped": "quiet hours\n\tfake=1",
+                    "stopped": " \n\t ",
+                }
+            ),
+            "indexed=0 skipped=quiet_hours_fake_1",
+        )
+        self.assertEqual(
+            mod.counts({"indexed": 3, "stopped": True, "skipped": ["bad"], "other": "x"}),
+            "indexed=3",
+        )
+
+    def test_cycle_log_includes_cooperative_stop_status(self) -> None:
+        (self.bin / "s1_search.py").write_text(
+            textwrap.dedent(
+                """\
+                import json
+                print(json.dumps({"indexed": 10, "cas_missing": 0, "remaining": None, "stopped": "deadline"}))
+                """
+            )
+        )
+        result = self.run_cycle()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertRegex(
+            self.log(),
+            r"step=search-index status=ok rc=0 secs=\S+ indexed=10 cas_missing=0 stopped=deadline\n",
+        )
+
 
 class TestWaitIdle(CycleTestCase):
     def test_wait_idle_times_out_while_held_and_returns_when_free(self) -> None:

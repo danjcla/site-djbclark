@@ -76,6 +76,7 @@ import re
 import signal
 import sqlite3
 import sys
+import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -741,6 +742,12 @@ class SearchIndex:
             raise ValueError("fetch_batch must be positive")
         if pace_ms < 0:
             raise ValueError("pace_ms must be non-negative")
+        if deadline is not None and (
+            isinstance(deadline, bool)
+            or not isinstance(deadline, (int, float))
+            or not math.isfinite(deadline)
+        ):
+            raise ValueError(f"deadline must be finite float or None (got {deadline!r})")
 
         # Resolve untouched defaults dynamically so mock.patch on time.sleep /
         # time.monotonic continues to intercept callers that omit them.
@@ -754,11 +761,22 @@ class SearchIndex:
                 return "deadline"
             return None
 
-        if check_quiet_hours and in_quiet_hours(start=quiet_hours_start, end=quiet_hours_end):
+        if stop_check is not None and stop_check():
             return {
                 "indexed": 0,
                 "cas_missing": 0,
-                "remaining": self.pending(),
+                "remaining": None,
+                "skipped": "sigterm",
+            }
+
+        if check_quiet_hours and in_quiet_hours(start=quiet_hours_start, end=quiet_hours_end):
+            quiet_remaining: int | None = (
+                None if deadline is not None and now_fn() >= deadline else self.pending()
+            )
+            return {
+                "indexed": 0,
+                "cas_missing": 0,
+                "remaining": quiet_remaining,
                 "skipped": "quiet_hours",
             }
 
@@ -834,7 +852,10 @@ class SearchIndex:
         self.db.commit()
         if stopped_reason is not None:
             remaining: int | None = (
-                self.pending() if stopped_reason == "quiet_hours" else None
+                self.pending()
+                if stopped_reason == "quiet_hours"
+                and (deadline is None or now_fn() < deadline)
+                else None
             )
             return {
                 "indexed": done,
@@ -1107,7 +1128,8 @@ def main(argv: list[str] | None = None) -> int:
         type=float,
         default=None,
         help="cooperatively stop indexing after this many monotonic seconds and exit 0 "
-             "(default: unbounded; 0 exits immediately before querying)",
+             "(default: unbounded; 0 exits immediately before querying, skipping pending() "
+             "even during quiet hours; an already-pending SIGTERM exits 143 before querying)",
     )
     q = sub.add_parser("search")
     q.add_argument("query")
@@ -1204,7 +1226,14 @@ def _run(args: argparse.Namespace, store: EvidenceStore) -> int:
             nonlocal stop_requested
             stop_requested = True
 
-        prev_sigterm = signal.signal(signal.SIGTERM, _on_term)
+        prev_sigterm: Any = None
+        installed_sigterm = False
+        if (
+            threading.current_thread() is threading.main_thread()
+            and signal.getsignal(signal.SIGTERM) is not signal.SIG_IGN
+        ):
+            prev_sigterm = signal.signal(signal.SIGTERM, _on_term)
+            installed_sigterm = True
         try:
             result = index.build(
                 limit=args.limit,
@@ -1218,7 +1247,8 @@ def _run(args: argparse.Namespace, store: EvidenceStore) -> int:
                 stop_check=lambda: stop_requested,
             )
         finally:
-            signal.signal(signal.SIGTERM, prev_sigterm)
+            if installed_sigterm:
+                signal.signal(signal.SIGTERM, prev_sigterm)
         print(json.dumps(result, indent=2))
         if result.get("stopped") == "sigterm" or result.get("skipped") == "sigterm":
             return 143
