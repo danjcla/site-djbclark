@@ -206,6 +206,10 @@ _STANDARD_URL_SCHEMES = frozenset(
 _SCHEME_CHARS = frozenset(
     "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+._-"
 )
+_IPV6_HOST_CHARS = frozenset("0123456789abcdefABCDEF:.")
+_HOST_CHARS = frozenset(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-_"
+)
 _PEM_LABEL_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-")
 _B64_LINE_CHARS = frozenset(
     "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+/= \t"
@@ -344,7 +348,12 @@ def _has_control_chars(text: str, *, allow_newline: bool = False) -> bool:
         code = ord(ch)
         if allow_newline and code == 0x0A:
             continue
-        if code < 0x20 or code == 0x7F or 0x80 <= code <= 0x9F:
+        if (
+            code < 0x20
+            or code == 0x7F
+            or 0x80 <= code <= 0x9F
+            or code in (0x200B, 0x2028, 0x2029)
+        ):
             return True
     return False
 
@@ -977,13 +986,67 @@ def _scrub_qf_simple_amp(text: str) -> str:
             val_start = eq + 1
             val = seg[val_start:]
             trailing = ""
-            if len(val) > 0 and val[-1] == "]" and val != _REDACTED and "[" not in val:
+            if (
+                len(val) > 0
+                and val[-1] == "]"
+                and val != _REDACTED
+                and (val == _REDACTED + "]" or "[" not in val)
+            ):
                 trailing = "]"
                 val = val[:-1]
             if val != _REDACTED:
                 parts[idx] = seg[:val_start] + _REDACTED + trailing
                 changed = True
     return "&".join(parts) if changed else text
+
+
+def _has_scrub_trigger(text: str) -> bool:
+    return (
+        ":" in text
+        or "@" in text
+        or ";" in text
+        or "?" in text
+        or "#" in text
+        or "&" in text
+        or "=" in text
+    )
+
+
+def _scrub_decoded_segment(dec: str, delim: str, depth: int) -> str:
+    clean_dec = _strip_ansi_and_controls(dec, keep_newlines=True)
+    scrubbed = _scrub_urls_and_secrets(clean_dec, depth)
+    if delim and "=" in scrubbed and not scrubbed.startswith(("?", "#", "&")):
+        qf_scrubbed = _scrub_qf(delim + scrubbed, depth)[1:]
+        if qf_scrubbed != scrubbed:
+            scrubbed = qf_scrubbed
+    return scrubbed
+
+
+def _is_host_port(text: str) -> bool:
+    """Return True if text is a bare IPv6 literal or host:port (1..65535)."""
+    if not text:
+        return False
+    if text[0] == "[":
+        rb = text.find("]")
+        if rb < 2:
+            return False
+        if not all(ch in _IPV6_HOST_CHARS for ch in text[1:rb]):
+            return False
+        if rb == len(text) - 1:
+            return True
+        if text[rb + 1] != ":":
+            return False
+        port = text[rb + 2 :]
+    else:
+        colon = text.find(":")
+        if colon <= 0 or text.find(":", colon + 1) != -1:
+            return False
+        if not all(ch in _HOST_CHARS for ch in text[:colon]):
+            return False
+        port = text[colon + 1 :]
+    if not port or len(port) > 5 or port[0] == "0" or not port.isascii() or not port.isdigit():
+        return False
+    return 1 <= int(port) <= 65535
 
 
 def _scrub_qf(qf: str, depth: int) -> str:
@@ -993,7 +1056,8 @@ def _scrub_qf(qf: str, depth: int) -> str:
     has_pct = "%" in qf
     has_semi = ";" in qf
     has_h = "#" in qf
-    if not has_pct and not has_semi and not has_h:
+    has_at = "@" in qf
+    if not has_pct and not has_semi and not has_h and not has_at:
         if qf[0] == "&" and "?" not in qf:
             return _scrub_qf_simple_amp(qf)
         if qf[0] == "?" and "?" not in qf[1:]:
@@ -1018,11 +1082,12 @@ def _scrub_qf(qf: str, depth: int) -> str:
             val_start = eq_pos + 1
             val_end = seg_end
             trailing_bracket = ""
+            raw_val = qf[val_start:val_end]
             if (
                 val_end > val_start
-                and qf[val_end - 1] == "]"
-                and qf[val_start:val_end] != _REDACTED
-                and "[" not in qf[val_start:val_end]
+                and raw_val[-1] == "]"
+                and raw_val != _REDACTED
+                and (raw_val == _REDACTED + "]" or "[" not in raw_val)
             ):
                 trailing_bracket = "]"
                 val_end -= 1
@@ -1036,10 +1101,28 @@ def _scrub_qf(qf: str, depth: int) -> str:
                         out.append(trailing_bracket)
                     pos = seg_end
                     changed = True
-            elif has_semi or has_pct:
+            elif has_semi or has_pct or has_at:
                 new_val = val
                 if has_semi and ";" in new_val:
                     new_val = _scrub_matrix_params(new_val)
+                if has_at and "@" in new_val and depth < _MAX_SCRUB_DEPTH:
+                    new_val = _scrub_urls_and_secrets(new_val, depth + 1)
+                if has_pct and "%" in key and depth < _MAX_SCRUB_DEPTH:
+                    dec_key = _unquote_bounded(key)
+                    if "=" in dec_key:
+                        raw_seg = qf[delim_end:seg_end]
+                        dec_seg = _unquote_bounded(raw_seg)
+                        if dec_seg != raw_seg:
+                            scrubbed_seg = _scrub_decoded_segment(
+                                dec_seg, qf[i], depth + 1
+                            )
+                            if scrubbed_seg != dec_seg:
+                                out.append(qf[pos:delim_end])
+                                out.append(scrubbed_seg)
+                                pos = seg_end
+                                changed = True
+                                i = seg_end
+                                continue
                 if has_pct and "%" in new_val and depth < _MAX_SCRUB_DEPTH:
                     dec = _unquote_bounded(new_val)
                     if dec != new_val and (
@@ -1067,18 +1150,8 @@ def _scrub_qf(qf: str, depth: int) -> str:
             seg = qf[delim_end:seg_end]
             if "%" in seg:
                 dec = _unquote_bounded(seg)
-                if dec != seg and (
-                    ":" in dec
-                    or "@" in dec
-                    or ";" in dec
-                    or "?" in dec
-                    or "#" in dec
-                    or "&" in dec
-                ):
-                    scrubbed = _scrub_urls_and_secrets(
-                        _strip_ansi_and_controls(dec, keep_newlines=True),
-                        depth + 1,
-                    )
+                if dec != seg and _has_scrub_trigger(dec):
+                    scrubbed = _scrub_decoded_segment(dec, qf[i], depth + 1)
                     if scrubbed != dec:
                         out.append(qf[pos:delim_end])
                         out.append(scrubbed)
@@ -1095,13 +1168,54 @@ def _find_last_trigger_at(ap: str, auth_start: int) -> int:
     """Return index of last authority-style '@' in ap[auth_start:], or -1."""
     last_at = -1
     at_idx = ap.find("@", auth_start)
+    length = len(ap)
+    last_slash = -1
+    prev_pos = auth_start
+    first_slash = -2
+    prev_seg_base = -1
     while at_idx != -1:
-        if (
-            (at_idx > auth_start and ap[at_idx - 1] != "/")
-            or (at_idx >= auth_start + 2 and ap[at_idx - 2 : at_idx] == ":/")
-            or (at_idx >= auth_start + 3 and ap[at_idx - 3 : at_idx] == "://")
-        ):
-            last_at = at_idx
+        if at_idx > auth_start:
+            if (
+                ap[at_idx - 1] != "/"
+                or (at_idx >= auth_start + 2 and ap[at_idx - 2 : at_idx] == ":/")
+                or (at_idx >= auth_start + 3 and ap[at_idx - 3 : at_idx] == "://")
+            ):
+                last_at = at_idx
+            else:
+                seg_base = last_at + 1 if last_at != -1 else auth_start
+                if seg_base != prev_seg_base or first_slash == -2 or first_slash >= at_idx:
+                    first_slash = ap.find("/", seg_base, at_idx)
+                    prev_seg_base = seg_base
+                if (
+                    at_idx == length - 1
+                    and at_idx > seg_base + 1
+                    and ":" in ap[seg_base:at_idx]
+                ):
+                    last_at = at_idx
+                elif first_slash >= seg_base:
+                    triggered = False
+                    if first_slash > seg_base:
+                        first = ap[seg_base:first_slash]
+                        if ":" in first and not _is_host_port(first):
+                            last_at = at_idx
+                            triggered = True
+                    if not triggered:
+                        end = at_idx - 1
+                        while end > seg_base and ap[end - 1] == "/":
+                            end -= 1
+                        if prev_pos < seg_base:
+                            prev_pos = seg_base
+                            last_slash = -1
+                        if end > prev_pos:
+                            found = ap.rfind("/", prev_pos, end)
+                            if found != -1:
+                                last_slash = found
+                        seg_start = last_slash + 1 if last_slash >= seg_base else seg_base
+                        if end > seg_start:
+                            last_seg = ap[seg_start:end]
+                            if ":" in last_seg and not _is_host_port(last_seg):
+                                last_at = at_idx
+                        prev_pos = at_idx
         at_idx = ap.find("@", at_idx + 1)
     return last_at
 
@@ -1173,18 +1287,8 @@ def _scrub_subspan(
         ap_rest = ap[auth_start:]
         if has_pct and "%" in ap_rest and depth < _MAX_SCRUB_DEPTH:
             dec = _unquote_bounded(ap_rest)
-            if dec != ap_rest and (
-                ":" in dec
-                or "@" in dec
-                or ";" in dec
-                or "?" in dec
-                or "#" in dec
-                or "&" in dec
-            ):
-                scrubbed = _scrub_urls_and_secrets(
-                    _strip_ansi_and_controls(dec, keep_newlines=True),
-                    depth + 1,
-                )
+            if dec != ap_rest and _has_scrub_trigger(dec):
+                scrubbed = _scrub_decoded_segment(dec, "&", depth + 1)
                 if scrubbed != dec:
                     ap_out = prefix + scrubbed
                 else:
@@ -1221,13 +1325,17 @@ def _extract_scheme_spans(chunk: str) -> list[tuple[int, int]]:
         while start < spos and not (chunk[start].isascii() and chunk[start].isalpha()):
             start += 1
         if start < spos:
-            # Keep nested non-standard <word>://@ merged into outer authority.
+            # Keep non-standard <word>://@ merged unless separated from an outer '@' by ',' or ';'.
             if (
-                spans
-                and spos + 3 < len(chunk)
+                spos + 3 < len(chunk)
                 and chunk[spos + 3] == "@"
                 and chunk[start:spos].lower() not in _STANDARD_URL_SCHEMES
-                and (start == 0 or chunk[start - 1] not in (",", ";"))
+                and (
+                    not spans
+                    or start == 0
+                    or chunk[start - 1] not in (",", ";")
+                    or "@" not in chunk[spans[-1][1] + 3 : start]
+                )
             ):
                 pass
             else:

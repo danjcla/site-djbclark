@@ -967,7 +967,17 @@ class EnvAndValidationTests(unittest.TestCase):
             self.assertEqual(qm.policy_path().name, "daemons.tsv")
             self.assertFalse(qm._env_flag("QUIET_MAC_NO_WAIT"))
 
-        for bad in (_StrSub("/good"), "", "rel/path", "/a/../b", "/a\nb", "/a\x00b"):
+        for bad in (
+            _StrSub("/good"),
+            "",
+            "rel/path",
+            "/a/../b",
+            "/a\nb",
+            "/a\x00b",
+            "/a\u200bb",
+            "/a\u2028b",
+            "/a\u2029b",
+        ):
             with mock.patch.object(qm.os, "environ", {"QUIET_MAC_HOME": bad}), \
                     self.assertRaises(ValueError, msg=repr(bad)):
                 qm.home_dir()
@@ -1075,6 +1085,71 @@ class SanitizerAndBenchmarkTests(unittest.TestCase):
             self.assertEqual(out, out2, inp)
             self.assertNotIn("]]", out, inp)
         self.assertEqual(qm._sanitize_text(_join(auth_h, "Z")), _join(auth_h, "[REDACTED]"))
+
+    def test_slash_pw_and_pct_eq_regressions(self) -> None:
+        tok = _join("SUP", "ER_SEC", "RET_999")
+        ex_id = _join("EX", "ID1")
+        probes = [
+            (_join("u:", ex_id, "/@"), ex_id),
+            (_join(":", ex_id, "/@"), ex_id),
+            (_join("u:", ex_id, "/@example.test"), ex_id),
+            (_join(":", ex_id, "/@example.test"), ex_id),
+            (_join("https://u:", ex_id, "/@evil.test"), ex_id),
+            (_join("https://:", ex_id, "/@evil.test"), ex_id),
+            (_join("https://u:", ex_id, "//@evil.test"), ex_id),
+            (_join("https://example.test/u:", ex_id, "/@evil.test"), ex_id),
+            (_join("/u:", ex_id, "/@evil.test"), ex_id),
+            (_join("u:1234/@"), "1234"),
+            (_join(":1234/@example.test"), "1234"),
+            (_join("err=:1234/@example.test"), "1234"),
+            (_join("&u=:1234/@example.test"), "1234"),
+            (_join("https://a.test/x,:1234/@example.test"), "1234"),
+            (_join("https://example.test/p?u=alice/", ex_id, "@evil.test"), ex_id),
+            (_join("https://example.test/p?u=", tok, ":/@example.test"), tok),
+            (_join("https://example.test/p?u=", tok, "://@example.test"), tok),
+            (_join("https://a.test/x,", tok, "://@b.test/y"), tok),
+            (_join("https://a.test/x;", tok, "://@b.test/y"), tok),
+            (_join("prefix/", tok, "://@example.test"), tok),
+            (_join("err=", tok, "://@example.test"), tok),
+            (_join("https://example.test/p?u=https%3A%2F%2Fu%3A", ex_id, "%2F%40evil.test"), ex_id),
+            (_join("?access_token%3D", tok), tok),
+            (_join("?access_token%3d", tok), tok),
+            (_join("?access_token%253D", tok), tok),
+            (_join("access_token%3D", tok), tok),
+            (_join("https://example.test/p?access_token%3D", tok), tok),
+            (_join("https://example.test/p?page=2&access_token%3D", tok), tok),
+            (_join("https://example.test/p?access_token%3D", tok, "&page=2"), tok),
+            (_join("https://example.test/p?access_token%3D", tok, "=extra"), tok),
+            (_join("https://example.test/p#access_token%3D", tok), tok),
+            (_join("#access_token%3D", tok), tok),
+        ]
+        for inp, needle in probes:
+            out = qm._sanitize_text(inp)
+            out2 = qm._sanitize_text(out)
+            self.assertNotIn(needle, out, inp)
+            self.assertEqual(out, out2, inp)
+            self.assertNotIn("]]", out, inp)
+        bracketed = qm._sanitize_text(_join("?access_token%3D", tok, "]"))
+        self.assertEqual(bracketed, "?access_token=[REDACTED]]")
+        self.assertEqual(qm._sanitize_text(bracketed), bracketed)
+        self.assertEqual(
+            qm._sanitize_text(_join("https://u:p@host:8080/@alice/repo")),
+            "https://[REDACTED]@host:8080/@alice/repo",
+        )
+        self.assertEqual(
+            qm._sanitize_text(_join("https://u:p/@host:8080/@alice/repo")),
+            "https://[REDACTED]@host:8080/@alice/repo",
+        )
+        for keep in (
+            "https://[::1]:8080/@alice/repo",
+            "https://intranet:8080/@alice/repo",
+            "https://[fe80::1]/@alice/repo",
+            "https://example.test/path/@alice/repo",
+            "file:///Users/alice/@repo",
+            "https://example.test/p?page%3D2&sort%3Dasc",
+            "page%3D2",
+        ):
+            self.assertEqual(qm._sanitize_text(keep), keep, keep)
 
     def test_ansi_and_control_probes(self) -> None:
         cases = [
