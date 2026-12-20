@@ -25,6 +25,7 @@ import stat
 import sys
 import tempfile
 from collections import defaultdict
+from collections.abc import Hashable
 from pathlib import Path
 
 import yaml
@@ -187,6 +188,46 @@ def _atomic_write_text(path: Path, text: str) -> None:
                 pass
 
 
+class _StrictSafeLoader(yaml.SafeLoader):
+    """SafeLoader subclass that rejects duplicate keys in YAML mappings."""
+
+    def construct_mapping(self, node: yaml.MappingNode, deep: bool = False) -> dict:
+        if not isinstance(node, yaml.MappingNode):
+            raise yaml.constructor.ConstructorError(
+                None,
+                None,
+                f"expected a mapping node, but found {node.id}",
+                node.start_mark,
+            )
+        if sum(1 for k, _v in node.value if k.tag == "tag:yaml.org,2002:merge") > 1:
+            raise yaml.constructor.ConstructorError(
+                "while constructing a mapping",
+                node.start_mark,
+                "found duplicate merge key '<<'",
+                node.start_mark,
+            )
+        self.flatten_mapping(node)
+        mapping: dict = {}
+        for key_node, value_node in node.value:
+            key = self.construct_object(key_node, deep=deep)
+            if not isinstance(key, Hashable):
+                raise yaml.constructor.ConstructorError(
+                    "while constructing a mapping",
+                    node.start_mark,
+                    "found unhashable key",
+                    key_node.start_mark,
+                )
+            if key in mapping:
+                raise yaml.constructor.ConstructorError(
+                    "while constructing a mapping",
+                    node.start_mark,
+                    f"found duplicate key {key!r}",
+                    key_node.start_mark,
+                )
+            mapping[key] = self.construct_object(value_node, deep=deep)
+        return mapping
+
+
 def load_fragments() -> list[dict]:
     if not FRAGMENTS_DIR.is_dir():
         die(f"missing fragments dir: {FRAGMENTS_DIR}")
@@ -202,7 +243,7 @@ def load_fragments() -> list[dict]:
     for path in paths:
         try:
             raw = _read_regular_text(path, allow_symlink=False)
-            data = yaml.safe_load(raw)
+            data = yaml.load(raw, Loader=_StrictSafeLoader)
         except (yaml.YAMLError, UnicodeError, OSError, RecursionError, ValueError) as exc:
             die(f"cannot parse {path}: {exc}")
         if data is None:
@@ -473,8 +514,8 @@ def _expand_user_path(raw: str, label: str) -> Path:
         die(f"invalid {label}: leading whitespace before '~' is not allowed")
     if raw.startswith("~"):
         if raw == "~" or raw.startswith("~/"):
-            home_env = os.environ.get("HOME")
-            if not home_env:
+            home_env = os.environ.get("HOME", "")
+            if not home_env.strip():
                 die(f"invalid {label}: HOME is unset or empty for '~' expansion")
         try:
             expanded = Path(raw).expanduser()
@@ -492,8 +533,8 @@ def resolve_snapshot() -> Path:
     if override is not None:
         candidates.append(_expand_user_path(override, "SITE_BREW_SNAPSHOT"))
     try:
-        home_env = os.environ.get("HOME")
-        if home_env and not _has_control_chars(home_env):
+        home_env = os.environ.get("HOME", "")
+        if home_env.strip() and not _has_control_chars(home_env):
             home = Path.home()
             candidates.append(home / "system-state" / "Brewfile")
     except (RuntimeError, ValueError, OSError):
@@ -566,8 +607,9 @@ def cmd_diff(*, strict: bool) -> int:
                 present.append(f"  OK  {label} {meta['name']} [{meta['stack']}]")
             else:
                 missing.append(
-                    f"  MISSING  {label} {meta['name']} [{meta['stack']}] "
-                    f"— {meta.get('note') or meta['source']}"
+                    f"  MISSING  {label} {_sanitize_comment(meta['name'])} "
+                    f"[{_sanitize_comment(meta['stack'])}] "
+                    f"— {_sanitize_comment(meta.get('note') or meta['source'])}"
                 )
 
     # Live-only (informational): tokens in snapshot not in any claim
@@ -600,9 +642,9 @@ def cmd_diff(*, strict: bool) -> int:
         kind, name = m.group(1), m.group(2)
         candidates = {name, normalize_name(name)}
         if not (candidates & claimed_norm[kind]):
-            live_only.append(f"  live-only  {kind} {name}")
+            live_only.append(f"  live-only  {kind} {_sanitize_comment(name)}")
 
-    print(f"merged-brewfile: diff vs {snap_path}")
+    print(f"merged-brewfile: diff vs {_sanitize_comment(str(snap_path))}")
     print(f"merged-brewfile: claimed present on live: {len(present)}")
     print(f"merged-brewfile: claimed missing on live: {len(missing)}")
     print(f"merged-brewfile: live-only (unclaimed) lines: {len(live_only)}")

@@ -390,13 +390,14 @@ def test_resolve_snapshot_guards(
             mod.resolve_snapshot()
         assert exc.value.code == 2
 
-    # HOME="" with ~/Brewfile and ~
-    monkeypatch.setenv("HOME", "")
-    for tilde_path in ("~/Brewfile", "~"):
-        monkeypatch.setenv("SITE_BREW_SNAPSHOT", tilde_path)
-        with pytest.raises(SystemExit) as exc:
-            mod.resolve_snapshot()
-        assert exc.value.code == 2
+    # HOME="", whitespace-only HOME with ~/Brewfile and ~
+    for blank_home in ("", "   ", "\t\n"):
+        monkeypatch.setenv("HOME", blank_home)
+        for tilde_path in ("~/Brewfile", "~"):
+            monkeypatch.setenv("SITE_BREW_SNAPSHOT", tilde_path)
+            with pytest.raises(SystemExit) as exc:
+                mod.resolve_snapshot()
+            assert exc.value.code == 2
 
     # Unset HOME with ~/Brewfile
     monkeypatch.delenv("HOME", raising=False)
@@ -416,13 +417,28 @@ def test_resolve_snapshot_guards(
         mod.resolve_snapshot()
     assert exc.value.code == 2
 
-    # Unset HOME without override falls back cleanly past Path.home()
+    # Unset and whitespace-only HOME without override skip Path.home() cleanly
     monkeypatch.delenv("SITE_BREW_SNAPSHOT", raising=False)
-    monkeypatch.delenv("HOME", raising=False)
-    monkeypatch.setattr(Path, "is_file", lambda _self: False)
-    with pytest.raises(SystemExit) as exc:
-        mod.resolve_snapshot()
-    assert exc.value.code == 2
+    probed: list[Path] = []
+
+    def record_is_file(self: Path) -> bool:
+        probed.append(self)
+        return False
+
+    monkeypatch.setattr(Path, "is_file", record_is_file)
+    for blank_home in (None, "", "   ", "\t\n"):
+        probed.clear()
+        if blank_home is None:
+            monkeypatch.delenv("HOME", raising=False)
+        else:
+            monkeypatch.setenv("HOME", blank_home)
+        with pytest.raises(SystemExit) as exc:
+            mod.resolve_snapshot()
+        assert exc.value.code == 2
+        assert probed == [
+            Path("/opt/homebrew/var/system-state/Brewfile"),
+            Path("/usr/local/var/system-state/Brewfile"),
+        ]
 
     # Path.home raising RuntimeError when HOME is set falls back cleanly
     def boom_home() -> Path:
@@ -575,3 +591,100 @@ def test_read_regular_text_rejects_stat_oversized_and_non_regular(
         lambda self, *_args, **_kwargs: real_stat(self, *_args, **_kwargs),
     )
     assert stat.S_ISREG(sample.stat().st_mode)
+
+
+def test_cmd_diff_sanitizes_control_and_ansi_escapes(
+    mod: ModuleType,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    frags_dir = tmp_path / "frags"
+    _write_fragment(
+        frags_dir,
+        "site.yml",
+        'stack: site\nformulae:\n  - name: jq\n  - name: fd\n    note: "note\\x1b[33mhere"\n',
+    )
+    out_path = tmp_path / "out" / "Merged-Brewfile"
+    _configure_paths(mod, monkeypatch, frags_dir, out_path)
+
+    snap_text = (
+        'brew "jq"\n'
+        'brew "evil\x1b[31m"\n'
+        'cask "bad\x9b[0m"\n'
+        'tap "org/t\x07ap\x7f\tname"\n'
+    )
+    snap_path = Path("snap\x1b[35m.Brewfile")
+    real_read = mod._read_regular_text
+
+    def fake_read(path: Path, *, max_bytes: int | None = None, allow_symlink: bool = False) -> str:
+        if path == snap_path:
+            return snap_text
+        return real_read(path, max_bytes=max_bytes, allow_symlink=allow_symlink)
+
+    monkeypatch.setattr(mod, "resolve_snapshot", lambda: snap_path)
+    monkeypatch.setattr(mod, "_read_regular_text", fake_read)
+
+    assert mod.cmd_diff(strict=False) == 0
+    out = capsys.readouterr().out
+    assert "\x1b" not in out
+    assert "\x9b" not in out
+    assert "\x07" not in out
+    assert "\x7f" not in out
+    assert "\t" not in out
+    for line in out.splitlines():
+        assert not mod._has_control_chars(line)
+    assert "merged-brewfile: diff vs snap[35m.Brewfile" in out
+    assert "  MISSING  formula fd [site] — note[33mhere" in out
+    assert "  live-only  brew evil[31m" in out
+    assert "  live-only  cask bad[0m" in out
+    assert "  live-only  tap org/tap name" in out
+
+
+@pytest.mark.parametrize(
+    ("content", "expected_msg"),
+    [
+        ("stack: first\nstack: second\n", "duplicate key"),
+        (
+            "stack: site\nformulae:\n  - jq\nformulae:\n  - fd\n",
+            "duplicate key",
+        ),
+        (
+            "stack: site\nformulae:\n  - name: jq\n    name: fd\n",
+            "duplicate key",
+        ),
+        (
+            "a: &a\n  x: 1\nb: &b\n  y: 2\nstack: site\n<<: *a\n<<: *b\n",
+            "duplicate merge key",
+        ),
+        (
+            "base: &base\n  stack: first\nstack: second\n<<: *base\n",
+            "duplicate key",
+        ),
+        (
+            "stack: site\nextra:\n  1: one\n  true: yes\n",
+            "duplicate key",
+        ),
+        (
+            "stack: site\n[a]: 1\n",
+            "unhashable key",
+        ),
+    ],
+)
+def test_load_fragments_rejects_duplicate_yaml_keys(
+    mod: ModuleType,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    content: str,
+    expected_msg: str,
+) -> None:
+    frags_dir = tmp_path / "frags"
+    _write_fragment(frags_dir, "dup.yml", content)
+    _configure_paths(mod, monkeypatch, frags_dir, tmp_path / "out" / "Merged-Brewfile")
+    with pytest.raises(SystemExit) as exc:
+        mod.load_fragments()
+    assert exc.value.code == 2
+    err = capsys.readouterr().err
+    assert "cannot parse" in err
+    assert expected_msg in err
