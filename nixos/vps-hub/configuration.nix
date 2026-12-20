@@ -444,6 +444,8 @@
   # enforces nothing on a Nix host (tendcf spec D3; djbclark go-ahead 2026-11-01).
   services.cfengine-tendcf.enable = true;
   services.cfengine-tendcf.execd.enable = false;
+  services.locate.enable = true;
+  services.locate.package = pkgs.plocate;
 
   system.stateVersion = "26.05";
 }
