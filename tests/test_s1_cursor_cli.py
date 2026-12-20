@@ -15,7 +15,7 @@ import tempfile
 import time
 import unittest
 import uuid
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from io import StringIO
 from pathlib import Path
 from unittest import mock
@@ -1091,6 +1091,102 @@ class TestCursorCliPeriodicCheckpoint(CursorCliTestCase):
             "SELECT COUNT(DISTINCT source_uri || ':' || source_locator) FROM event"
         ).fetchone()[0]
         self.assertEqual(distinct, 14)
+
+    def test_concurrent_append_final_checkpoint_matches_last_read_blob(self) -> None:
+        real_open = adapter.open_store_readonly
+
+        def _run_case(checkpoint_every: int) -> None:
+            target = self.make_session(self.acp, str(uuid.uuid4()), "acp-sessions")
+            self.create_db(target)
+            initial_ids = self._add_blobs(target, 2)
+            initial_size = target.store.stat().st_size
+            saw_max_query = False
+            appended_id: str | None = None
+
+            class _AppendingConnection:
+                def __init__(self, real_con: sqlite3.Connection) -> None:
+                    self._real_con = real_con
+
+                def execute(self, sql: str, *args, **kwargs):
+                    nonlocal saw_max_query, appended_id
+                    if "MAX(rowid)" in sql:
+                        saw_max_query = True
+                    elif (
+                        appended_id is None
+                        and sql.startswith("SELECT rowid,id,data FROM blobs")
+                    ):
+                        appended_id = self._append_row()
+                    return self._real_con.execute(sql, *args, **kwargs)
+
+                def _append_row(self) -> str:
+                    return outer._add_blobs(target, 1, start=3)[0]
+
+            outer = self
+
+            @contextmanager
+            def _open_with_concurrent_append(sess: adapter.Session):
+                with real_open(sess) as con:
+                    yield _AppendingConnection(con) if sess == target else con
+
+            with (
+                mock.patch.object(
+                    adapter,
+                    "open_store_readonly",
+                    side_effect=_open_with_concurrent_append,
+                ),
+                mock.patch.object(
+                    self.store, "set_checkpoint", wraps=self.store.set_checkpoint
+                ) as spy,
+            ):
+                first = adapter.scan_session(
+                    self.store,
+                    target,
+                    batch=f"concurrent-{checkpoint_every}",
+                    checkpoint_every=checkpoint_every,
+                )
+
+            self.assertTrue(saw_max_query)
+            self.assertIsNotNone(appended_id)
+            assert appended_id is not None
+            self.assertNotEqual(appended_id, initial_ids[1])
+            self.assertNotIn("interrupted", first)
+            self.assertFalse(first["failed"])
+            self.assertEqual(first["blobs_read"], 3)
+            self.assertEqual(first["created"], 6)
+            self.assertEqual(first["gaps"], 0)
+            expected_fp = (
+                f"size={initial_size};max_rowid=3;{appended_id};sha256={appended_id}"
+            )
+            self.assertEqual(
+                self._checkpoint_calls(spy, target),
+                [("rowid=3", expected_fp)],
+            )
+            self._assert_checkpoint_matches(
+                self._session_checkpoint(target),
+                3,
+                appended_id,
+                db_size=initial_size,
+            )
+
+            resumed = adapter.scan_session(
+                self.store,
+                target,
+                batch=f"concurrent-resume-{checkpoint_every}",
+                checkpoint_every=checkpoint_every,
+            )
+            self.assertNotIn("interrupted", resumed)
+            self.assertFalse(resumed["failed"])
+            self.assertEqual(resumed["gaps"], 0)
+            self.assertEqual(resumed["blobs_read"], 0)
+            self.assertEqual(resumed["created"], 0)
+            self.assertEqual(self.store.stats()["gaps"], 0)
+            self._assert_checkpoint_matches(
+                self._session_checkpoint(target), 3, appended_id
+            )
+
+        for checkpoint_every in (10, 3):
+            with self.subTest(checkpoint_every=checkpoint_every):
+                _run_case(checkpoint_every)
 
 
 if __name__ == "__main__":

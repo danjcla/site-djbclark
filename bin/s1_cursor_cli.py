@@ -779,8 +779,10 @@ def scan_session(
                     _flush_checkpoint(last_committed_rowid, last_committed_blob_id)
                 result["interrupted"] = True
             elif not dry_run and not result["failed"]:
-                final_rowid = max(max_rowid, high if limit is None else max_rowid)
-                final_blob_id = high_id if limit is None else last_committed_blob_id
+                if limit is None and high > max_rowid:
+                    final_rowid, final_blob_id = high, high_id
+                else:
+                    final_rowid, final_blob_id = max_rowid, last_committed_blob_id
                 if (
                     unsaved > 0
                     or last_flushed_rowid != final_rowid
