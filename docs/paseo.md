@@ -39,6 +39,47 @@ site-djbclark f919386, get.sipb.cloud at image `ci-eb12788`, Mac app 0.11.4). An
 next `deploy-apks`. t2e has all three hosts. On s24 the app ignores taps (finger and adb alike, even
 after `pm clear`); djbclark will debug it later.
 
+## Pool readiness checks
+
+The fleet watcher checks the enabled Paseo catalog and the aiuse routing report.
+On Linux, use the `paseo-pool-health.timer` files in
+[`roles/site_agents/files`](../roles/site_agents/files/) for a local check.
+For a host without a notifier credential, run the same check from a monitoring
+host with a working `hermes-ping` and an already verified SSH alias for the target.
+Keep one notification owner per target.
+
+From the monitoring host, run the preflight with the SSH alias in place of `remote-agent`:
+
+```sh
+python3 bin/check_pool_health.py --ssh-host remote-agent --check-only --json
+```
+
+SSH uses noninteractive authentication and strict host-key checking, with agent
+and port forwarding disabled. The target needs `aiuse` and `paseo` on the user
+PATH, with an aiuse sampler keeping the quota snapshot current. Keep the
+sampler's `[sampling].idle_interval` comfortably below
+`[analysis].fresh_threshold_seconds`. For example, use a 900-second idle
+interval with a 1,800-second freshness threshold.
+
+The collector reads run on the target. Alert delivery and a separate state
+file for each alias stay on the monitoring host. An unreadable source or stale
+snapshot alerts on transition and re-arms after the source recovers. [OpenSSH configuration](https://man.openbsd.org/ssh_config)
+
+For a recurring check on a Linux monitoring host, install the checker as
+`~/.local/libexec/check_pool_health.py` and make it executable. Install the
+`paseo-pool-health-ssh@.service` and `paseo-pool-health-ssh@.timer` templates into
+`~/.config/systemd/user/`, then enable the instance for the alias:
+
+```sh
+systemctl --user daemon-reload
+systemctl --user enable --now paseo-pool-health-ssh@remote-agent.timer
+```
+
+Use `--expect-provider` and `--expect-pool` in the preflight or a per-instance
+service override to require entries that may never have appeared.
+Provider entries in the catalog are readiness signals. Account and quota checks
+still determine which pools are usable.
+
 ## Who may reach the Mac's daemon (Tailscale grant, 2026-11-21; port 3333 retired 2026-12-10)
 
 A Tailscale grant restricts network access to Big Mac on TCP port `7263` (the former `:3333` alias was retired 2026-12-10). Remote clients

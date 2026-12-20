@@ -10,6 +10,8 @@ normal consumption states. Catalog readiness alone does not prove account login.
 Use --expect-provider ID and --expect-pool PROVIDER[/ACCOUNT[/POOL_ID]] for
 required providers or accounts that might never have appeared. Options repeat.
 Use --check-only to read and report without writing state or sending alerts.
+With --ssh-host ALIAS, read the target's sources over an existing SSH setup and
+keep the target's state and notification delivery on the monitoring host.
 
 Exit 0 means the sources were read and any notification was sent. Exit 2 lets
 fleet-watch report repeated source failures or retry failed alerts.
@@ -20,6 +22,8 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
+import shlex
 import socket
 import subprocess
 import sys
@@ -47,20 +51,48 @@ AUTH_HINTS = (
 )
 
 
-def read_aiuse() -> dict:
+def source_command(argv: list[str], ssh_host: str | None) -> list[str]:
+    if ssh_host is None:
+        return argv
+    remote_path = 'PATH="$HOME/.local/bin:/run/current-system/sw/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"'
+    return [
+        "ssh",
+        "-n",
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "StrictHostKeyChecking=yes",
+        "-o",
+        "ForwardAgent=no",
+        "-o",
+        "ClearAllForwardings=yes",
+        "-o",
+        "ConnectTimeout=5",
+        "--",
+        ssh_host,
+        f"{remote_path} exec {shlex.join(argv)}",
+    ]
+
+
+def read_aiuse(ssh_host: str | None = None) -> dict:
     """Run aiuse once. Raises RuntimeError with a short reason on any failure."""
     try:
         proc = subprocess.run(
-            ["aiuse", "--available", "--json"],
+            source_command(["aiuse", "--available", "--json"], ssh_host),
             capture_output=True,
             text=True,
             timeout=AIUSE_TIMEOUT,
             check=False,
         )
-    except FileNotFoundError:
-        raise RuntimeError("aiuse not on PATH")
+    except OSError as exc:
+        message = "cannot run SSH for aiuse" if ssh_host else "cannot run local aiuse"
+        if isinstance(exc, FileNotFoundError) and ssh_host is None:
+            message = "aiuse not on PATH"
+        raise RuntimeError(message) from None
     except subprocess.TimeoutExpired:
         raise RuntimeError(f"aiuse timed out after {AIUSE_TIMEOUT}s")
+    if ssh_host and proc.returncode == 255:
+        raise RuntimeError("SSH could not read aiuse")
     if proc.returncode not in (0, 3):
         raise RuntimeError(f"aiuse exit {proc.returncode}")
     try:
@@ -74,10 +106,10 @@ def read_aiuse() -> dict:
     return report
 
 
-def read_paseo() -> list[dict]:
+def read_paseo(ssh_host: str | None = None) -> list[dict]:
     try:
         proc = subprocess.run(
-            ["paseo", "provider", "ls", "--json"],
+            source_command(["paseo", "provider", "ls", "--json"], ssh_host),
             capture_output=True,
             text=True,
             timeout=12,
@@ -85,7 +117,10 @@ def read_paseo() -> list[dict]:
         )
         catalog = json.loads(proc.stdout)
     except (OSError, ValueError, subprocess.SubprocessError):
-        raise RuntimeError("cannot read the local Paseo provider catalog") from None
+        location = "remote" if ssh_host else "local"
+        raise RuntimeError(
+            f"cannot read the {location} Paseo provider catalog"
+        ) from None
     if not isinstance(catalog, list) or not all(
         isinstance(row, dict) and isinstance(row.get("provider"), str)
         for row in catalog
@@ -300,7 +335,12 @@ def summary_by_provider(current: dict) -> str:
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(add_help=True, description=__doc__.splitlines()[0])
-    ap.add_argument("--state", default=STATE_DEFAULT)
+    ap.add_argument("--state")
+    ap.add_argument(
+        "--ssh-host",
+        metavar="ALIAS",
+        help="read a known SSH host and send alerts locally",
+    )
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--check-only", action="store_true")
     ap.add_argument("--expect-provider", action="append", default=[], metavar="ID")
@@ -314,11 +354,18 @@ def main(argv: list[str] | None = None) -> int:
         "--reset-state", action="store_true", help="forget what was seen before"
     )
     args = ap.parse_args(argv)
+    if args.ssh_host is not None and not re.fullmatch(
+        r"[A-Za-z0-9][A-Za-z0-9_.-]*", args.ssh_host
+    ):
+        ap.error("--ssh-host must be an SSH host alias")
+    state_path = Path(args.state or STATE_DEFAULT)
+    if args.ssh_host and args.state is None:
+        state_path = state_path.with_name(f"pool-health-ssh-{args.ssh_host}.json")
 
     state: dict = {}
     if not args.reset_state:
         try:
-            with open(args.state, encoding="utf-8") as fh:
+            with state_path.open(encoding="utf-8") as fh:
                 loaded = json.load(fh)
                 state = loaded if isinstance(loaded, dict) else {}
         except (OSError, ValueError):
@@ -331,16 +378,24 @@ def main(argv: list[str] | None = None) -> int:
     current = previous
     report = {}
     found = []
+    quota_read = False
     gaps = prior_provider_gaps
     try:
-        report = read_aiuse()
+        report = read_aiuse(args.ssh_host)
+        if (
+            args.ssh_host
+            and report.get("fresh") is False
+            and not report.get("stale_pools")
+        ):
+            raise RuntimeError("remote aiuse quota snapshot is stale")
         current = survey(report)
         retain_missing(current, previous, args.expect_pool)
         found = degradations(current, previous)
+        quota_read = True
     except RuntimeError as exc:
         errors.append(str(exc))
     try:
-        catalog = read_paseo()
+        catalog = read_paseo(args.ssh_host)
         seen_providers.update(
             row["provider"]
             for row in catalog
@@ -354,9 +409,20 @@ def main(argv: list[str] | None = None) -> int:
         )
     except RuntimeError as exc:
         errors.append(str(exc))
-    line = summary(current)
+    if args.ssh_host:
+        # A standalone SSH timer has no fleet-watch failure supervisor.
+        previous_errors = state.get("source_errors") or []
+        found.extend(
+            ("source", error) for error in errors if error not in previous_errors
+        )
+    line = (
+        "quota readiness unknown"
+        if args.ssh_host and not quota_read
+        else summary(current)
+    )
 
     payload = {
+        **({"ssh_host": args.ssh_host} if args.ssh_host else {}),
         "checked_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "aiuse_age_seconds": report.get("age_seconds"),
         "summary": line,
@@ -385,13 +451,14 @@ def main(argv: list[str] | None = None) -> int:
     # "failed N times in a row" rule would never fire for something that fails a single pass.
     # Re-arm by recovering and breaking again, which is the semantics wanted for "has this
     # account stopped working".
+    host = args.ssh_host or socket.gethostname()
     try:
         for offset in range(0, len(found), 10):
             line_one = "; ".join(
                 f"{key}: {why}" for key, why in found[offset : offset + 10]
             )
             subprocess.run(
-                ["hermes-ping", f"pool-health on {socket.gethostname()}: {line_one}"],
+                ["hermes-ping", f"pool-health on {host}: {line_one}"],
                 capture_output=True,
                 text=True,
                 timeout=30,
@@ -402,23 +469,24 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     try:
-        Path(args.state).parent.mkdir(parents=True, exist_ok=True)
-        tmp = args.state + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as fh:
+        state_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = state_path.with_name(f"{state_path.name}.tmp")
+        with tmp.open("w", encoding="utf-8") as fh:
             json.dump(
                 {
                     "updated_at": payload["checked_at"],
                     "pools": current,
                     "provider_gaps": gaps,
                     "seen_providers": sorted(seen_providers),
+                    **({"source_errors": errors} if args.ssh_host else {}),
                 },
                 fh,
                 indent=1,
             )
-        os.replace(tmp, args.state)
+        os.replace(tmp, state_path)
     except OSError as exc:
         print(
-            f"pool-health: cannot write state {args.state}: {exc.strerror}",
+            f"pool-health: cannot write state {state_path}: {exc.strerror}",
             file=sys.stderr,
         )
         return 2

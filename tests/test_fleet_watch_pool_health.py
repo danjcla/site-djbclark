@@ -5,6 +5,8 @@ import json
 import subprocess
 from pathlib import Path
 
+import pytest
+
 spec = importlib.util.spec_from_file_location(
     "check_pool_health",
     Path(__file__).resolve().parents[1] / "bin" / "check_pool_health.py",
@@ -105,9 +107,9 @@ def test_no_usable_pools_exit_preserves_account_readings(monkeypatch):
 
 def test_failed_notice_retries_without_losing_new_gaps(monkeypatch, tmp_path):
     monkeypatch.setattr(
-        check, "read_aiuse", lambda: {"available": [], "unavailable": []}
+        check, "read_aiuse", lambda _host: {"available": [], "unavailable": []}
     )
-    monkeypatch.setattr(check, "read_paseo", lambda: [])
+    monkeypatch.setattr(check, "read_paseo", lambda _host: [])
     state = tmp_path / "pool-state.json"
     alerts = []
 
@@ -127,3 +129,127 @@ def test_failed_notice_retries_without_losing_new_gaps(monkeypatch, tmp_path):
     assert "paseo/pi: missing from Paseo" in alerts[-1]
     assert check.main(args) == 0
     assert len(alerts) == 2
+
+
+def test_ssh_check_uses_verified_transport_and_check_only_is_read_only(
+    monkeypatch, tmp_path, capsys
+):
+    monkeypatch.setattr(check, "STATE_DEFAULT", str(tmp_path / "pool-health.json"))
+    calls = []
+
+    def run(argv, **kwargs):
+        calls.append(argv)
+        if argv[-1].endswith("exec aiuse --available --json"):
+            data = {
+                "available": [],
+                "unavailable": [{"provider": "claude", "recovery": "unknown"}],
+            }
+            return subprocess.CompletedProcess(argv, 3, json.dumps(data))
+        assert argv[-1].endswith("exec paseo provider ls --json")
+        catalog = [
+            {"provider": "claude", "enabled": "Enabled", "status": "unavailable"}
+        ]
+        return subprocess.CompletedProcess(argv, 0, json.dumps(catalog))
+
+    monkeypatch.setattr(check.subprocess, "run", run)
+    assert check.main(["--ssh-host", "remote-agent", "--check-only", "--json"]) == 0
+    assert len(calls) == 2
+    for argv in calls:
+        assert argv[0] == "ssh"
+        assert "BatchMode=yes" in argv
+        assert "StrictHostKeyChecking=yes" in argv
+        assert "ForwardAgent=no" in argv
+        assert "ClearAllForwardings=yes" in argv
+        assert argv[-3:-1] == ["--", "remote-agent"]
+    body = json.loads(capsys.readouterr().out)
+    assert body["ssh_host"] == "remote-agent"
+    assert body["pool_gaps"] == {"claude/None/None": "unknown"}
+    assert body["provider_gaps"] == {"claude": "Paseo reports unavailable"}
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("alias", ["-invalid", "a/b", "account@host"])
+def test_ssh_target_must_be_an_alias(alias):
+    with pytest.raises(SystemExit) as result:
+        check.main([f"--ssh-host={alias}"])
+    assert result.value.code == 2
+
+
+def test_remote_source_failures_alert_once_per_target_and_rearm(monkeypatch, tmp_path):
+    monkeypatch.setattr(check, "STATE_DEFAULT", str(tmp_path / "pool-health.json"))
+    offline = {"remote-a", "remote-b"}
+    alerts = []
+
+    def run(argv, **kwargs):
+        if argv[0] == "hermes-ping":
+            alerts.append(argv[1])
+            return subprocess.CompletedProcess(argv, 0)
+        assert argv[0] == "ssh"
+        host = argv[-2]
+        if host in offline:
+            if kwargs["check"]:
+                raise subprocess.CalledProcessError(255, argv)
+            return subprocess.CompletedProcess(argv, 255, "", "remote-only details")
+        data = {"available": [], "unavailable": []} if "exec aiuse" in argv[-1] else []
+        return subprocess.CompletedProcess(argv, 0, json.dumps(data))
+
+    monkeypatch.setattr(check.subprocess, "run", run)
+    first = ["--ssh-host", "remote-a"]
+    second = ["--ssh-host", "remote-b"]
+    assert check.main(first) == 2
+    assert check.main(first) == 2
+    assert check.main(second) == 2
+    assert [a.split(":", 1)[0] for a in alerts] == [
+        "pool-health on remote-a",
+        "pool-health on remote-b",
+    ]
+    assert all(
+        "source: SSH could not read aiuse" in a and "remote-only details" not in a
+        for a in alerts
+    )
+    assert (tmp_path / "pool-health-ssh-remote-a.json").exists()
+    assert (tmp_path / "pool-health-ssh-remote-b.json").exists()
+    assert not (tmp_path / "pool-health.json").exists()
+
+    offline.remove("remote-a")
+    assert check.main(first) == 0
+    offline.add("remote-a")
+    assert check.main(first) == 2
+    assert len(alerts) == 3
+
+
+def test_stale_empty_remote_snapshot_preserves_last_good_pools(
+    monkeypatch, tmp_path, capsys
+):
+    state = tmp_path / "pool-state.json"
+    previous = check.survey(
+        {
+            "available": [
+                {"provider": "claude", "account": "default", "pool_id": "claude"}
+            ]
+        }
+    )
+    state.write_text(json.dumps({"pools": previous}), encoding="utf-8")
+    stale = {
+        "available": [],
+        "unavailable": [],
+        "fresh": False,
+        "age_seconds": 2084.3,
+        "stale_pools": [],
+    }
+    monkeypatch.setattr(check, "read_aiuse", lambda _host: stale)
+    monkeypatch.setattr(check, "read_paseo", lambda _host: [])
+    monkeypatch.setattr(
+        check.subprocess,
+        "run",
+        lambda argv, **_: subprocess.CompletedProcess(argv, 0),
+    )
+
+    assert (
+        check.main(["--ssh-host", "remote-agent", "--state", str(state), "--json"]) == 2
+    )
+    body = json.loads(capsys.readouterr().out)
+    assert body["errors"] == ["remote aiuse quota snapshot is stale"]
+    assert body["aiuse_age_seconds"] == 2084.3
+    assert body["summary"] == "quota readiness unknown"
+    assert json.loads(state.read_text(encoding="utf-8"))["pools"] == previous
