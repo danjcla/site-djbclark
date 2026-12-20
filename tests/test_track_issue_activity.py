@@ -3,7 +3,15 @@
 from __future__ import annotations
 
 import importlib.util
+import json
+import os
+import stat
+import subprocess
+import sys
 from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
 import yaml
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -130,3 +138,614 @@ def test_workflows_valid_yaml_and_no_matrix_or_old_repo():
     yaml.safe_load(sync_text)
     assert "djbclark/site-djbclark" not in sync_text
     assert 'branch="auto/track-new-issues"' in sync_text
+
+
+def test_repo_re_and_entry_validation():
+    assert tia.REPO_RE.pattern.startswith(r"\A")
+    assert tia.REPO_RE.pattern.endswith(r"\Z")
+    assert tia.REPO_RE.fullmatch("owner/repo")
+    assert tia.REPO_RE.search("owner/repo\n") is None
+
+    for bad_repo in (
+        None,
+        123,
+        "",
+        "owner",
+        "owner/repo\n",
+        " owner/repo",
+        "owner/repo ",
+        "a/b/c",
+        "/repo",
+        "owner/",
+        "./repo",
+        "../repo",
+        "owner/.",
+        "owner/..",
+        "a" * 101 + "/repo",
+        "owner/" + "b" * 101,
+    ):
+        with pytest.raises(ValueError):
+            tia.build_graphql_query([{"repo": bad_repo, "number": 1}])
+
+    # Matches real `.github/tracked-issues.json` string numbers and int numbers.
+    q, v = tia.build_graphql_query(
+        [{"repo": "owner/repo", "number": "54", "type": "Discussion"}]
+    )
+    assert "discussion(number: $n0)" in q
+    assert v["n0"] == 54
+
+    for bad_num in (
+        True,
+        False,
+        0,
+        -5,
+        1.5,
+        "abc",
+        "1\n",
+        "+1",
+        " 1 ",
+        "1_0",
+        "²",
+        "",
+        None,
+        [],
+        tia.MAX_ISSUE_NUMBER + 1,
+        "9" * 4301,
+    ):
+        with pytest.raises(ValueError):
+            tia.build_graphql_query([{"repo": "owner/repo", "number": bad_num}])
+
+    for bad_kind in ("", "issue\n", "pr", 1, False, []):
+        with pytest.raises(ValueError):
+            tia.build_graphql_query(
+                [{"repo": "owner/repo", "number": 1, "type": bad_kind}]
+            )
+
+    with pytest.raises(ValueError):
+        tia.build_graphql_query([])
+    with pytest.raises(ValueError):
+        tia.build_graphql_query(
+            [{"repo": "a/b", "number": i} for i in range(1, tia.BATCH_SIZE + 2)]
+        )
+    with pytest.raises(ValueError):
+        tia.build_graphql_query("not-a-list")
+    with pytest.raises(ValueError):
+        tia.build_graphql_query(["not-a-dict"])
+
+
+def test_fetch_batch_graphql_subprocess_contract_and_guards(monkeypatch, capsys):
+    captured = {}
+
+    def fake_run(cmd, **kwargs):
+        captured["cmd"] = cmd
+        captured["kwargs"] = kwargs
+        return SimpleNamespace(
+            returncode=0,
+            stdout=json.dumps(
+                {
+                    "data": {
+                        "i0": {
+                            "item": {
+                                "title": "Hello",
+                                "state": "MERGED",
+                                "updatedAt": "2026-01-01T00:00:00Z",
+                                "comments": {"totalCount": 3},
+                            }
+                        },
+                        "i1": {
+                            "item": {
+                                "title": 123,
+                                "closed": "false",
+                                "updatedAt": None,
+                                "comments": {"totalCount": 0},
+                            }
+                        },
+                        "i2": {
+                            "item": {
+                                "title": "Bad bool count",
+                                "state": "OPEN",
+                                "comments": {"totalCount": True},
+                            }
+                        },
+                        "i3": {
+                            "item": {
+                                "title": "Bad neg count",
+                                "state": "OPEN",
+                                "comments": {"totalCount": -1},
+                            }
+                        },
+                    }
+                }
+            ),
+            stderr="",
+        )
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    res = tia.fetch_batch_graphql(
+        [
+            {"repo": "org/repo", "number": 1},
+            {"repo": "org/repo", "number": 2, "type": "discussion"},
+            {"repo": "org/repo", "number": 3},
+            {"repo": "org/repo", "number": 4},
+        ],
+        timeout=12.5,
+    )
+    kw = captured["kwargs"]
+    assert kw["stdin"] is subprocess.DEVNULL
+    assert kw["encoding"] == "utf-8"
+    assert kw["errors"] == "replace"
+    assert kw["check"] is False
+    assert kw["capture_output"] is True
+    assert kw["timeout"] == 12.5
+    assert "text" not in kw
+    assert res == {
+        "issue:org/repo#1": {
+            "state": "closed",
+            "comment_count": 3,
+            "updated_at": "2026-01-01T00:00:00Z",
+            "title": "Hello",
+        },
+        "discussion:org/repo#2": {
+            "state": "unknown",
+            "comment_count": 0,
+            "updated_at": "",
+            "title": "",
+        },
+    }
+
+    # Empty batch does not invoke subprocess.
+    called = []
+    monkeypatch.setattr(subprocess, "run", lambda *a, **kw: called.append(a))
+    assert tia.fetch_batch_graphql([]) == {}
+    assert called == []
+
+    for bad_timeout in (
+        True,
+        False,
+        0,
+        -1,
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+        "5",
+    ):
+        with pytest.raises(ValueError):
+            tia.fetch_batch_graphql([{"repo": "a/b", "number": 1}], timeout=bad_timeout)
+
+    with pytest.raises(ValueError):
+        tia.fetch_batch_graphql(
+            [{"repo": "a/b", "number": i} for i in range(1, tia.BATCH_SIZE + 2)]
+        )
+
+    # Nonzero exit with partial valid data still returns valid items.
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda *a, **kw: SimpleNamespace(
+            returncode=1,
+            stdout=json.dumps(
+                {
+                    "data": {
+                        "i0": {
+                            "item": {
+                                "title": "Alive",
+                                "state": "OPEN",
+                                "updatedAt": "t1",
+                                "comments": {"totalCount": 1},
+                            }
+                        }
+                    },
+                    "errors": [{"type": "NOT_FOUND"}],
+                }
+            ),
+            stderr="partial error",
+        ),
+    )
+    partial = tia.fetch_batch_graphql([{"repo": "org/repo", "number": 1}])
+    assert "issue:org/repo#1" in partial
+
+    # Nonzero exit with empty stdout logs sanitized stderr without leaking creds/ANSI.
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda *a, **kw: SimpleNamespace(
+            returncode=1,
+            stdout="",
+            stderr="\x1b[31mfail\x1b[0m https://user:sec/ret@api.github.com/graphql",
+        ),
+    )
+    assert tia.fetch_batch_graphql([{"repo": "org/repo", "number": 1}]) == {}
+    err_out = capsys.readouterr().err
+    assert "\x1b" not in err_out
+    assert "sec/ret" not in err_out
+    assert "https://[REDACTED]@api.github.com/graphql" in err_out
+
+
+@pytest.mark.parametrize(
+    "bad_stdout",
+    [
+        '{"data": NaN}',
+        '{"data": Infinity}',
+        '{"data": -Infinity}',
+        '{"data": 1e500}',
+        '{"data": -1e500}',
+        '{"data": {"i0": {}}, "data": {}}',
+        "[" * 70 + "]" * 70,
+        "\ud800",
+        r'{"data":{"i0":{"item":{"title":"\ud800","state":"OPEN","comments":{"totalCount":0}}}}}',
+        '{"data": ' + ("9" * 4301) + "}",
+        "[]",
+        '"just a string"',
+        "123",
+        "x" * (tia.MAX_JSON_BYTES + 1),
+    ],
+)
+def test_fetch_batch_graphql_rejects_bad_json_stdout(monkeypatch, bad_stdout):
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda *a, **kw: SimpleNamespace(returncode=0, stdout=bad_stdout, stderr=""),
+    )
+    assert tia.fetch_batch_graphql([{"repo": "org/repo", "number": 1}]) == {}
+
+
+def test_fetch_batch_graphql_catches_recursion_error(monkeypatch):
+    def boom(*args, **kwargs):
+        raise RecursionError("too deep")
+
+    monkeypatch.setattr(json, "loads", boom)
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda *a, **kw: SimpleNamespace(
+            returncode=0, stdout='{"data": {}}', stderr=""
+        ),
+    )
+    assert tia.fetch_batch_graphql([{"repo": "org/repo", "number": 1}]) == {}
+
+
+def test_sanitize_stderr_ansi_controls_and_url_creds():
+    raw = (
+        "\x1b[31;1mERR\x1b[0m \x1b[?25h"
+        "\x1b]0;spoof\x07\x1b]8;;https://evil.example\x1b\\link\x1b]8;;\x1b\\"
+        "\x1bP1$rfoo\x1b\\\x9b32mok\x9b0m\x9d0;t\x9c\x90dcs\x9c\x85\x1b(B\x1b"
+        "\x00\x07\u200b\u202e\ufeff\ud800\u2028line2\u2029line3"
+    )
+    cleaned = tia._sanitize_stderr(raw)
+    assert cleaned == "ERR linkok line2 line3"
+
+    assert (
+        tia._sanitize_stderr("https://user:secret@github.com/org/repo")
+        == "https://[REDACTED]@github.com/org/repo"
+    )
+    assert (
+        tia._sanitize_stderr("https://token@api.github.com/graphql")
+        == "https://[REDACTED]@api.github.com/graphql"
+    )
+    assert (
+        tia._sanitize_stderr("https://user:p@ss@github.com/org/repo")
+        == "https://[REDACTED]@github.com/org/repo"
+    )
+    assert (
+        tia._sanitize_stderr("https://user:p/a/s/s@github.com/org/repo")
+        == "https://[REDACTED]@github.com/org/repo"
+    )
+    assert (
+        tia._sanitize_stderr("https://user:p/a@b@github.com/org/@alice")
+        == "https://[REDACTED]@github.com/org/@alice"
+    )
+    # Preserve @user paths and query emails without credentials.
+    for preserved in (
+        "https://github.com/@alice/repo",
+        "https://example.com:8080/@alice/profile",
+        "https://example.com:8080/v1/@alice",
+        "https://example.com:8080/@alice@mastodon.social",
+        "https://github.com/org/repo?email=a@b.com",
+    ):
+        assert tia._sanitize_stderr(preserved) == preserved
+
+    assert tia._sanitize_stderr("abcdef", max_len=2) == "ab"
+    assert tia._sanitize_stderr("abcdef", max_len=5) == "ab..."
+
+
+def test_strict_json_helpers():
+    # Valid surrogate pair decodes cleanly.
+    assert tia._loads_strict_json_text(r'"\ud83d\ude00"') == "\U0001f600"
+
+    with pytest.raises(ValueError):
+        tia._loads_strict_json_text("[1, 2, 3, 4]", max_nodes=3)
+    with pytest.raises(ValueError):
+        tia._loads_strict_json_text(r'{"\ud800": 1}')
+    with pytest.raises(ValueError):
+        tia._loads_strict_json_bytes(b"\xed\xa0\x80")
+
+    with pytest.raises(ValueError):
+        tia._dumps_strict_json_bytes({"x": float("nan")})
+    with pytest.raises(ValueError):
+        tia._dumps_strict_json_bytes({"x": float("inf")})
+    with pytest.raises(ValueError):
+        tia._dumps_strict_json_bytes({"x": "\ud800"})
+    with pytest.raises(ValueError):
+        tia._dumps_strict_json_bytes({"\ud800": "x"})
+    with pytest.raises(ValueError):
+        tia._dumps_strict_json_bytes({1: "non-str-key"})
+
+    cyc = {}
+    cyc["self"] = cyc
+    with pytest.raises(ValueError):
+        tia._dumps_strict_json_bytes(cyc)
+
+
+def test_bounded_regular_file_reads_and_darwin_exception(tmp_path, monkeypatch):
+    good = tmp_path / "data.json"
+    good.write_text('{"ok": true}\n', encoding="utf-8")
+    assert tia._read_regular_file_bytes(good, max_bytes=64) == b'{"ok": true}\n'
+
+    with pytest.raises(ValueError):
+        tia._read_regular_file_bytes(good, max_bytes=4)
+
+    link = tmp_path / "link.json"
+    link.symlink_to(good)
+    with pytest.raises(OSError):
+        tia._read_regular_file_bytes(link)
+
+    real_dir = tmp_path / "real_dir"
+    real_dir.mkdir()
+    (real_dir / "nested.json").write_text("{}", encoding="utf-8")
+    sym_dir = tmp_path / "sym_dir"
+    sym_dir.symlink_to(real_dir)
+    with pytest.raises(OSError):
+        tia._read_regular_file_bytes(sym_dir / "nested.json")
+
+    with pytest.raises(ValueError):
+        tia._read_regular_file_bytes(real_dir)
+
+    if hasattr(os, "mkfifo"):
+        fifo = tmp_path / "pipe.json"
+        os.mkfifo(str(fifo))
+        with pytest.raises(ValueError):
+            tia._read_regular_file_bytes(fifo)
+
+    # Simulate macOS root symlink exception vs untrusted symlink target/uid.
+    monkeypatch.setattr(sys, "platform", "darwin")
+    fake_priv = tmp_path / "private"
+    fake_tmp = fake_priv / "tmp"
+    fake_tmp.mkdir(parents=True)
+    target_file = fake_tmp / "state.json"
+    target_file.write_text("{}", encoding="utf-8")
+    root_tmp_name = "tmp"
+    real_lstat = os.lstat
+    real_readlink = os.readlink
+    real_open = os.open
+
+    def mock_open(path, flags, mode=0o777, *, dir_fd=None):
+        if dir_fd is None and path == os.sep:
+            return real_open(str(tmp_path), flags, mode)
+        return real_open(path, flags, mode, dir_fd=dir_fd)
+
+    def mock_lstat_ok(path, *, dir_fd=None):
+        if path == root_tmp_name and dir_fd is not None:
+            return SimpleNamespace(st_mode=stat.S_IFLNK | 0o777, st_uid=0)
+        return real_lstat(path, dir_fd=dir_fd)
+
+    def mock_readlink_ok(path, *, dir_fd=None):
+        if path == root_tmp_name and dir_fd is not None:
+            return f"private{os.sep}tmp"
+        return real_readlink(path, dir_fd=dir_fd)
+
+    monkeypatch.setattr(os, "open", mock_open)
+    monkeypatch.setattr(os, "lstat", mock_lstat_ok)
+    monkeypatch.setattr(os, "readlink", mock_readlink_ok)
+    sim_path = f"{os.sep}tmp{os.sep}state.json"
+    assert tia._read_regular_file_bytes(sim_path) == b"{}"
+
+    monkeypatch.setattr(
+        os,
+        "lstat",
+        lambda path, *, dir_fd=None: (
+            SimpleNamespace(st_mode=stat.S_IFLNK | 0o777, st_uid=501)
+            if path == root_tmp_name and dir_fd is not None
+            else real_lstat(path, dir_fd=dir_fd)
+        ),
+    )
+    with pytest.raises(OSError):
+        tia._read_regular_file_bytes(sim_path)
+
+
+def test_atomic_write_json_modes_cleanup_and_short_writes(tmp_path, monkeypatch):
+    target = tmp_path / "nested" / "state.json"
+    tia._atomic_write_json(target, {"a": 1}, sort_keys=True, indent=2)
+    assert json.loads(target.read_text(encoding="utf-8")) == {"a": 1}
+    assert stat.S_IMODE(target.stat().st_mode) == 0o644
+
+    os.chmod(str(target), 0o600)
+    tia._atomic_write_json(target, {"a": 2})
+    assert stat.S_IMODE(target.stat().st_mode) == 0o600
+
+    os.chmod(str(target), 0o777)
+    tia._atomic_write_json(target, {"a": 3})
+    assert stat.S_IMODE(target.stat().st_mode) == 0o644
+
+    # Pre-disk failure does not alter target or leave temp files.
+    with pytest.raises(ValueError):
+        tia._atomic_write_json(target, {"bad": "\ud800"})
+    assert json.loads(target.read_text(encoding="utf-8")) == {"a": 3}
+    assert list(target.parent.glob("*.tmp")) == []
+
+    # Refuse symlink and directory overwrites.
+    link = tmp_path / "link.json"
+    link.symlink_to(target)
+    with pytest.raises(ValueError):
+        tia._atomic_write_json(link, {"a": 4})
+    with pytest.raises(ValueError):
+        tia._atomic_write_json(target.parent, {"a": 4})
+
+    # Short-write loop and fsync on both file and directory fds.
+    real_write = os.write
+    real_fsync = os.fsync
+    write_calls = []
+    fsync_calls = []
+
+    def short_write(fd, data):
+        chunk = bytes(data[:3])
+        write_calls.append(len(chunk))
+        return real_write(fd, chunk)
+
+    def track_fsync(fd):
+        fsync_calls.append(fd)
+        return real_fsync(fd)
+
+    monkeypatch.setattr(os, "write", short_write)
+    monkeypatch.setattr(os, "fsync", track_fsync)
+    tia._atomic_write_json(target, {"short": "write-payload"})
+    assert len(write_calls) > 1
+    assert len(fsync_calls) == 2
+    assert json.loads(target.read_text(encoding="utf-8")) == {"short": "write-payload"}
+
+    # BaseException (KeyboardInterrupt) during replace unlinks temp file cleanly.
+    def interrupt_replace(*args, **kwargs):
+        raise KeyboardInterrupt("stop")
+
+    monkeypatch.setattr(os, "replace", interrupt_replace)
+    with pytest.raises(KeyboardInterrupt):
+        tia._atomic_write_json(target, {"new": "value"})
+    assert json.loads(target.read_text(encoding="utf-8")) == {"short": "write-payload"}
+    assert list(target.parent.glob("*.tmp")) == []
+
+
+def test_format_pack_and_run_sweep_guards():
+    rendered = tia.format_entry_html(
+        {"repo": "a/b", "number": "7"},
+        {
+            "title": "Fix \x00\u202e\u200b\ud800\u2028<tag> & \"q\"",
+            "state": "open\x07\u2029",
+        },
+        "\x00\u200b",
+        "open\x00 -> closed\u202e",
+    )
+    assert "Fix &lt;tag&gt; &amp; &quot;q&quot;" in rendered
+    assert "Status: <b>open</b>" in rendered
+    assert "Comments:" not in rendered
+    assert "open -&gt; closed" in rendered
+    for bad in ("\x00", "\x07", "\u200b", "\u202e", "\ud800", "\u2028", "\u2029"):
+        assert bad not in rendered
+
+    for bad_limit in (True, False, 0, -1, 1.5, "10", None):
+        with pytest.raises(ValueError):
+            tia.pack_messages(["hi"], limit=bad_limit)
+    packed = tia.pack_messages(["a\x00\u202eb\nc", "d"], limit=20)
+    assert packed == ["ab\nc\n\nd"]
+
+    with pytest.raises(TypeError):
+        tia.format_entry_html({"repo": "a/b", "number": 1}, "not-a-dict", "", "")
+    with pytest.raises(TypeError):
+        tia.pack_messages("not-a-sequence")
+    for bad_batch in (True, False, 0, -2, 2.5):
+        with pytest.raises(ValueError):
+            tia.run_sweep([], {}, batch_size=bad_batch)
+    with pytest.raises(TypeError):
+        tia.run_sweep("bad", {})
+    with pytest.raises(TypeError):
+        tia.run_sweep([], [])
+
+    new_state, chunks, dirty = tia.run_sweep(
+        [{"repo": "a/b", "number": 1}],
+        {"issue:a/b#1": {"state": "open", "comment_count": "corrupt"}},
+        fetcher=lambda batch: {
+            "issue:a/b#1": {
+                "state": "open\u200b",
+                "comment_count": 2,
+                "updated_at": "t1\x00",
+                "title": "ok",
+            }
+        },
+    )
+    assert new_state["issue:a/b#1"] == {
+        "state": "open",
+        "comment_count": 2,
+        "updated_at": "t1",
+    }
+    assert chunks == []
+    assert dirty is False
+
+
+def test_main_end_to_end_real_tracked_and_interrupt(tmp_path, monkeypatch):
+    tracked_path = REPO_ROOT / ".github" / "tracked-issues.json"
+    state_path = tmp_path / "state.json"
+    messages_path = tmp_path / "messages.json"
+    meta_path = tmp_path / "messages.meta.json"
+
+    # Seed corrupt regular state file; main() should recover to empty state.
+    state_path.write_text('{"bad": NaN}', encoding="utf-8")
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda *a, **kw: SimpleNamespace(returncode=0, stdout="", stderr=""),
+    )
+    rc = tia.main(
+        [
+            "--tracked",
+            str(tracked_path),
+            "--state",
+            str(state_path),
+            "--messages-out",
+            str(messages_path),
+        ]
+    )
+    assert rc == 0
+    assert json.loads(state_path.read_text(encoding="utf-8")) == {}
+    assert json.loads(messages_path.read_text(encoding="utf-8")) == []
+    assert json.loads(meta_path.read_text(encoding="utf-8")) == {
+        "cache_dirty": False,
+        "message_count": 0,
+    }
+
+    # Symlink tracked or state file fails loudly.
+    real_tracked = tmp_path / "tracked.json"
+    real_tracked.write_text('{"issue": []}', encoding="utf-8")
+    sym_tracked = tmp_path / "sym-tracked.json"
+    sym_tracked.symlink_to(real_tracked)
+    with pytest.raises(OSError):
+        tia.main(
+            [
+                "--tracked",
+                str(sym_tracked),
+                "--state",
+                str(state_path),
+                "--messages-out",
+                str(messages_path),
+            ]
+        )
+
+    sym_state = tmp_path / "sym-state.json"
+    sym_state.symlink_to(state_path)
+    with pytest.raises(OSError):
+        tia.main(
+            [
+                "--tracked",
+                str(real_tracked),
+                "--state",
+                str(sym_state),
+                "--messages-out",
+                str(messages_path),
+            ]
+        )
+
+    # KeyboardInterrupt maps to exit code 130.
+    def raise_interrupt(*args, **kwargs):
+        raise KeyboardInterrupt()
+
+    monkeypatch.setattr(tia, "run_sweep", raise_interrupt)
+    assert (
+        tia.main(
+            [
+                "--tracked",
+                str(real_tracked),
+                "--state",
+                str(state_path),
+                "--messages-out",
+                str(messages_path),
+            ]
+        )
+        == 130
+    )
