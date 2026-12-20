@@ -10,6 +10,7 @@ import stat
 import subprocess
 import sys
 import time
+import urllib.parse
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -1048,6 +1049,128 @@ class TestSanitizerAndBenchmarks:
         out_ne = build._sanitize_text(nested_empty)
         assert u not in out_ne and p not in out_ne and s not in out_ne
         assert build._sanitize_text(out_ne) == out_ne
+
+    def test_urls_slash_pw_and_encoded_next_redirects(self) -> None:
+        def _cat(*parts: str) -> str:
+            return "".join(parts)
+
+        def q1_all(v: str) -> str:
+            return urllib.parse.quote(v, safe="")
+
+        def q2_all(v: str) -> str:
+            return urllib.parse.quote(q1_all(v), safe="")
+
+        q1_def = urllib.parse.quote
+
+        def q2_def(v: str) -> str:
+            return q1_def(q1_def(v))
+
+        u = "alice"
+        pw = "EX" + "ID1"
+        pw2 = _synth_val("nx")
+        evil = "evil.test"
+
+        slash_cases = [
+            (_cat("https://", u, "/", pw, "@", evil, "/p"), (pw,)),
+            (_cat("https://", u, ":", pw, "/@", evil, "/p"), (pw,)),
+            (_cat("https://", u, ":", pw, "/@"), (u, pw)),
+            (_cat("https://", u, ":", pw, "//@", evil, "/p"), (pw,)),
+            (_cat("https://", u, ":", pw, "/x/@", evil, "/p"), (pw,)),
+            (_cat("https://", u, ":/", pw, "/@", evil, "/p"), (pw,)),
+            (_cat("https://", u, "://", pw, "/@", evil, "/p"), (pw,)),
+            (_cat("https://", u, ":", pw, "%2f@", evil, "/p"), (pw,)),
+            (_cat("https://", u, ":", pw, "%2f%40", evil, "/p"), (pw,)),
+            (_cat("https://", u, "%3a", pw, "/@", evil, "/p"), (pw,)),
+            (_cat("https://", u, "%3a8080/@", evil, "/p"), (u,)),
+            (_cat("https://", u, "%2f", pw, "%2f@", evil, "/p"), (pw,)),
+            (_cat("https://", u, "//@", evil, "/p"), (u,)),
+            (_cat("https://", u, ":1234/@"), (u, "1234")),
+            (_cat("https://", u, ":99999/@", evil, "/p"), (u, "99999")),
+            (_cat("https://", u, ":0080/@", evil, "/p"), (u, "0080")),
+            (_cat("https://[::1]:", pw, "/@", evil, "/p"), (pw,)),
+            (_cat("https://[::1]%3a8080/@", evil, "/p"), ("[::1]",)),
+            (_cat("https://", u, "%253a", pw, "%2540", evil, "/p"), (pw,)),
+            (_cat("https://", u, "%252f", pw, "%2540", evil, "/p"), (pw,)),
+            (_cat("https://", u, "%252f%2540", evil, "/p"), (u,)),
+            (_cat("ssh://", u, "/", pw, "@", evil, "/p"), (pw,)),
+            (_cat("https://", u, ":p@", _EX_COM, "/a/https://bob:", pw, "/@", evil, "/p"), (pw,)),
+            (_cat("https://", _EX_COM, ":8080/a/https://bob:", pw, "/@", evil, "/p"), (pw,)),
+        ]
+        for raw, secrets_to_hide in slash_cases:
+            out = build._sanitize_text(raw)
+            for secret in secrets_to_hide:
+                assert secret not in out, f"leaked {secret!r} from {raw!r} -> {out!r}"
+            assert "[REDACTED]" in out, f"missing redaction marker for {raw!r} -> {out!r}"
+            assert build._sanitize_text(out) == out
+
+        # Redact userinfo while preserving a trailing valid host:port/@handle path
+        mixed_port = _cat("https://", u, ":", pw, "@", _EX_COM, ":8080/@", u, "/repo")
+        assert build._sanitize_text(mixed_port) == _cat(
+            "https://[REDACTED]@", _EX_COM, ":8080/@", u, "/repo"
+        )
+
+        # q_next_pct1, q_next_pct2, and bare_q_next_enc (credentials and secret params)
+        tok_k = "tok" + "en"
+        pw_k = "pass" + "word"
+        inner_urls = [
+            (_cat("https://", u, ":", pw, "@", evil, "/p"), (pw,)),
+            (_cat("https://", u, "/", pw, "@", evil, "/p"), (pw,)),
+            (_cat("https://", u, ":", pw, "/@", evil, "/p"), (pw,)),
+            (_cat("https://", u, ":", pw, "/@"), (u, pw)),
+            (_cat("https://", evil, "/p?", tok_k, "=", pw, "&page=2"), (pw,)),
+            (_cat("https://", evil, "/p?", pw_k, "=", pw, "&page=2"), (pw,)),
+            (_cat("https://", evil, "/p#id_", tok_k, "=", pw), (pw,)),
+            (_cat("https://", u, ":", pw, "@", evil, "/p?", tok_k, "=", pw2, "&page=2"), (pw, pw2)),
+        ]
+        for prefix in ("?next=", "next=", _cat("https://", _EX_COM, "/cb?next="), "redirect_uri="):
+            for enc in (q1_all, q2_all, q1_def, q2_def):
+                for inner, secrets_to_hide in inner_urls:
+                    raw = prefix + enc(inner)
+                    out = build._sanitize_text(raw)
+                    for secret in secrets_to_hide:
+                        assert secret not in out, f"leaked {secret!r} from {raw!r} -> {out!r}"
+                    assert "[REDACTED]" in out, f"missing marker for {raw!r} -> {out!r}"
+                    assert build._sanitize_text(out) == out
+                    raw_lo = prefix + enc(inner).lower()
+                    if raw_lo != raw:
+                        out_lo = build._sanitize_text(raw_lo)
+                        for secret in secrets_to_hide:
+                            assert secret not in out_lo, f"leaked {secret!r} from {raw_lo!r} -> {out_lo!r}"
+                        assert build._sanitize_text(out_lo) == out_lo
+
+        # Trailing non-sensitive params stay intact after credential + param redaction
+        t1 = build._sanitize_text(
+            _cat(
+                "https://",
+                _EX_COM,
+                "/cb?next=",
+                q1_all(_cat("https://", u, ":", pw, "@", evil, "/p?", tok_k, "=", pw2, "&page=2")),
+                "&ok=1",
+            )
+        )
+        assert "%26page%3D2&ok=1" in t1 and pw not in t1 and pw2 not in t1
+        t2 = build._sanitize_text(
+            _cat(
+                "https://",
+                _EX_COM,
+                "/cb?next=",
+                q2_all(_cat("https://", u, ":", pw, "@", evil, "/p?", pw_k, "=", pw2, "&page=1")),
+            )
+        )
+        assert "%2526page%253D1" in t2 and pw not in t2 and pw2 not in t2
+
+        # Clean percent-encoded URLs are preserved verbatim
+        clean_encoded = [
+            _cat("next=", q1_all(_cat("https://", _EX_COM, "/docs?page=2"))),
+            _cat("?next=", q1_all(_cat("https://", _EX_COM, "/docs?page=2")), "&sort=asc"),
+            _cat("?next=", q2_all(_cat("https://", _EX_COM, "/docs?page=2")), "&sort=asc"),
+            _cat("next=", q1_all("https://[::1]:8080/@alice/repo")),
+            _cat("next=", q2_all("http://intranet:8080/@alice/repo")),
+            _cat("?next=", q1_all(_cat("https://", _EX_COM, "/@djbclark")), "&ok=1"),
+            _cat("next=", q1_all(_cat("ssh://git@", _EX_COM, "/org/repo.git"))),
+        ]
+        for raw in clean_encoded:
+            assert build._sanitize_text(raw) == raw
 
     def test_auth_headers_single_two_quoted_digest_and_custom(self) -> None:
         v1 = _synth_val("1")

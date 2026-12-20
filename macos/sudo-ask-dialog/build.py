@@ -462,8 +462,11 @@ def _redact_auth_headers(text: str) -> str:
 
 
 _PCT_PARAM_DELIMS = frozenset(("3f", "3F", "23", "3b", "3B", "26"))
+_PCT_QUERY_FRAG_DELIMS = frozenset(("3f", "3F", "23"))
 _PCT_EQ_DELIMS = frozenset(("3d", "3D"))
 _PARAM_DELIM_CHARS = frozenset("?#;&")
+_HEX_CHARS = frozenset("0123456789abcdefABCDEF")
+_PCT_SCHEME_SEP_RE = re.compile(r"(?:%(?:25)?3[aA]|:)(?:%(?:25)?2[fF]|/){2}")
 
 
 def _match_pct_param_delim(text: str, pos: int, n: int, *, include_eq: bool = False) -> int:
@@ -488,10 +491,61 @@ def _match_pct_eq_delim(text: str, pos: int, n: int) -> int:
     return 0
 
 
-def _starts_with_colon(text: str, start: int, end: int) -> bool:
-    if start < end and text[start] == ":":
+def _is_valid_host_port(text: str, start: int, end: int) -> bool:
+    """Return True if text[start:end] is a host or host:port without a userinfo colon."""
+    if start >= end:
+        return False
+    if text[start] == "[":
+        rb = text.find("]", start + 1, end)
+        if rb == -1 or rb == start + 1:
+            return False
+        if rb + 1 == end:
+            return True
+        if text[rb + 1] != ":":
+            return False
+        port_start = rb + 2
+    else:
+        colon = text.find(":", start, end)
+        if colon == -1:
+            pos = text.find("%", start, end)
+            while pos != -1:
+                if pos + 2 < end and text[pos + 1 : pos + 3] in ("3a", "3A"):
+                    return False
+                pos = text.find("%", pos + 1, end)
+            return True
+        if colon == start:
+            return False
+        port_start = colon + 1
+    if port_start >= end or end - port_start > 5 or text[port_start] == "0":
+        return False
+    port_val = 0
+    for idx in range(port_start, end):
+        ch = text[idx]
+        if not ("0" <= ch <= "9"):
+            return False
+        port_val = port_val * 10 + (ord(ch) - 48)
+    return 1 <= port_val <= 65535
+
+
+def _is_userinfo_before_slash_at(
+    text: str,
+    host_start: int,
+    auth_end: int,
+    slash_at: tuple[int, int],
+    path_end: int,
+    *,
+    check_pct_slash: bool = False,
+) -> bool:
+    spos, slen = slash_at
+    if spos + slen >= path_end:
         return True
-    return start + 2 < end and text[start] == "%" and text[start + 1 : start + 3].lower() == "3a"
+    if spos >= auth_end + 2 and text[spos - 2 : spos] == "//":
+        return True
+    if spos >= auth_end + 3 and text[spos - 3 : spos].lower() == "%2f":
+        return True
+    if check_pct_slash:
+        return True
+    return not _is_valid_host_port(text, host_start, auth_end)
 
 
 def _find_authority_end(text: str, start: int, end: int) -> int:
@@ -686,7 +740,18 @@ def _redact_url_userinfo(text: str) -> str:
                     best_at, best_len = cached_colon_slash[0], cached_colon_slash[1]
                 if cached_slash[0] >= auth_end:
                     has_slash_at_after = True
-                    if cached_slash[0] > best_at and _starts_with_colon(text, auth_start, auth_end):
+                    if (
+                        cached_slash[0] > best_at
+                        and best_at < auth_end
+                        and _is_userinfo_before_slash_at(
+                            text,
+                            best_at + best_len if best_at != -1 else auth_start,
+                            auth_end,
+                            cached_slash,
+                            path_end,
+                            check_pct_slash=(auth_end < path_end and text[auth_end] == "%"),
+                        )
+                    ):
                         best_at, best_len = cached_slash
         if best_at != -1 and best_at > auth_start:
             userinfo = text[auth_start:best_at]
@@ -696,12 +761,196 @@ def _redact_url_userinfo(text: str) -> str:
                 or scheme not in _SSH_SCHEMES
                 or "@" in userinfo
                 or "%40" in userinfo.lower()
+                or "/" in userinfo
+                or "%2f" in userinfo.lower()
             ):
                 out.append(text[cur:auth_start])
                 out.append(_REDACTED + "@")
                 cur = best_at + best_len
                 continue
         next_cur = auth_end if has_slash_at_after else path_end
+        out.append(text[cur:next_cur])
+        cur = next_cur
+    return "".join(out)
+
+
+def _find_pct_path_end(text: str, start: int, end: int) -> int:
+    k = start
+    while k < end:
+        ch = text[k]
+        if ch in _PARAM_DELIM_CHARS or ch in _URL_STOP_CHARS:
+            return k
+        if ch == "%" and k + 2 < end:
+            hx = text[k + 1 : k + 3]
+            if hx in _PCT_QUERY_FRAG_DELIMS:
+                return k
+            if hx == "25" and k + 4 < end and text[k + 3 : k + 5] in _PCT_QUERY_FRAG_DELIMS:
+                return k
+        k += 1
+    return end
+
+
+def _decode_pct_with_spans(text: str, start: int, end: int) -> tuple[str, list[int], list[int]]:
+    chars: list[str] = []
+    r_starts: list[int] = []
+    r_ends: list[int] = []
+    k = start
+    while k < end:
+        ch = text[k]
+        if ch == "%" and k + 2 < end:
+            h1 = text[k + 1]
+            h2 = text[k + 2]
+            if h1 in _HEX_CHARS and h2 in _HEX_CHARS:
+                if (
+                    h1 == "2"
+                    and h2 == "5"
+                    and k + 4 < end
+                    and text[k + 3] in _HEX_CHARS
+                    and text[k + 4] in _HEX_CHARS
+                ):
+                    chars.append(chr(int(text[k + 3 : k + 5], 16)))
+                    r_starts.append(k)
+                    r_ends.append(k + 5)
+                    k += 5
+                    continue
+                chars.append(chr(int(text[k + 1 : k + 3], 16)))
+                r_starts.append(k)
+                r_ends.append(k + 3)
+                k += 3
+                continue
+        chars.append(ch)
+        r_starts.append(k)
+        r_ends.append(k + 1)
+        k += 1
+    return "".join(chars), r_starts, r_ends
+
+
+def _redact_pct_url_userinfo(text: str) -> str:
+    """Single-pass O(N) userinfo redactor for single/double percent-encoded URLs."""
+    if "%" not in text:
+        return text
+    lower = text.lower()
+    has_pct_sep = "%3a" in lower or "%2f" in lower or "%253a" in lower or "%252f" in lower
+    has_raw_pct2 = "://" in text and ("%253a" in lower or "%252f" in lower or "%2540" in lower)
+    if not has_pct_sep and not has_raw_pct2:
+        return text
+    n = len(text)
+    out: list[str] = []
+    cur = 0
+    cached_path_end = -1
+    cached_dec = ""
+    cached_r_starts: list[int] = []
+    cached_r_ends: list[int] = []
+    dec_ptr = 0
+    cached_scan_done = False
+    cached_non_slash = (-1, 0)
+    cached_colon_slash = (-1, 0, -1)
+    cached_slash = (-1, 0)
+    while cur < n:
+        match = _PCT_SCHEME_SEP_RE.search(text, cur)
+        if match is None:
+            out.append(text[cur:])
+            break
+        sep_start = match.start()
+        sep_end = match.end()
+        if sep_end - sep_start == 3 and not has_raw_pct2:
+            out.append(text[cur:sep_end])
+            cur = sep_end
+            continue
+        sstart = sep_start
+        limit = max(cur, sep_start - 32)
+        while sstart > limit and text[sstart - 1] in _SCHEME_CHARS:
+            sstart -= 1
+        while sstart < sep_start and not ("a" <= text[sstart] <= "z" or "A" <= text[sstart] <= "Z"):
+            sstart += 1
+        if sstart == sep_start:
+            out.append(text[cur:sep_end])
+            cur = sep_end
+            continue
+        scheme = text[sstart:sep_start].lower()
+        auth_start = sep_end
+        if auth_start >= cached_path_end:
+            path_end = _find_pct_path_end(text, auth_start, n)
+            if auth_start == path_end:
+                out.append(text[cur:path_end])
+                cur = path_end
+                cached_path_end = path_end
+                continue
+            cached_dec, cached_r_starts, cached_r_ends = _decode_pct_with_spans(
+                text, auth_start, path_end
+            )
+            cached_path_end = path_end
+            if "@" not in cached_dec:
+                out.append(text[cur:path_end])
+                cur = path_end
+                continue
+            dec_ptr = 0
+            cached_scan_done = False
+            cached_non_slash = (-1, 0)
+            cached_colon_slash = (-1, 0, -1)
+            cached_slash = (-1, 0)
+        elif "@" not in cached_dec:
+            out.append(text[cur:cached_path_end])
+            cur = cached_path_end
+            continue
+        dlen = len(cached_dec)
+        while dec_ptr < dlen and cached_r_starts[dec_ptr] < auth_start:
+            dec_ptr += 1
+        d_auth_start = dec_ptr
+        d_auth_end = _find_authority_end(cached_dec, d_auth_start, dlen)
+        best_at, best_len = _find_last_at(cached_dec, d_auth_start, d_auth_end)
+        has_slash_at_after = False
+        if d_auth_end < dlen and not cached_scan_done:
+            cached_non_slash, cached_colon_slash, cached_slash = _scan_path_at(
+                cached_dec, d_auth_start, d_auth_end, dlen
+            )
+            cached_scan_done = True
+        if d_auth_end < dlen:
+            if cached_non_slash[0] >= d_auth_end and cached_non_slash[0] > best_at:
+                best_at, best_len = cached_non_slash
+            if (
+                cached_colon_slash[0] >= d_auth_end
+                and cached_colon_slash[2] >= d_auth_start
+                and cached_colon_slash[0] > best_at
+            ):
+                best_at, best_len = cached_colon_slash[0], cached_colon_slash[1]
+            if cached_slash[0] >= d_auth_end:
+                has_slash_at_after = True
+                if cached_slash[0] > best_at and best_at < d_auth_end:
+                    host_start = best_at + best_len if best_at != -1 else d_auth_start
+                    check_pct_slash = (
+                        sep_end - sep_start == 3
+                        and text[cached_r_starts[d_auth_end]] == "%"
+                    )
+                    if _is_userinfo_before_slash_at(
+                        cached_dec,
+                        host_start,
+                        d_auth_end,
+                        cached_slash,
+                        dlen,
+                        check_pct_slash=check_pct_slash,
+                    ):
+                        best_at, best_len = cached_slash
+        if best_at != -1 and best_at > d_auth_start:
+            userinfo = cached_dec[d_auth_start:best_at]
+            has_colon = ":" in userinfo or "%3a" in userinfo.lower()
+            if (
+                has_colon
+                or scheme not in _SSH_SCHEMES
+                or "@" in userinfo
+                or "%40" in userinfo.lower()
+                or "/" in userinfo
+                or "%2f" in userinfo.lower()
+            ):
+                at_raw_start = cached_r_starts[best_at]
+                at_raw_end = cached_r_ends[best_at + best_len - 1]
+                raw_at_tok = text[at_raw_start:at_raw_end]
+                out.append(text[cur:auth_start])
+                out.append(_REDACTED + raw_at_tok)
+                cur = at_raw_end
+                continue
+        raw_auth_end = cached_r_starts[d_auth_end] if d_auth_end < dlen else cached_path_end
+        next_cur = raw_auth_end if has_slash_at_after else cached_path_end
         out.append(text[cur:next_cur])
         cur = next_cur
     return "".join(out)
@@ -840,6 +1089,7 @@ def _sanitize_text(raw: object) -> str:
     text = _redact_pem(text)
     text = _redact_auth_headers(text)
     text = _redact_url_userinfo(text)
+    text = _redact_pct_url_userinfo(text)
     text = _redact_delimited_params(text)
     return text
 
