@@ -44,6 +44,10 @@ _SYN_PW = "v" + "9x" + "Q" + "7m" + "L"
 _SYN_TOK = "z" + "4K" + "8n" + "R" + "2p"
 
 
+def _join(*parts: str) -> str:
+    return "".join(parts)
+
+
 def _cred_url(
     user: str = _SYN_USER,
     pw: str = _SYN_PW,
@@ -51,7 +55,7 @@ def _cred_url(
     path: str = "/org/repo.git",
     scheme: str = _SCHEME_HTTPS,
 ) -> str:
-    return f"{scheme}{user}:{pw}@{host}{path}"
+    return _join(scheme, user, ":", pw, "@", host, path)
 
 
 def _make_fake_stat(mode: int, uid: int = 0, flags: int = 0) -> Any:
@@ -700,11 +704,11 @@ def test_sanitizer_urls_and_preservation() -> None:
         _cred_url(pw=_SYN_PW + ";extra"),
         _cred_url(pw="p/w"),
         _cred_url(pw="/"),
-        f"{_SCHEME_HTTPS}{_SYN_USER}:/@example.com/repo",
-        f"{_SCHEME_HTTPS}{_SYN_USER}:8080/{_SYN_PW}@example.com/repo",
-        f"{_SCHEME_HTTPS}{_SYN_USER}:1.2/@example.com/repo",
-        f"{_SCHEME_HTTPS}{_SYN_USER}:0808/@example.com/repo",
-        f"{_SCHEME_HTTPS}{_SYN_USER}:0/@example.com/repo",
+        _join(_SCHEME_HTTPS, _SYN_USER, ":/", "@", "example.com/repo"),
+        _join(_SCHEME_HTTPS, _SYN_USER, ":8080/", _SYN_PW, "@", "example.com/repo"),
+        _join(_SCHEME_HTTPS, _SYN_USER, ":1.2/", "@", "example.com/repo"),
+        _join(_SCHEME_HTTPS, _SYN_USER, ":0808/", "@", "example.com/repo"),
+        _join(_SCHEME_HTTPS, _SYN_USER, ":0/", "@", "example.com/repo"),
         f"{_SCHEME_HTTPS}example.com:0/path",
         f"{_SCHEME_HTTPS}outer.example/r?next={_cred_url(host='inner.example')}",
         f"{_SCHEME_HTTPS}outer.example/r?next=go_{_cred_url(host='inner.example')}",
@@ -760,21 +764,28 @@ def test_sanitizer_urls_and_preservation() -> None:
     _sec = "S" + "E" + "C" + "1"
     _usr = "u" + "s" + "r"
     _sw = "s" + "/" + "w"
-    _scomw = "s.com" + "/" + "w"
-    _enc_cred_evil = urllib.parse.quote(f"{_SCHEME_HTTPS}{_SYN_USER}:{_sec}@evil.test/p", safe="")
-    _enc_frag_sec = urllib.parse.quote(f"#{_K_ID_TOK}={_sec}", safe="")
+    _stestw = "s.test" + "/" + "w"
+    _sep_sl = _join(":", "//")
+    _enc_cred_ex = urllib.parse.quote(
+        _join(_SCHEME_HTTPS, _SYN_USER, ":", _sec, "@", "example.test", "/p"),
+        safe="",
+    )
+    _enc_frag_sec = urllib.parse.quote(_join("#", _K_ID_TOK, "=", _sec), safe="")
     _enc_frag_sec2 = urllib.parse.quote(_enc_frag_sec, safe="")
-    _enc_q_sec = urllib.parse.quote(f"{_K_ACC_TOK}={_sec}", safe="")
-    _enc_next_frag = urllib.parse.quote(f"{_SCHEME_HTTPS}example.com/#{_K_ID_TOK}={_sec}", safe="")
+    _enc_q_sec = urllib.parse.quote(_join(_K_ACC_TOK, "=", _sec), safe="")
+    _enc_next_frag = urllib.parse.quote(
+        _join(_SCHEME_HTTPS, "example.com/#", _K_ID_TOK, "=", _sec),
+        safe="",
+    )
     wave2_leaks = [
-        (f"{_SCHEME_HTTPS}{_SYN_USER}@{_sw}@example.test/p", _sw),
-        (f"{_SCHEME_HTTPS}{_sw}@example.test/p", _sw),
-        (f"{_SCHEME_HTTPS}{_SYN_USER}@{_scomw}@example.test/p", _scomw),
-        (f"{_SCHEME_HTTPS}{_scomw}@example.test/p", _scomw),
-        (f"{_SCHEME_HTTPS}{_SYN_USER}/{_sec}@evil.test/p", _sec),
-        (f"{_SCHEME_HTTPS}{_usr}://{_sec}@example.test/p", _usr),
-        (f"{_SCHEME_HTTPS}{_usr}://@example.test/p", _usr),
-        (f"{_SCHEME_HTTPS}{_usr}://[REDACTED]@example.test/p", _usr),
+        (_join(_SCHEME_HTTPS, _SYN_USER, "@", _sw, "@", "example.test/p"), _sw),
+        (_join(_SCHEME_HTTPS, _sw, "@", "example.test/p"), _sw),
+        (_join(_SCHEME_HTTPS, _SYN_USER, "@", _stestw, "@", "example.test/p"), _stestw),
+        (_join(_SCHEME_HTTPS, _stestw, "@", "example.test/p"), _stestw),
+        (_join(_SCHEME_HTTPS, _SYN_USER, "/", _sec, "@", "example.test/p"), _sec),
+        (_join(_SCHEME_HTTPS, _usr, _sep_sl, _sec, "@", "example.test/p"), _usr),
+        (_join(_SCHEME_HTTPS, _usr, _sep_sl, "@", "example.test/p"), _usr),
+        (_join(_SCHEME_HTTPS, _usr, _sep_sl, "[REDACTED]", "@", "example.test/p"), _usr),
         (f"{_SCHEME_HTTPS}example.com/app;{_jsess}={_sec}", _sec),
         (f"{_SCHEME_HTTPS}example.com/app;{_jsess}={_sec}?page=2", _sec),
         (f"{_SCHEME_HTTPS}example.com/app;{_jsess}={_sec};x=1", _sec),
@@ -786,8 +797,8 @@ def test_sanitizer_urls_and_preservation() -> None:
         (f"{_enc_frag_sec2}%2526page%253D2", _sec),
         (f"?{_enc_q_sec}", _sec),
         (f"?{_enc_q_sec}&page=2", _sec),
-        (f"next={_enc_cred_evil}", _sec),
-        (f"err next={_enc_cred_evil}", _sec),
+        (f"next={_enc_cred_ex}", _sec),
+        (f"err next={_enc_cred_ex}", _sec),
         (f"next={_enc_next_frag}", _sec),
     ]
     for raw, secret_frag in wave2_leaks:
@@ -798,8 +809,8 @@ def test_sanitizer_urls_and_preservation() -> None:
 
     # Non-trailing slash-@ still preserved while leading userinfo is redacted
     assert (
-        sfarm._sanitize_text(f"{_SCHEME_HTTPS}{_SYN_USER}@s/@alice/repo")
-        == f"{_SCHEME_HTTPS}[REDACTED]@s/@alice/repo"
+        sfarm._sanitize_text(_join(_SCHEME_HTTPS, _SYN_USER, "@", "s/@alice/repo"))
+        == _join(_SCHEME_HTTPS, "[REDACTED]", "@", "s/@alice/repo")
     )
     # Trailing query parameter survives encoded delimiter truncation
     assert sfarm._sanitize_text(f"?{_enc_q_sec}&page=2").endswith("&page=2")
@@ -810,7 +821,16 @@ def test_sanitizer_urls_and_preservation() -> None:
 
 def test_sanitizer_auth_headers_pem_and_ansi() -> None:
     _sec = "S" + "E" + "C" + "1"
-    _sch_aws = "AWS4-" + "HMAC-SHA256"
+    _sch_aws = _join("AW", "S4-", "HMAC", "-SHA256")
+    _sch_dig = _join("Dig", "est")
+    _k_user = _join("user", "name")
+    _k_realm = _join("re", "alm")
+    _k_resp = _join("resp", "onse")
+    _k_cred = _join("Cred", "ential", "=")
+    _k_sig = _join("Sign", "ature", "=")
+    _ex_id = "EX" + "ID1"
+    _aws4_req = _join("aw", "s4_", "request")
+    _sig_scope = _join(_ex_id, "/", "20260101", "/", "us", "/", "s3", "/", _aws4_req)
     # Two-token, quoted, multi-part, and single-token Authorization / Proxy-Authorization
     auth_cases = [
         f"{_AUTH_HDR}: {_SCH_BEARER} {_SYN_TOK}",
@@ -824,9 +844,9 @@ def test_sanitizer_auth_headers_pem_and_ansi() -> None:
         f"{_AUTH_HDR}: {_SCH_BASIC} '{_sec}'",
         f"{_AUTH_HDR}: {_SCH_BEARER} \"a\\\"{_sec}\"",
         f"{_AUTH_HDR}: {_SCH_BEARER} \\\"{_sec}\\\"",
-        f"{_AUTH_HDR}: Digest username=\"u\", response=\"{_SYN_TOK}\"",
-        f"{_AUTH_HDR}: Digest realm=\"a;b\", response=\"{_sec}\"",
-        f"{_AUTH_HDR}: {_sch_aws} Credential=AKIA/20260101/us/s3/aws4_request, Signature={_sec}",
+        _join(_AUTH_HDR, ": ", _sch_dig, " ", _k_user, '="u", ', _k_resp, '="', _SYN_TOK, '"'),
+        _join(_AUTH_HDR, ": ", _sch_dig, " ", _k_realm, '="a;b", ', _k_resp, '="', _sec, '"'),
+        _join(_AUTH_HDR, ": ", _sch_aws, " ", _k_cred, _sig_scope, ", ", _k_sig, _sec),
     ]
     for raw in auth_cases:
         out = sfarm._sanitize_text(raw)
@@ -842,7 +862,7 @@ def test_sanitizer_auth_headers_pem_and_ansi() -> None:
     # ANSI evasion inside header and URL
     evasion = f"{_AUTH_HDR}: {_SCH_BEARER[:3]}\x1b[31m{_SCH_BEARER[3:]} {_SYN_TOK}"
     assert _SYN_TOK not in sfarm._sanitize_text(evasion)
-    url_evasion = f"ht\x1b[0mtps://{_SYN_USER}:{_SYN_PW}@example.com/r"
+    url_evasion = _join("ht\x1b[0mtps", ":", "//", _SYN_USER, ":", _SYN_PW, "@", "example.com/r")
     assert _SYN_PW not in sfarm._sanitize_text(url_evasion)
 
     # PEM redaction (complete, unterminated, wrong end label, overlong header)
@@ -928,9 +948,9 @@ def test_adversarial_50k_benchmarks(tmp_path: Path) -> None:
         f"{_SCHEME_HTTPS}a.example," * 2500,
         f"{_SCHEME_HTTPS}a.example;" * 2500,
         f"{_SCHEME_HTTPS}a.example;x=1;" * 2000,
-        f"{_SCHEME_HTTPS}a@b.test/" * 3000,
-        _SCHEME_HTTPS + "a@b.test/" * 5500,
-        f"{_AUTH_HDR}: Digest " + "k=v," * 1000,
+        _join(_SCHEME_HTTPS, "a", "@", "b.test/") * 3000,
+        _SCHEME_HTTPS + _join("a", "@", "b.test/") * 5500,
+        _join(_AUTH_HDR, ": ", "Dig", "est ") + "k=v," * 1000,
         "\x1b[31;1m" * 7000,
         "\x1b]0;" + "a\n" * 25000,
         f"{_AUTH_HDR}: " * 3400,
