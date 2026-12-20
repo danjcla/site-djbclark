@@ -94,6 +94,14 @@ def main(argv: list[str] | None = None) -> int:
             file=sys.stderr,
         )
         return 2
+    duration = (a.samples - 1) * a.interval
+    if duration >= _MAX_SUBPROCESS_TIMEOUT:
+        print(
+            f"error: expected sampling duration ({duration}s) must be less than "
+            f"{_MAX_SUBPROCESS_TIMEOUT:.0f}s",
+            file=sys.stderr,
+        )
+        return 2
     cmd = ["/usr/bin/top", "-l", str(a.samples), "-s", str(a.interval),
            "-n", "30", "-o", "cpu", "-stats", "pid,command,cpu"]
     timeout = min(float(a.samples * (a.interval + 10)), _MAX_SUBPROCESS_TIMEOUT)

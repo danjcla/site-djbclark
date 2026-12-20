@@ -171,6 +171,22 @@ class ProcProbeTests(unittest.TestCase):
                 self.assertTrue(err.getvalue().strip())
                 mock_run.assert_not_called()
 
+    def test_sampling_duration_at_or_above_timeout_cap_returns_2(self) -> None:
+        cases = [
+            ["mobileassetd", "--samples", "60", "--interval", "300"],
+            ["mobileassetd", "--samples", "15", "--interval", "300"],
+            ["mobileassetd", "--samples", "13", "--interval", "300"],
+        ]
+        for argv in cases:
+            with self.subTest(argv=argv):
+                err = io.StringIO()
+                with mock.patch.object(probe.subprocess, "run") as mock_run:
+                    with contextlib.redirect_stderr(err):
+                        rc = probe.main(argv)
+                self.assertEqual(rc, 2)
+                self.assertTrue(err.getvalue().strip())
+                mock_run.assert_not_called()
+
     def test_multicore_max_over_100_is_accepted(self) -> None:
         self.assertEqual(run(top(0.0, 120.0, 120.0), "--max", "150"), 0)
         self.assertEqual(run(top(0.0, 150.0, 160.0), "--max", "150"), 1)
@@ -190,7 +206,7 @@ class ProcProbeTests(unittest.TestCase):
         done_big = subprocess.CompletedProcess([], 0, stdout=top(*([10.0] * 60)))
         with mock.patch.object(probe.subprocess, "run", return_value=done_big) as mock_run:
             self.assertEqual(
-                probe.main(["mobileassetd", "--samples", "60", "--interval", "300"]), 0
+                probe.main(["mobileassetd", "--samples", "60", "--interval", "60"]), 0
             )
         self.assertEqual(mock_run.call_args.kwargs["timeout"], 3600.0)
 
