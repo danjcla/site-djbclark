@@ -27,6 +27,7 @@ VERSION = re.compile(r'[A-Za-z0-9][A-Za-z0-9.+_-]{0,100}\Z')
 ETAG_SAFE = re.compile(r'[\x21-\x7e ]{1,256}\Z')
 RETRY_BASE_SECONDS = 300
 RETRY_MAX_SECONDS = 21600
+_MAX_RETRY_FAILS = 1000
 BUDGET_HOLD_DEFAULT_SECONDS = 1800
 BUDGET_HOLD_MAX_SECONDS = 3600
 _MAX_JSON_BYTES = 4 * 1024 * 1024
@@ -67,6 +68,16 @@ def _reject_nonfinite(token: str) -> object:
     raise ValueError(f'non-finite JSON constant: {_sanitize_line(token, 32)}')
 
 
+def _parse_finite_float(token: str) -> float:
+    try:
+        value = float(token)
+    except (OverflowError, ValueError) as error:
+        raise ValueError(f'non-finite JSON number: {_sanitize_line(token, 32)}') from error
+    if not math.isfinite(value):
+        raise ValueError(f'non-finite JSON number: {_sanitize_line(token, 32)}')
+    return value
+
+
 def _loads_strict(raw: str) -> object:
     if not isinstance(raw, str):
         raise ValueError('JSON input must be text')
@@ -74,6 +85,7 @@ def _loads_strict(raw: str) -> object:
         raw,
         object_pairs_hook=_unique_json_pairs,
         parse_constant=_reject_nonfinite,
+        parse_float=_parse_finite_float,
     )
 
 
@@ -422,6 +434,25 @@ def stamp(now):
         raise ValueError('invalid timestamp') from error
 
 
+def _parse_utc_timestamp(raw: object, label: str) -> str:
+    if not isinstance(raw, str):
+        raise ValueError(f'invalid {label} timestamp')
+    try:
+        parsed = dt.datetime.fromisoformat(raw.replace('Z', '+00:00'))
+    except ValueError as error:
+        raise ValueError(f'invalid {label} timestamp') from error
+    try:
+        offset = parsed.utcoffset() if parsed.tzinfo is not None else None
+    except (OverflowError, ValueError) as error:
+        raise ValueError(f'invalid {label} timestamp') from error
+    if offset is None:
+        raise ValueError(f'{label} timestamp lacks timezone')
+    try:
+        return parsed.astimezone(dt.timezone.utc).isoformat(timespec='seconds').replace('+00:00', 'Z')
+    except (OverflowError, ValueError) as error:
+        raise ValueError(f'invalid {label} timestamp') from error
+
+
 class Watcher:
     def __init__(self, gh=None, clock=time.time, ping=None, installed=None, ls_remote=None, include_headers=None):
         self._custom_transport = gh is not None
@@ -594,20 +625,23 @@ class Watcher:
                 for row in releases:
                     if not isinstance(row, dict):
                         raise ValueError('invalid release row')
-                    if row.get('draft'):
+                    draft = row.get('draft', False)
+                    if type(draft) is not bool:
+                        raise ValueError('invalid release draft flag')
+                    if draft:
                         continue
-                    tag = row['tag_name']
-                    if not isinstance(tag, str) or not TAG.fullmatch(tag):
+                    tag = row.get('tag_name')
+                    if not isinstance(tag, str):
+                        raise ValueError('invalid release tag_name')
+                    if not TAG.fullmatch(tag):
                         skipped_releases += 1
                         continue
-                    published = row['published_at']
-                    if not isinstance(published, str):
-                        raise ValueError('invalid release timestamp')
-                    parsed = dt.datetime.fromisoformat(published.replace('Z', '+00:00'))
-                    if parsed.tzinfo is None:
-                        raise ValueError('release timestamp lacks timezone')
-                    result[tag] = {'published': parsed.astimezone(dt.timezone.utc).isoformat(timespec='seconds').replace('+00:00', 'Z'),
-                                   'beta': bool(row['prerelease']) or bool(re.search(r'-(beta|rc|alpha)(?:[.\d-]|$)', tag, re.I)),
+                    published_utc = _parse_utc_timestamp(row.get('published_at'), 'release')
+                    prerelease = row.get('prerelease', False)
+                    if type(prerelease) is not bool:
+                        raise ValueError('invalid release prerelease flag')
+                    result[tag] = {'published': published_utc,
+                                   'beta': prerelease or bool(re.search(r'-(beta|rc|alpha)(?:[.\d-]|$)', tag, re.I)),
                                    'url': f'https://github.com/{repo}/releases/tag/{quote(tag, safe="")}' }
                 if skipped_releases:
                     print(f'upstream-release: {_sanitize_line(repo, 120)}: skipped {skipped_releases} non-conforming release tag(s)', file=sys.stderr)
@@ -620,20 +654,39 @@ class Watcher:
             # the commit date (GitHub does not expose their publication time).
             try:
                 ref = _loads_strict(self.gh(['api', f'repos/{repo}/git/ref/tags/{quote(tag, safe="")}']))
-                if ref['object']['type'] == 'tag':
-                    obj = _loads_strict(self.gh(['api', f'repos/{repo}/git/tags/{ref["object"]["sha"]}']))
-                    published = obj['tagger']['date']
+                if not isinstance(ref, dict):
+                    raise ValueError('invalid tag metadata response')
+                ref_obj = ref.get('object')
+                if not isinstance(ref_obj, dict):
+                    raise ValueError('invalid tag metadata response')
+                ref_type = ref_obj.get('type')
+                if not isinstance(ref_type, str) or not ref_type:
+                    raise ValueError('invalid tag metadata response')
+                if ref_type == 'tag':
+                    ref_sha = ref_obj.get('sha')
+                    if not isinstance(ref_sha, str) or not re.fullmatch(r'[0-9a-fA-F]+', ref_sha):
+                        raise ValueError('invalid tag metadata response')
+                    obj = _loads_strict(self.gh(['api', f'repos/{repo}/git/tags/{ref_sha}']))
+                    if not isinstance(obj, dict):
+                        raise ValueError('invalid tag metadata response')
+                    tagger = obj.get('tagger')
+                    if not isinstance(tagger, dict):
+                        raise ValueError('invalid tag metadata response')
+                    published = tagger.get('date')
                 else:
                     commit = _loads_strict(self.gh(['api', f'repos/{repo}/commits/{quote(tag, safe="")}']))
-                    published = commit['commit']['committer']['date']
+                    if not isinstance(commit, dict):
+                        raise ValueError('invalid tag metadata response')
+                    commit_info = commit.get('commit')
+                    if not isinstance(commit_info, dict):
+                        raise ValueError('invalid tag metadata response')
+                    committer = commit_info.get('committer')
+                    if not isinstance(committer, dict):
+                        raise ValueError('invalid tag metadata response')
+                    published = committer.get('date')
             except RecursionError as error:
                 raise ValueError('invalid tag metadata response') from error
-            if not isinstance(published, str):
-                raise ValueError('invalid tag commit timestamp')
-            date = dt.datetime.fromisoformat(published.replace('Z', '+00:00'))
-            if date.tzinfo is None:
-                raise ValueError('tag commit timestamp lacks timezone')
-            event['published'] = date.astimezone(dt.timezone.utc).isoformat(timespec='seconds').replace('+00:00', 'Z')
+            event['published'] = _parse_utc_timestamp(published, 'tag commit')
         title = f'[radar][urgent] Upstream {repo} release {tag}'
         # One issue per (upstream, tag) even when several forks track the same upstream:
         # the primary fork fills the body, every fork gets its own label.
@@ -867,7 +920,11 @@ class Watcher:
                 existing_retry = retry_map.get(repo)
                 prev_fails = existing_retry.get('fails', 0) if isinstance(existing_retry, dict) else 0
                 parsed_fails = _bounded_int(prev_fails)
-                fails = (parsed_fails if parsed_fails is not None else 0) + 1
+                if parsed_fails is None:
+                    prev_count = _MAX_RETRY_FAILS if type(prev_fails) is int and prev_fails > 0 else 0
+                else:
+                    prev_count = parsed_fails
+                fails = min(prev_count + 1, _MAX_RETRY_FAILS)
                 delay = min(RETRY_BASE_SECONDS * (2 ** min(fails - 1, 6)), RETRY_MAX_SECONDS)
                 if not dry:
                     retry_map[repo] = {'fails': fails, 'next_retry_at': raw_now + delay, 'last_error': type(error).__name__}

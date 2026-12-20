@@ -853,3 +853,159 @@ def test_paseo_status_bounded_semver_and_safe_state(setup, monkeypatch, capsys, 
     sym.symlink_to(real)
     with pytest.raises(ValueError, match='symlink'):
         m.paseo_status(reg, sym)
+
+
+def test_loads_strict_rejects_exponent_overflow_everywhere(setup):
+    reg, state, data, fake, watcher, pings, _run = setup
+    for raw in ('{"x": 1e999}', '{"x": -1e999}', '{"x": 1e309}'):
+        with pytest.raises(ValueError, match='non-finite JSON number'):
+            m._loads_strict(raw)
+    assert m._loads_strict('{"x": 1e308}') == {'x': 1e308}
+    assert m._loads_strict('{"x": 1e-999}') == {'x': 0.0}
+
+    reg_raw = json.dumps(data)[:-1] + ', "extra": 1e999}'
+    reg.write_text(reg_raw, encoding='utf-8')
+    with pytest.raises(ValueError, match='registry'):
+        m.registry(reg)
+
+    reg.write_text(json.dumps(data), encoding='utf-8')
+    for bad_state in (
+        '{"upstreams": {}, "extra": 1e999}',
+        '{"upstreams": {}, "budget_hold_until": 1e999}',
+    ):
+        state.write_text(bad_state, encoding='utf-8')
+        before = state.read_bytes()
+        with pytest.raises(ValueError, match='non-finite JSON number'):
+            watcher.run(reg, state)
+        assert state.read_bytes() == before
+
+    quota_raw = '{"resources":{"core":{"remaining":5000,"reset":1e999}}}'
+    w = m.Watcher(lambda _args: quota_raw)
+    with pytest.raises(ValueError, match='non-finite JSON number'):
+        w.gh(['api', 'repos/a/b'])
+
+
+def test_snapshot_guards_release_row_schema_and_timestamp_overflow(setup):
+    _reg, _state, _data, fake, _watcher, pings, _run = setup
+    bad_releases = [
+        'not-a-dict',
+        {'draft': 'false', 'tag_name': 'v2', 'published_at': '2026-11-18T00:00:00Z'},
+        {'draft': False, 'published_at': '2026-11-18T00:00:00Z'},
+        {'draft': False, 'tag_name': 123, 'published_at': '2026-11-18T00:00:00Z'},
+        {'tag_name': 'v2'},
+        {'tag_name': 'v2', 'published_at': None},
+        {'tag_name': 'v2', 'published_at': 'not-a-timestamp'},
+        {'tag_name': 'v2', 'published_at': '2026-11-18T00:00:00'},
+        {'tag_name': 'v2', 'published_at': '0001-01-01T00:00:00+05:00'},
+        {'tag_name': 'v2', 'published_at': '9999-12-31T23:59:59-05:00'},
+        {'tag_name': 'v2', 'published_at': '2026-11-18T00:00:00Z', 'prerelease': 'false'},
+    ]
+    for bad_row in bad_releases:
+        fake.releases = [bad_row]
+        w = m.Watcher(fake, lambda: 1800000000, pings.append, lambda row: 'n/a')
+        with pytest.raises(ValueError):
+            w.snapshot('getpaseo/paseo', 1800000000)
+
+    fake.releases = [
+        {'draft': True},
+        {'tag_name': '_gh-attach-assets', 'published_at': '2026-11-18T00:00:00Z'},
+        {'tag_name': 'v2', 'published_at': '2026-11-18T00:00:00Z'},
+    ]
+    w = m.Watcher(fake, lambda: 1800000000, pings.append, lambda row: 'n/a')
+    events, _etag = w.snapshot('getpaseo/paseo', 1800000000)
+    assert events['v2']['published'] == '2026-11-18T00:00:00Z'
+    assert events['v2']['beta'] is False
+    assert '_gh-attach-assets' not in events
+
+
+def test_issue_guards_git_ref_metadata_and_timestamp_overflow(setup):
+    _reg, _state, data, fake, _watcher, pings, _run = setup
+    row = data['components'][0]
+
+    bad_refs = [
+        '[]',
+        '{}',
+        '{"object": []}',
+        '{"object": {"type": 123}}',
+        '{"object": {"type": ""}}',
+        '{"object": {"type": "tag", "sha": "../bad"}}',
+        '{"object": {"type": "tag", "sha": 123}}',
+    ]
+    for payload in bad_refs:
+        def ref_gh(args, p=payload):
+            if args[0] == 'api' and '/git/ref/tags/' in args[1]:
+                return p
+            return fake(args)
+        w = m.Watcher(ref_gh, lambda: 1800000000, pings.append, lambda _row: 'n/a')
+        event = {'published': None, 'beta': False, 'url': 'https://github.com/getpaseo/paseo/releases/tag/v2'}
+        with pytest.raises(ValueError, match='tag metadata'):
+            w.issue(row, 'v2', event, dry=True)
+
+    bad_tag_objs = [
+        '[]',
+        '{"tagger": []}',
+        '{"tagger": {"date": 123}}',
+        '{"tagger": {"date": "0001-01-01T00:00:00+05:00"}}',
+    ]
+    for payload in bad_tag_objs:
+        def tag_gh(args, p=payload):
+            if args[0] == 'api' and '/git/ref/tags/' in args[1]:
+                return json.dumps({'object': {'type': 'tag', 'sha': 'abc123'}})
+            if args[0] == 'api' and '/git/tags/' in args[1]:
+                return p
+            return fake(args)
+        w = m.Watcher(tag_gh, lambda: 1800000000, pings.append, lambda _row: 'n/a')
+        event = {'published': None, 'beta': False, 'url': 'https://github.com/getpaseo/paseo/releases/tag/v2'}
+        with pytest.raises(ValueError):
+            w.issue(row, 'v2', event, dry=True)
+
+    bad_commits = [
+        '[]',
+        '{"commit": []}',
+        '{"commit": {"committer": []}}',
+        '{"commit": {"committer": {"date": "0001-01-01T00:00:00+05:00"}}}',
+    ]
+    for payload in bad_commits:
+        def commit_gh(args, p=payload):
+            if args[0] == 'api' and '/git/ref/tags/' in args[1]:
+                return json.dumps({'object': {'type': 'commit', 'sha': 'abc123'}})
+            if args[0] == 'api' and '/commits/' in args[1]:
+                return p
+            return fake(args)
+        w = m.Watcher(commit_gh, lambda: 1800000000, pings.append, lambda _row: 'n/a')
+        event = {'published': None, 'beta': False, 'url': 'https://github.com/getpaseo/paseo/releases/tag/v2'}
+        with pytest.raises(ValueError):
+            w.issue(row, 'v2', event, dry=True)
+
+
+def test_retry_fails_counter_capped_and_never_wraps(setup):
+    reg, state, _data, fake, _watcher, pings, _run = setup
+    now = [1800000000]
+    fake.fail_tags = True
+    w = m.Watcher(fake, lambda: now[0], pings.append, lambda _row: 'n/a')
+
+    for initial_fails in (999999999999, 1000000000000):
+        state.write_text(
+            json.dumps({'upstreams': {}, 'retry': {'getpaseo/paseo': {'fails': initial_fails, 'next_retry_at': 0}}}),
+            encoding='utf-8',
+        )
+        for _attempt in range(2):
+            with pytest.raises(ValueError, match='backoff 19200s'):
+                w.run(reg, state, force=False)
+            retry_entry = json.loads(state.read_text(encoding='utf-8'))['retry']['getpaseo/paseo']
+            assert retry_entry['fails'] == m._MAX_RETRY_FAILS
+            assert retry_entry['fails'] != 1
+            assert retry_entry['next_retry_at'] == now[0] + 19200
+            now[0] += 19200
+
+    for bad_fails in ('bad', True):
+        state.write_text(
+            json.dumps({'upstreams': {}, 'retry': {'getpaseo/paseo': {'fails': bad_fails, 'next_retry_at': 0}}}),
+            encoding='utf-8',
+        )
+        with pytest.raises(ValueError, match='backoff 300s'):
+            w.run(reg, state, force=False)
+        retry_entry = json.loads(state.read_text(encoding='utf-8'))['retry']['getpaseo/paseo']
+        assert retry_entry['fails'] == 1
+        assert retry_entry['next_retry_at'] == now[0] + 300
+        now[0] += 300
