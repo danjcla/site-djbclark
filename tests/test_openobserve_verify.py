@@ -160,6 +160,32 @@ def test_creds_missing_or_corrupt_plist(monkeypatch, tmp_path):
     assert "super-sensitive-marker" not in str(exc.value)
 
 
+@pytest.mark.parametrize(
+    "payload",
+    [
+        b"<plist><dict><key>a</key>",
+        b"<plist><dict><key>a</key><string>super-sensitive-marker",
+    ],
+)
+def test_creds_malformed_xml_plist(monkeypatch, tmp_path, capsys, payload):
+    bad_xml = tmp_path / "truncated.plist"
+    bad_xml.write_bytes(payload)
+    monkeypatch.setattr(oo, "PLIST", bad_xml)
+    with pytest.raises(RuntimeError, match="ExpatError") as exc:
+        oo.creds()
+    msg = str(exc.value)
+    assert "failed to load credentials plist" in msg
+    assert "<plist>" not in msg
+    assert "super-sensitive-marker" not in msg
+
+    assert oo.main([]) == 2
+    err = capsys.readouterr().err
+    assert "collection failed" in err
+    assert "ExpatError" in err
+    assert "<plist>" not in err
+    assert "super-sensitive-marker" not in err
+
+
 def test_creds_non_dict_root_or_env(monkeypatch, tmp_path):
     plist = _write_plist(tmp_path / "list.plist", ["not", "a", "dict"])
     monkeypatch.setattr(oo, "PLIST", plist)

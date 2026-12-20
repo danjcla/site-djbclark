@@ -25,6 +25,7 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+import xml.parsers.expat
 from pathlib import Path
 
 PLIST = Path.home() / "Library/LaunchAgents/com.djbclark.openobserve.plist"
@@ -120,7 +121,13 @@ def _read_json_file(path: Path) -> dict:
 def creds() -> tuple[str, str, str]:
     try:
         data = plistlib.loads(PLIST.read_bytes())
-    except (OSError, plistlib.InvalidFileException, ValueError, TypeError) as e:
+    except (
+        OSError,
+        plistlib.InvalidFileException,
+        xml.parsers.expat.ExpatError,
+        ValueError,
+        TypeError,
+    ) as e:
         raise RuntimeError(f"failed to load credentials plist ({type(e).__name__})") from None
     if not isinstance(data, dict):
         raise RuntimeError("credentials plist root must be a dict")  # noqa: TRY004
