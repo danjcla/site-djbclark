@@ -1132,3 +1132,60 @@ def test_marker_uses_cloexec_and_closes_leaf_fd_on_fdopen_error(tmp_path, monkey
     expected_flag = getattr(os, "O_CLOEXEC", 0)
     assert flags_seen and all(f & expected_flag == expected_flag for f in flags_seen)
     assert len(closed) == len(flags_seen)
+
+
+def test_read_policy_close_oserror_closes_remaining_fds_and_preserves_hold(protected_policy, monkeypatch):
+    pp, file, _ = protected_policy
+    file.write_text("{", encoding="utf-8")
+    dir_fds = []
+    real_open = pp.os.open
+    def spy_open(path, flags, *args, **kwargs):
+        fd = real_open(path, flags, *args, **kwargs)
+        if flags & os.O_DIRECTORY:
+            dir_fds.append(fd)
+        return fd
+    closed = []
+    real_close = pp.os.close
+    def flaky_close(fd):
+        closed.append(fd)
+        real_close(fd)
+        if fd == dir_fds[-1]:
+            raise OSError("close failed")
+    monkeypatch.setattr(pp.os, "open", spy_open)
+    monkeypatch.setattr(pp.os, "close", flaky_close)
+    with pytest.raises(Hold, match="protected controller policy unavailable"):
+        pp.read_policy()
+    assert len(dir_fds) >= 2
+    assert closed == list(reversed(dir_fds))
+
+
+def test_marker_close_oserror_closes_remaining_fds_and_preserves_hold(tmp_path, monkeypatch):
+    import paseo_upgrade_policy as pp
+    bundle = _make_marker_bundle(tmp_path, payload=b"{")
+    dir_fds = []
+    real_open = pp.os.open
+    def spy_open(path, flags, *args, **kwargs):
+        fd = real_open(path, flags, *args, **kwargs)
+        if flags & os.O_DIRECTORY:
+            dir_fds.append(fd)
+        return fd
+    closed = []
+    real_close = pp.os.close
+    def flaky_close(fd):
+        closed.append(fd)
+        real_close(fd)
+        if fd == dir_fds[-1]:
+            raise OSError("close failed")
+    monkeypatch.setattr(pp.os, "open", spy_open)
+    monkeypatch.setattr(pp.os, "close", flaky_close)
+    with pytest.raises(Hold, match="managed candidate marker missing"):
+        pp.marker(bundle)
+    assert len(dir_fds) == 3
+    assert closed == list(reversed(dir_fds))
+
+
+def test_marker_rejects_duplicate_keys(tmp_path):
+    import paseo_upgrade_policy as pp
+    bundle = _make_marker_bundle(tmp_path, payload=b'{"schemaVersion": 2, "schemaVersion": 1, "component": "paseo-desktop"}')
+    with pytest.raises(Hold, match="duplicate JSON key"):
+        pp.marker(bundle)

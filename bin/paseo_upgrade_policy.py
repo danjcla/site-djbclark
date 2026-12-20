@@ -31,6 +31,15 @@ def _reject_nonfinite(token: str) -> None:
     raise ValueError(f"non-finite JSON constant: {token}")
 
 
+def _unique_json_pairs(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise Hold("duplicate JSON key")
+        result[key] = value
+    return result
+
+
 def _validate_path_arg(value: object, message: str) -> Path:
     if not isinstance(value, (str, os.PathLike)):
         raise Hold(message)
@@ -161,19 +170,15 @@ def read_policy():
         for parent, name, expected in links:
             if fingerprint(os.stat(name, dir_fd=parent, follow_symlinks=False)) != expected:
                 raise Hold("policy ancestor changed during read")
-        def unique(pairs):
-            result = {}
-            for key, value in pairs:
-                if key in result:
-                    raise Hold("duplicate policy key")
-                result[key] = value
-            return result
-        return json.loads(raw, object_pairs_hook=unique, parse_constant=_reject_nonfinite)
+        return json.loads(raw, object_pairs_hook=_unique_json_pairs, parse_constant=_reject_nonfinite)
     except (OSError, KeyError, ValueError, UnicodeError, RecursionError) as exc:
         raise Hold("protected controller policy unavailable") from exc
     finally:
         for fd in reversed(fds):
-            os.close(fd)
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
 
 def grant(policy, operation):
@@ -263,11 +268,14 @@ def marker(bundle):
                     pass
         if len(raw) > _MAX_MARKER_BYTES:
             raise Hold("managed candidate marker missing")
-        value = json.loads(raw.decode("utf-8", errors="strict"), parse_constant=_reject_nonfinite)
+        value = json.loads(raw.decode("utf-8", errors="strict"), object_pairs_hook=_unique_json_pairs, parse_constant=_reject_nonfinite)
     except (OSError, ValueError, UnicodeError, RecursionError) as exc:
         raise Hold("managed candidate marker missing") from exc
     finally:
         for fd in reversed(fds):
-            os.close(fd)
+            try:
+                os.close(fd)
+            except OSError:
+                pass
     if value != {"schemaVersion": 1, "component": "paseo-desktop"} or type(value.get("schemaVersion")) is not int:
         raise Hold("invalid managed candidate marker")
