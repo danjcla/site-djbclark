@@ -8,6 +8,7 @@ import os
 import stat
 import subprocess
 import sys
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -174,6 +175,15 @@ def test_repo_re_and_entry_validation():
     assert "discussion(number: $n0)" in q
     assert v["n0"] == 54
 
+    class _IntSub(int):
+        pass
+
+    class _StrSub(str):
+        pass
+
+    class _DictSub(dict):
+        pass
+
     for bad_num in (
         True,
         False,
@@ -185,17 +195,27 @@ def test_repo_re_and_entry_validation():
         "+1",
         " 1 ",
         "1_0",
+        "001",
+        "01",
+        "054",
         "²",
         "",
         None,
         [],
+        _IntSub(5),
+        _StrSub("5"),
         tia.MAX_ISSUE_NUMBER + 1,
         "9" * 4301,
     ):
         with pytest.raises(ValueError):
             tia.build_graphql_query([{"repo": "owner/repo", "number": bad_num}])
 
-    for bad_kind in ("", "issue\n", "pr", 1, False, []):
+    with pytest.raises(ValueError):
+        tia.build_graphql_query([{"repo": _StrSub("owner/repo"), "number": 1}])
+    with pytest.raises(ValueError):
+        tia.build_graphql_query([_DictSub(repo="owner/repo", number=1)])
+
+    for bad_kind in ("", "issue\n", "pr", 1, False, [], _StrSub("issue")):
         with pytest.raises(ValueError):
             tia.build_graphql_query(
                 [{"repo": "owner/repo", "number": 1, "type": bad_kind}]
@@ -299,6 +319,12 @@ def test_fetch_batch_graphql_subprocess_contract_and_guards(monkeypatch, capsys)
     assert tia.fetch_batch_graphql([]) == {}
     assert called == []
 
+    class _TimeoutIntSub(int):
+        pass
+
+    class _TimeoutFloatSub(float):
+        pass
+
     for bad_timeout in (
         True,
         False,
@@ -307,6 +333,10 @@ def test_fetch_batch_graphql_subprocess_contract_and_guards(monkeypatch, capsys)
         float("nan"),
         float("inf"),
         float("-inf"),
+        10**400,
+        10**5000,
+        _TimeoutIntSub(5),
+        _TimeoutFloatSub(5.0),
         "5",
     ):
         with pytest.raises(ValueError):
@@ -345,20 +375,92 @@ def test_fetch_batch_graphql_subprocess_contract_and_guards(monkeypatch, capsys)
     assert "issue:org/repo#1" in partial
 
     # Nonzero exit with empty stdout logs sanitized stderr without leaking creds/ANSI.
+    cred_stderr = (
+        "\x1b[31mfail\x1b[0m https://"
+        + "user"
+        + ":"
+        + "sec/ret"
+        + "@api.example.com/graphql"
+    )
     monkeypatch.setattr(
         subprocess,
         "run",
         lambda *a, **kw: SimpleNamespace(
             returncode=1,
             stdout="",
-            stderr="\x1b[31mfail\x1b[0m https://user:sec/ret@api.github.com/graphql",
+            stderr=cred_stderr,
         ),
     )
     assert tia.fetch_batch_graphql([{"repo": "org/repo", "number": 1}]) == {}
     err_out = capsys.readouterr().err
     assert "\x1b" not in err_out
     assert "sec/ret" not in err_out
-    assert "https://[REDACTED]@api.github.com/graphql" in err_out
+    assert "https://[REDACTED]@api.example.com/graphql" in err_out
+
+    # Bool False and float 0.0 returncodes are not treated as success (rc 0).
+    for bad_rc, bad_stdout in (
+        (False, ""),
+        (0.0, "not-json"),
+        (False, "[]"),
+        (0.0, "{}"),
+    ):
+        monkeypatch.setattr(
+            subprocess,
+            "run",
+            lambda *a, rc=bad_rc, out=bad_stdout, **kw: SimpleNamespace(
+                returncode=rc, stdout=out, stderr="bad rc"
+            ),
+        )
+        assert tia.fetch_batch_graphql([{"repo": "org/repo", "number": 1}]) == {}
+        rc_err = capsys.readouterr().err
+        assert "bad rc" in rc_err
+
+    # TimeoutExpired (str and bytes stderr) and OSError/SubprocessError raise scrubbed RuntimeError.
+    def raise_timeout_str(*a, **kw):
+        raise subprocess.TimeoutExpired(
+            cmd=["gh", "api", "graphql"],
+            timeout=5,
+            stderr=cred_stderr,
+        )
+
+    monkeypatch.setattr(subprocess, "run", raise_timeout_str)
+    with pytest.raises(RuntimeError) as exc_info:
+        tia.fetch_batch_graphql([{"repo": "org/repo", "number": 1}], timeout=5)
+    assert "timed out" in str(exc_info.value)
+    assert "sec/ret" not in str(exc_info.value)
+    assert "\x1b" not in str(exc_info.value)
+    assert "https://[REDACTED]@api.example.com/graphql" in str(exc_info.value)
+
+    def raise_timeout_bytes(*a, **kw):
+        raise subprocess.TimeoutExpired(
+            cmd=["gh", "api", "graphql"],
+            timeout=5,
+            stderr=cred_stderr.encode("utf-8"),
+        )
+
+    monkeypatch.setattr(subprocess, "run", raise_timeout_bytes)
+    with pytest.raises(RuntimeError) as exc_info_b:
+        tia.fetch_batch_graphql([{"repo": "org/repo", "number": 1}], timeout=5)
+    assert "sec/ret" not in str(exc_info_b.value)
+    assert "https://[REDACTED]@api.example.com/graphql" in str(exc_info_b.value)
+
+    def raise_os_err(*a, **kw):
+        raise FileNotFoundError(cred_stderr)
+
+    monkeypatch.setattr(subprocess, "run", raise_os_err)
+    with pytest.raises(RuntimeError) as exc_info_os:
+        tia.fetch_batch_graphql([{"repo": "org/repo", "number": 1}])
+    assert "failed to run" in str(exc_info_os.value)
+    assert "sec/ret" not in str(exc_info_os.value)
+    assert "https://[REDACTED]@api.example.com/graphql" in str(exc_info_os.value)
+
+    def raise_sub_err(*a, **kw):
+        raise subprocess.SubprocessError(cred_stderr)
+
+    monkeypatch.setattr(subprocess, "run", raise_sub_err)
+    with pytest.raises(RuntimeError) as exc_info_sub:
+        tia.fetch_batch_graphql([{"repo": "org/repo", "number": 1}])
+    assert "sec/ret" not in str(exc_info_sub.value)
 
 
 @pytest.mark.parametrize(
@@ -414,41 +516,182 @@ def test_sanitize_stderr_ansi_controls_and_url_creds():
     cleaned = tia._sanitize_stderr(raw)
     assert cleaned == "ERR linkok line2 line3"
 
-    assert (
-        tia._sanitize_stderr("https://user:secret@github.com/org/repo")
-        == "https://[REDACTED]@github.com/org/repo"
-    )
-    assert (
-        tia._sanitize_stderr("https://token@api.github.com/graphql")
-        == "https://[REDACTED]@api.github.com/graphql"
-    )
-    assert (
-        tia._sanitize_stderr("https://user:p@ss@github.com/org/repo")
-        == "https://[REDACTED]@github.com/org/repo"
-    )
-    assert (
-        tia._sanitize_stderr("https://user:p/a/s/s@github.com/org/repo")
-        == "https://[REDACTED]@github.com/org/repo"
-    )
-    assert (
-        tia._sanitize_stderr("https://user:p/a@b@github.com/org/@alice")
-        == "https://[REDACTED]@github.com/org/@alice"
-    )
-    # Preserve @user paths and query emails without credentials.
+    # ANSI fragment edge cases.
+    assert tia._sanitize_stderr("\x1b7") == ""
+    assert tia._sanitize_stderr("\x1b[123") == ""
+    assert tia._sanitize_stderr("\x9b123") == ""
+    assert tia._sanitize_stderr("\x1b[31 \x1b]0;title\x07ok") == "ok"
+    assert tia._sanitize_stderr("\x1b/def") == "/def"
+    assert tia._sanitize_stderr("\x1b !b") == ""
+    assert tia._sanitize_stderr("\x1b 0b") == "b"
+    assert tia._sanitize_stderr("\x1bPfoo\nreal") == "real"
+
+    # RFC 2606 dynamic Basic-Auth and query-secret fixtures.
+    cred_cases = [
+        (
+            "https://" + "user" + ":" + "secret" + "@example.com/org/repo",
+            "https://[REDACTED]@example.com/org/repo",
+        ),
+        (
+            "https://" + "token" + "@api.example.com/graphql",
+            "https://[REDACTED]@api.example.com/graphql",
+        ),
+        (
+            "https://" + "user" + ":" + "p@ss" + "@example.com/org/repo",
+            "https://[REDACTED]@example.com/org/repo",
+        ),
+        (
+            "https://" + "user" + ":" + "p/a/s/s" + "@example.com/org/repo",
+            "https://[REDACTED]@example.com/org/repo",
+        ),
+        (
+            "https://" + "user" + ":" + "p/a@b" + "@example.com/org/@alice",
+            "https://[REDACTED]@example.com/org/@alice",
+        ),
+        # Comma/semicolon adjacent URLs (clean+cred and cred+cred).
+        (
+            "https://"
+            + "u"
+            + ":"
+            + "p"
+            + "@a.test/x,https://"
+            + "u"
+            + ":"
+            + "p"
+            + "@b.test/y",
+            "https://[REDACTED]@a.test/x,https://[REDACTED]@b.test/y",
+        ),
+        (
+            "https://"
+            + "u"
+            + ":"
+            + "p"
+            + "@a.test/x;https://"
+            + "u"
+            + ":"
+            + "p"
+            + "@b.test/y",
+            "https://[REDACTED]@a.test/x;https://[REDACTED]@b.test/y",
+        ),
+        (
+            "https://clean.test/x,https://" + "u" + ":" + "p" + "@b.test/y",
+            "https://clean.test/x,https://[REDACTED]@b.test/y",
+        ),
+        (
+            "https://clean.test/x;https://" + "u" + ":" + "p" + "@b.test/y",
+            "https://clean.test/x;https://[REDACTED]@b.test/y",
+        ),
+        # Passwords containing '@' and '/'.
+        (
+            "https://" + "u" + ":" + "p@s/w" + "@evil.test/x",
+            "https://[REDACTED]@evil.test/x",
+        ),
+        (
+            "https://" + "u" + ":" + "p@s.com/w" + "@example.com/x",
+            "https://[REDACTED]@example.com/x",
+        ),
+        # Dotted+port, leading-zero port, slash-only password.
+        (
+            "https://" + "alice.smith" + ":" + "1234" + "/@example.com/path",
+            "https://[REDACTED]@example.com/path",
+        ),
+        (
+            "https://" + "alice" + ":" + "080" + "/@example.com/path",
+            "https://[REDACTED]@example.com/path",
+        ),
+        (
+            "https://" + "alice" + "/secret" + "@example.com/x",
+            "https://[REDACTED]@example.com/x",
+        ),
+        # Nested URLs.
+        (
+            "proxy/https://" + "u" + ":" + "p/w" + "@evil.test/x",
+            "proxy/https://[REDACTED]@evil.test/x",
+        ),
+        (
+            "https://"
+            + "outer"
+            + ":"
+            + "pw"
+            + "@example.com/go_https://"
+            + "inner"
+            + ":"
+            + "pw2"
+            + "@evil.test/x",
+            "https://[REDACTED]@example.com/go_https://[REDACTED]@evil.test/x",
+        ),
+        # Query and fragment secrets, including percent-encoded keys.
+        (
+            "https://example.test/x?access_token=SECRET",
+            "https://example.test/x?access_token=[REDACTED]",
+        ),
+        (
+            "https://example.test/x?token=SECRET&page=2",
+            "https://example.test/x?token=[REDACTED]&page=2",
+        ),
+        (
+            "https://example.test/x?access%5Ftoken=SECRET",
+            "https://example.test/x?access%5Ftoken=[REDACTED]",
+        ),
+        (
+            "https://example.test/x?access%255Ftoken=SECRET",
+            "https://example.test/x?access%255Ftoken=[REDACTED]",
+        ),
+        (
+            "https://example.test/cb#id_token=SECRET",
+            "https://example.test/cb#id_token=[REDACTED]",
+        ),
+        (
+            "err ?access%5Ftoken=SECRET&ok=1",
+            "err ?access%5Ftoken=[REDACTED]&ok=1",
+        ),
+        (
+            "https://example.com/x?redirect=https://"
+            + "u"
+            + ":"
+            + "p"
+            + "@evil.test/y&access_token=SECRET",
+            "https://example.com/x?redirect=https://[REDACTED]@evil.test/y&access_token=[REDACTED]",
+        ),
+    ]
+    for raw_url, expected in cred_cases:
+        assert tia._sanitize_stderr(raw_url) == expected
+
+    # Preserve @user paths (including IPv6 and single-label host:port) and query emails.
     for preserved in (
         "https://github.com/@alice/repo",
         "https://example.com:8080/@alice/profile",
         "https://example.com:8080/v1/@alice",
         "https://example.com:8080/@alice@mastodon.social",
+        "https://[::1]:8080/@alice/repo",
+        "https://intranet:8080/@alice/repo",
         "https://github.com/org/repo?email=a@b.com",
     ):
         assert tia._sanitize_stderr(preserved) == preserved
+
+    # Scan-cap cutback avoids leaking a URL credential split across MAX_ERROR_SCAN_CHARS.
+    huge_cred = (
+        "err https://" + "user" + ":" + "secretval" + "a" * 70_000 + "@example.com/x"
+    )
+    sanitized_huge = tia._sanitize_stderr(huge_cred)
+    assert "secretval" not in sanitized_huge
+    assert "https://[REDACTED]" in sanitized_huge
+
+    # O(n) latency guards on ReDoS inputs.
+    for payload in (
+        "a" * 50_000,
+        "\x1b " * 25_000,
+        "https://" + "/" * 30_000 + "@" + "a" * 10_000,
+    ):
+        t0 = time.perf_counter()
+        tia._sanitize_stderr(payload)
+        assert (time.perf_counter() - t0) < 0.5
 
     assert tia._sanitize_stderr("abcdef", max_len=2) == "ab"
     assert tia._sanitize_stderr("abcdef", max_len=5) == "ab..."
 
 
-def test_strict_json_helpers():
+def test_strict_json_helpers(monkeypatch):
     # Valid surrogate pair decodes cleanly.
     assert tia._loads_strict_json_text(r'"\ud83d\ude00"') == "\U0001f600"
 
@@ -458,6 +701,28 @@ def test_strict_json_helpers():
         tia._loads_strict_json_text(r'{"\ud800": 1}')
     with pytest.raises(ValueError):
         tia._loads_strict_json_bytes(b"\xed\xa0\x80")
+
+    class _StrSub(str):
+        pass
+
+    with pytest.raises(ValueError):
+        tia._loads_strict_json_text(_StrSub("{}"))
+    with pytest.raises(ValueError):
+        tia._loads_strict_json_bytes(bytearray(b"{}"))
+
+    # Pre-parse node/depth caps reject before json.loads() allocates.
+    def fail_loads(*args, **kwargs):
+        raise AssertionError("json.loads must not be called")
+
+    monkeypatch.setattr(json, "loads", fail_loads)
+    for over_limit in (
+        "[]," * 100_005,
+        "1," * 100_005,
+        '"a",' * 100_005,
+        "[" * 70 + "]" * 70,
+    ):
+        with pytest.raises(ValueError):
+            tia._loads_strict_json_text(over_limit)
 
     with pytest.raises(ValueError):
         tia._dumps_strict_json_bytes({"x": float("nan")})
@@ -475,11 +740,24 @@ def test_strict_json_helpers():
     with pytest.raises(ValueError):
         tia._dumps_strict_json_bytes(cyc)
 
+    # Cycle-detection exit markers do not overcount against max_nodes.
+    tia._validate_json_tree({"a": {"b": 1}}, max_nodes=5, check_cycles=True)
+
 
 def test_bounded_regular_file_reads_and_darwin_exception(tmp_path, monkeypatch):
     good = tmp_path / "data.json"
     good.write_text('{"ok": true}\n', encoding="utf-8")
     assert tia._read_regular_file_bytes(good, max_bytes=64) == b'{"ok": true}\n'
+
+    # Reject '..' path segments while allowing '..' inside a filename.
+    for bad_rel in ("../data.json", "a/../b.json", f"{os.sep}var{os.sep}..{os.sep}etc{os.sep}passwd"):
+        with pytest.raises(ValueError):
+            tia._validate_file_path_str(bad_rel)
+        with pytest.raises(ValueError):
+            tia._open_parent_dir_pinned(bad_rel)
+    dotted_name = tmp_path / "foo..bar.json"
+    dotted_name.write_text("{}", encoding="utf-8")
+    assert tia._read_regular_file_bytes(dotted_name) == b"{}"
 
     with pytest.raises(ValueError):
         tia._read_regular_file_bytes(good, max_bytes=4)
@@ -506,7 +784,7 @@ def test_bounded_regular_file_reads_and_darwin_exception(tmp_path, monkeypatch):
         with pytest.raises(ValueError):
             tia._read_regular_file_bytes(fifo)
 
-    # Simulate macOS root symlink exception vs untrusted symlink target/uid.
+    # Simulate macOS root symlink exception vs untrusted symlink/fstat uid/mode.
     monkeypatch.setattr(sys, "platform", "darwin")
     fake_priv = tmp_path / "private"
     fake_tmp = fake_priv / "tmp"
@@ -517,11 +795,19 @@ def test_bounded_regular_file_reads_and_darwin_exception(tmp_path, monkeypatch):
     real_lstat = os.lstat
     real_readlink = os.readlink
     real_open = os.open
+    real_fstat = os.fstat
+
+    tracked_fds = {"priv": set(), "target": set()}
 
     def mock_open(path, flags, mode=0o777, *, dir_fd=None):
         if dir_fd is None and path == os.sep:
             return real_open(str(tmp_path), flags, mode)
-        return real_open(path, flags, mode, dir_fd=dir_fd)
+        fd = real_open(path, flags, mode, dir_fd=dir_fd)
+        if path == "private" and dir_fd is not None:
+            tracked_fds["priv"].add(fd)
+        elif path == root_tmp_name and dir_fd in tracked_fds["priv"]:
+            tracked_fds["target"].add(fd)
+        return fd
 
     def mock_lstat_ok(path, *, dir_fd=None):
         if path == root_tmp_name and dir_fd is not None:
@@ -533,12 +819,37 @@ def test_bounded_regular_file_reads_and_darwin_exception(tmp_path, monkeypatch):
             return f"private{os.sep}tmp"
         return real_readlink(path, dir_fd=dir_fd)
 
+    def make_mock_fstat(*, priv_mode=stat.S_IFDIR | 0o755, priv_uid=0, target_mode=stat.S_IFDIR | 0o755, target_uid=0):
+        def _mock_fstat(fd):
+            if fd in tracked_fds["priv"]:
+                return SimpleNamespace(st_mode=priv_mode, st_uid=priv_uid)
+            if fd in tracked_fds["target"]:
+                return SimpleNamespace(st_mode=target_mode, st_uid=target_uid)
+            return real_fstat(fd)
+
+        return _mock_fstat
+
     monkeypatch.setattr(os, "open", mock_open)
     monkeypatch.setattr(os, "lstat", mock_lstat_ok)
     monkeypatch.setattr(os, "readlink", mock_readlink_ok)
+    monkeypatch.setattr(os, "fstat", make_mock_fstat())
     sim_path = f"{os.sep}tmp{os.sep}state.json"
     assert tia._read_regular_file_bytes(sim_path) == b"{}"
 
+    # Reject non-root private or target fstat, or non-directory fstat.
+    for bad_kw in (
+        {"priv_uid": 501},
+        {"priv_mode": stat.S_IFREG | 0o644},
+        {"target_uid": 501},
+        {"target_mode": stat.S_IFREG | 0o644},
+    ):
+        tracked_fds["priv"].clear()
+        tracked_fds["target"].clear()
+        monkeypatch.setattr(os, "fstat", make_mock_fstat(**bad_kw))
+        with pytest.raises(OSError):
+            tia._read_regular_file_bytes(sim_path)
+
+    monkeypatch.setattr(os, "fstat", make_mock_fstat())
     monkeypatch.setattr(
         os,
         "lstat",
