@@ -31,7 +31,10 @@ jobs:
         run: |
           set -euo pipefail
           test "$(jq -r '.nodes["sudo-secretspec"].locked.rev' candidate/nixos/flake.lock)" = 0071057d71731035e352bea8d436bd3a8cfa180c
-          nix eval --raw ./candidate/nixos#nixosConfigurations.vps-hub.config.services.sudo-secretspec.package.outPath
+          nix eval --impure --raw --expr '
+            let root = builtins.getEnv "GITHUB_WORKSPACE";
+                candidate = builtins.getFlake "path:${root}/candidate/nixos";
+            in candidate.inputs.sudo-secretspec.packages.x86_64-linux.sudo-secretspec.outPath'
           printf '\n'
       - name: Switch from sudo.15 to sudo.17 and restore sudo.15 in a VM
         run: |

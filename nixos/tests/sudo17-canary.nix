@@ -2,8 +2,8 @@
 
 let
   pkgs = candidate.inputs.nixpkgs.legacyPackages.x86_64-linux;
-  oldBroker = baseline.nixosConfigurations.vps-hub.config.services.sudo-secretspec.package;
-  newBroker = candidate.nixosConfigurations.vps-hub.config.services.sudo-secretspec.package;
+  oldBroker = baseline.inputs.sudo-secretspec.packages.x86_64-linux.sudo-secretspec;
+  newBroker = candidate.inputs.sudo-secretspec.packages.x86_64-linux.sudo-secretspec;
   declarations = pkgs.writeText "sudo17-canary-declarations.toml" ''
     [project]
     name = "sudo17-canary"
