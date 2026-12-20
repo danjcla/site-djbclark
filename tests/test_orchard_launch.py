@@ -92,7 +92,9 @@ class OrchardLaunchTests(unittest.TestCase):
         bootstrap_stdout: str = "orchard-bootstrap-token-dummy\n",
         bootstrap_rc: int = 0,
         set_stop_on_bootstrap: bool = False,
+        set_failed_on_bootstrap: bool = False,
         set_stop_on_owns_listener_call: int | None = None,
+        set_failed_on_owns_listener_call: int | None = None,
         stop_event_on_wait: bool = True,
     ) -> tuple[
         int, list[tuple[list[str], str]], list[tuple[str, _FakeProc]], list[int], int
@@ -111,6 +113,8 @@ class OrchardLaunchTests(unittest.TestCase):
             return proc
 
         def fake_run(argv, **kwargs):
+            if set_failed_on_bootstrap:
+                self.failed_event.set()
             if set_stop_on_bootstrap:
                 self.stop_event.set()
             return subprocess.CompletedProcess(
@@ -120,6 +124,8 @@ class OrchardLaunchTests(unittest.TestCase):
         def fake_owns_listener(controller) -> bool:
             nonlocal owns_calls
             owns_calls += 1
+            if set_failed_on_owns_listener_call == owns_calls:
+                self.failed_event.set()
             if set_stop_on_owns_listener_call == owns_calls:
                 self.stop_event.set()
             return True
@@ -188,6 +194,16 @@ class OrchardLaunchTests(unittest.TestCase):
         rc, spawned, _children, terminate_calls, owns_calls = self._run_with_stubs(
             set_stop_on_bootstrap=True,
         )
+        self.assertEqual(rc, 0)
+        self.assertEqual(terminate_calls, [0])
+        self.assertEqual(owns_calls, 0)
+        self.assertEqual([tag for _, tag in spawned], ["controller"])
+
+    def test_failed_and_stop_before_owns_listener_exits_one(self) -> None:
+        rc, spawned, _children, terminate_calls, owns_calls = self._run_with_stubs(
+            set_stop_on_bootstrap=True,
+            set_failed_on_bootstrap=True,
+        )
         self.assertEqual(rc, 1)
         self.assertEqual(terminate_calls, [1])
         self.assertEqual(owns_calls, 0)
@@ -196,6 +212,16 @@ class OrchardLaunchTests(unittest.TestCase):
     def test_stop_set_during_owns_listener_skips_worker(self) -> None:
         rc, spawned, _children, terminate_calls, owns_calls = self._run_with_stubs(
             set_stop_on_owns_listener_call=1,
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(terminate_calls, [0])
+        self.assertEqual(owns_calls, 1)
+        self.assertEqual([tag for _, tag in spawned], ["controller"])
+
+    def test_failed_and_stop_during_owns_listener_exits_one(self) -> None:
+        rc, spawned, _children, terminate_calls, owns_calls = self._run_with_stubs(
+            set_stop_on_owns_listener_call=1,
+            set_failed_on_owns_listener_call=1,
         )
         self.assertEqual(rc, 1)
         self.assertEqual(terminate_calls, [1])

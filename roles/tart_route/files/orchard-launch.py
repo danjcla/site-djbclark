@@ -312,13 +312,13 @@ def run():
 
     if stop.is_set():
         log("shutdown requested; not starting worker")
-        return terminate(1)
+        return terminate(1 if failed.is_set() else 0)
     if controller.poll() is not None or not owns_listener(controller):
         log("controller is gone or no longer the listener; not starting worker")
         return terminate(1)
     if stop.is_set():
         log("shutdown requested; not starting worker")
-        return terminate(1)
+        return terminate(1 if failed.is_set() else 0)
     worker = spawn(
         [
             ORCHARD,
