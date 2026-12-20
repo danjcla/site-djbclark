@@ -1,0 +1,43 @@
+name: sudo.17 disposable NixOS canary
+
+on:
+  push:
+    branches:
+      - ci/vps-hub-sudo17-canary
+
+permissions:
+  contents: read
+
+jobs:
+  canary:
+    runs-on: ubuntu-latest
+    timeout-minutes: 70
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7
+        with:
+          ref: 64493191bb04c6c24a01fdb2111f9d8e5881ba45
+          path: baseline
+      - uses: actions/checkout@v7
+        with:
+          ref: 82ffca3cdc8bb3e8912659532b8c56a1fe5224c8
+          path: candidate
+      - uses: cachix/install-nix-action@v31
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+            allow-import-from-derivation = true
+      - name: Record the exact candidate broker
+        run: |
+          set -euo pipefail
+          test "$(jq -r '.nodes["sudo-secretspec"].locked.rev' candidate/nixos/flake.lock)" = 0071057d71731035e352bea8d436bd3a8cfa180c
+          nix eval --raw ./candidate/nixos#nixosConfigurations.vps-hub.config.services.sudo-secretspec.package.outPath
+          printf '\n'
+      - name: Switch from sudo.15 to sudo.17 and restore sudo.15 in a VM
+        run: |
+          nix build --no-link --print-build-logs --impure --expr '
+            let root = builtins.getEnv "GITHUB_WORKSPACE";
+            in import "${root}/nixos/tests/sudo17-canary.nix" {
+              baseline = builtins.getFlake "path:${root}/baseline/nixos";
+              candidate = builtins.getFlake "path:${root}/candidate/nixos";
+            }'
