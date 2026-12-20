@@ -121,8 +121,8 @@ pkgs.testers.runNixOSTest {
             machine.succeed(f"install -m 0644 /dev/null {migration}/{name}")
 
     def expects_refusal(command, result, reason):
-        status, output = machine.execute(command)
-        assert status == result, output
+        status, output = machine.execute(command + " 2>&1")
+        assert status == result, f"expected exit {result}, got {status}: {output}"
         assert reason in output, output
 
     hold("gateway.hold", "xai-refresher.hold", "upgrade.hold")
@@ -154,6 +154,9 @@ pkgs.testers.runNixOSTest {
     expects_refusal(verify, 2, "Nix GC root")
     machine.succeed(f"nix-store --add-root /nix/var/nix/gcroots/hermes-held-staging --realise {shlex.quote(held)}")
     machine.succeed(f"{verify} | jq -e '.ok'")
+    machine.succeed(f"rm {migration}/upgrade.hold")
+    expects_refusal(verify, 2, "upgrade.hold hold file is missing")
+    hold("upgrade.hold")
     expects_refusal(f"{check} --run-id different-run", 2, "different rollout run")
     machine.succeed("chmod 0644 /tmp/rolled-back.json")
     expects_refusal(verify, 2, "private regular file")
@@ -180,14 +183,28 @@ pkgs.testers.runNixOSTest {
     machine.succeed("install -d -o djbclark /home/djbclark/.paseo /home/djbclark/.hermes")
     machine.succeed("printf '%s' '{\"agents\":{\"providers\":{\"hermes\":{\"enabled\":false}}}}' > /home/djbclark/.paseo/config.json")
     machine.succeed("touch /home/djbclark/.hermes/auth.json")
+    expects_refusal("hermes-funnel reconcile", 1, "staging.ready is required")
     hold("staging.ready")
     machine.succeed("systemctl start hermes-mcp-auth.service")
     machine.wait_for_open_port(18791)
     machine.succeed(f"{verify} | jq -e '.ok'")
     expects_refusal(f"{verify} --after-rollback", 2, "staging.ready must be absent")
 
-    hold("cutover.ready", "funnel.ready")
-    machine.succeed(f"rm {migration}/gateway.hold {migration}/xai-refresher.hold")
+    machine.succeed(f"rm {migration}/staging.ready")
+    expects_refusal(f"{verify} --after-rollback", 2, "hermes-mcp-bridge.service is not inactive")
+    hold("staging.ready")
+
+    expects_refusal("hermes-funnel reconcile", 1, "cutover.ready is required")
+    hold("cutover.ready")
+    expects_refusal("hermes-funnel reconcile", 1, "funnel.ready is required")
+    machine.succeed(f"ln -s {migration}/cutover.ready {migration}/funnel.ready")
+    expects_refusal("hermes-funnel reconcile", 1, "funnel.ready must be a root-owned regular file")
+    machine.succeed(f"rm {migration}/funnel.ready")
+    hold("funnel.ready")
+    expects_refusal("hermes-funnel reconcile", 1, "clear gateway.hold")
+    machine.succeed(f"rm {migration}/gateway.hold")
+    expects_refusal("hermes-funnel reconcile", 1, "clear xai-refresher.hold")
+    machine.succeed(f"rm {migration}/xai-refresher.hold")
     machine.succeed("systemctl start xai-oauth-auth.service")
     machine.wait_until_succeeds("curl -sS -o /dev/null http://${address}:14012/v1/models")
     for unit, url, token, path in (
@@ -208,7 +225,7 @@ pkgs.testers.runNixOSTest {
     machine.succeed("install -d -o djbclark /run/hermes-ci-tailscale")
     machine.succeed("systemctl start hermes-funnel.timer hermes-funnel.service")
     machine.succeed("test -e /run/hermes-ci-tailscale/funnel")
-    machine.fail("hermes-funnel remove")
+    expects_refusal("hermes-funnel remove", 1, "clear cutover.ready")
     machine.succeed(f"rm {migration}/cutover.ready {migration}/funnel.ready {migration}/staging.ready")
     hold("gateway.hold", "xai-refresher.hold")
     machine.succeed("systemctl stop hermes-funnel.timer hermes-funnel.service hermes-mcp-auth.service hermes-mcp-bridge.service xai-oauth-auth.service xai-oauth-bridge.service")
