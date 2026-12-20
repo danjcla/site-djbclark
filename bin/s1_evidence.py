@@ -52,6 +52,15 @@ from urllib.parse import urlsplit, urlunsplit
 _UNSAFE_TEXT_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp"})
 _DIGEST_RE = re.compile(r"\A[0-9a-f]{64}\Z")
 _URL_RE = re.compile(r"[a-zA-Z][a-zA-Z0-9+.-]*://[^\s\"'<>)\]]+")
+_ANSI_ESCAPE_RE = re.compile(
+    r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)"
+    r"|\x9d[^\x07\x9c]*(?:\x07|\x9c)"
+    r"|(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]"
+)
+_WHITESPACE_CTRL_RE = re.compile(r"[\r\n\t]+")
+_USERINFO_PATH_HOST_RE = re.compile(
+    r"[^/]@(?P<host>(?:[A-Za-z0-9-]+\.)+[A-Za-z0-9-]+|localhost|\[[0-9a-fA-F:]+\])(?::[0-9]+)?(?=/|$)"
+)
 _O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 _O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
 _O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
@@ -212,6 +221,81 @@ def _reject_non_regular_sqlite_targets(path: Path, *, label: str) -> None:
         )
 
 
+def _resolve_path_strict(path: Path, *, label: str) -> Path:
+    try:
+        return path.resolve()
+    except (OSError, RuntimeError) as exc:
+        raise ValueError(f"cannot resolve {label} {path}: {exc}") from exc
+
+
+def _stat_regular_identity(
+    path: Path, *, label: str
+) -> tuple[int, int] | None:
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return None
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        raise ValueError(f"refusing non-regular {label}: {path}")
+    return (st.st_dev, st.st_ino)
+
+
+def _live_file_identities(
+    paths: tuple[Path, ...],
+) -> tuple[set[Path], set[tuple[int, int]]]:
+    resolved: set[Path] = set()
+    identities: set[tuple[int, int]] = set()
+    for base in paths:
+        for suffix in ("", "-wal", "-shm", "-journal"):
+            candidate = base.with_name(base.name + suffix)
+            resolved.add(_resolve_path_strict(candidate, label="live database path"))
+            try:
+                st = os.stat(candidate)
+            except OSError:
+                continue
+            identities.add((st.st_dev, st.st_ino))
+    return resolved, identities
+
+
+def _check_sqlite_target_dirfd(
+    parent_fd: int,
+    name: str,
+    *,
+    label: str,
+    live_ids: set[tuple[int, int]],
+) -> tuple[int, int] | None:
+    base_id: tuple[int, int] | None = None
+    for suffix in ("", "-wal", "-shm", "-journal"):
+        entry = name + suffix
+        try:
+            st = os.lstat(entry, dir_fd=parent_fd)
+        except FileNotFoundError:
+            continue
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"refusing non-regular {label}{suffix}: {entry}")
+        ident = (st.st_dev, st.st_ino)
+        if ident in live_ids:
+            raise ValueError(f"{label}{suffix} must not alias a live database file")
+        if suffix == "":
+            base_id = ident
+    return base_id
+
+
+def _harden_temp_sqlite_file(dir_fd: int, name: str, *, label: str) -> None:
+    fd = os.open(
+        name,
+        os.O_RDONLY | _O_NOFOLLOW | _O_NONBLOCK | _O_CLOEXEC,
+        dir_fd=dir_fd,
+    )
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"refusing non-regular {label}: {name}")
+        os.fchmod(fd, 0o600)
+    finally:
+        _safe_close_fd(fd)
+
+
 @contextmanager
 def _maintenance_lock(lock_path: Path) -> Iterator[None]:
     """Open and exclusively flock an existing regular maintenance lockfile.
@@ -280,6 +364,31 @@ def _maintenance_lock(lock_path: Path) -> Iterator[None]:
         _safe_close_fd(parent_fd)
 
 
+def _has_invalid_port(parts: Any) -> bool:
+    try:
+        _ = parts.port
+    except ValueError:
+        return True
+    return False
+
+
+def _looks_like_bare_userinfo_host(netloc: str) -> bool:
+    host = netloc.split(":", 1)[0]
+    return (
+        bool(host)
+        and "." not in host
+        and host.lower() != "localhost"
+        and not host.startswith("[")
+    )
+
+
+def _split_after_at(after_at: str) -> tuple[str, str]:
+    if "/" in after_at:
+        netloc, rest = after_at.split("/", 1)
+        return netloc, "/" + rest
+    return after_at, ""
+
+
 def _redact_url_match(match: re.Match[str]) -> str:
     raw = match.group(0)
     trimmed = raw.rstrip(".,;:")
@@ -287,20 +396,46 @@ def _redact_url_match(match: re.Match[str]) -> str:
     try:
         parts = urlsplit(trimmed)
         netloc = parts.netloc
+        path = parts.path
+        had_userinfo = False
+        userinfo = ""
         if "@" in netloc:
-            netloc = netloc.rsplit("@", 1)[1]
-        cleaned = urlunsplit((parts.scheme, netloc, parts.path, "", ""))
+            had_userinfo = True
+            userinfo, netloc = netloc.rsplit("@", 1)
+        if not had_userinfo and ":" in netloc and not netloc.startswith("["):
+            if _has_invalid_port(parts) and "@" in path:
+                after_at = path.split("@", 1)[1]
+                if not after_at:
+                    return "<url>" + suffix
+                netloc, path = _split_after_at(after_at)
+            elif _looks_like_bare_userinfo_host(netloc):
+                host_match = _USERINFO_PATH_HOST_RE.search(path)
+                if host_match is not None:
+                    netloc, path = _split_after_at(path[host_match.start() + 2 :])
+        elif (
+            had_userinfo
+            and ":" in userinfo
+            and _looks_like_bare_userinfo_host(netloc)
+        ):
+            host_match = _USERINFO_PATH_HOST_RE.search(path)
+            if host_match is not None:
+                netloc, path = _split_after_at(path[host_match.start() + 2 :])
+        if not netloc:
+            return "<url>" + suffix
+        cleaned = urlunsplit((parts.scheme, netloc, path, "", ""))
     except ValueError:
         return "<url>" + suffix
     return cleaned + suffix
 
 
 def _sanitize_error(message: str) -> str:
-    """Strip unsafe Unicode categories and redact URL userinfo/query/fragment."""
+    """Strip ANSI/unsafe Unicode categories and redact URL userinfo/query/fragment."""
+    cleaned = _ANSI_ESCAPE_RE.sub("", str(message))
+    cleaned = _WHITESPACE_CTRL_RE.sub(" ", cleaned)
     cleaned = "".join(
-        ch for ch in str(message) if unicodedata.category(ch) not in _UNSAFE_TEXT_CATEGORIES
+        ch for ch in cleaned if unicodedata.category(ch) not in _UNSAFE_TEXT_CATEGORIES
     )
-    cleaned = _URL_RE.sub(_redact_url_match, cleaned)
+    cleaned = _URL_RE.sub(_redact_url_match, cleaned).strip()
     if len(cleaned) > _MAX_ERROR_LENGTH:
         cleaned = cleaned[:_MAX_ERROR_LENGTH] + "..."
     return cleaned
@@ -1029,11 +1164,13 @@ class EvidenceStore:
 
         Search projection only needs the head of each event. Packed zstd
         objects stream-decompress until the prefix is full; loose files are
-        read with a bounded ``read``. ``max_bytes <= 0`` returns ``b""``.
+        read with a bounded ``read``. ``max_bytes == 0`` returns ``b""``.
         """
-        if max_bytes <= 0:
-            return b""
+        if type(max_bytes) is not int or max_bytes < 0:
+            raise ValueError("max_bytes must be a non-negative integer")
         digest = _validate_digest(digest)
+        if max_bytes == 0:
+            return b""
         sha = bytes.fromhex(digest)
         row = self.pack_db.execute(
             "SELECT data, raw_size, codec, dict_id FROM obj WHERE sha=?", (sha,)
@@ -1493,6 +1630,8 @@ class EvidenceStore:
         spec asks for sampled verification on restore, but a full pass is cheap
         until the store is large, so full is the default.
         """
+        if sample is not None and (type(sample) is not int or sample < 0):
+            raise ValueError("sample must be a non-negative integer or None")
         report: dict[str, Any] = {"checked_at": now_iso()}
         report["integrity_check"] = self.db.execute(
             "PRAGMA integrity_check"
@@ -1505,7 +1644,7 @@ class EvidenceStore:
         ]
         query = "SELECT event_id, raw_sha256, raw_size FROM event ORDER BY ingest_lsn"
         if sample:
-            query += f" LIMIT {int(sample)}"
+            query += f" LIMIT {sample}"
         missing, mismatched, ok = [], [], 0
         for row in self.db.execute(query):
             try:
@@ -1525,7 +1664,7 @@ class EvidenceStore:
                 ok += 1
         pack_query = "SELECT sha,data,raw_size,codec,dict_id FROM obj ORDER BY id"
         if sample:
-            pack_query += f" LIMIT {int(sample)}"
+            pack_query += f" LIMIT {sample}"
         pack_ok, pack_mismatched = 0, []
         for row in self.pack_db.execute(pack_query):
             digest = bytes(row["sha"]).hex()
@@ -1542,7 +1681,7 @@ class EvidenceStore:
                 pack_ok += 1
         object_query = "SELECT sha256 FROM raw_object ORDER BY sha256"
         if sample:
-            object_query += f" LIMIT {int(sample)}"
+            object_query += f" LIMIT {sample}"
         pack_missing: list[str] = []
         for object_row in self.db.execute(object_query):
             digest = object_row["sha256"]
@@ -1655,43 +1794,216 @@ class EvidenceStore:
     def snapshot(self, destination: str | Path) -> Path:
         """Consistent event DB + pack snapshots; a live WAL copy is not a backup."""
         target = _expand_user_path(destination, label="snapshot destination")
+        if not target.name or target.name in (".", ".."):
+            raise ValueError(f"invalid snapshot destination: {destination}")
         pack_target = target.with_name(f"{target.stem}.cas-pack.sqlite3")
+        if not pack_target.name or pack_target.name in (".", ".."):
+            raise ValueError(f"invalid snapshot pack destination: {pack_target}")
+
         _reject_non_regular_sqlite_targets(target, label="snapshot target")
         _reject_non_regular_sqlite_targets(pack_target, label="snapshot pack target")
-        if target.resolve() == self.path.resolve():
+
+        self_resolved = _resolve_path_strict(self.path, label="evidence database")
+        pack_resolved = _resolve_path_strict(self.pack_path, label="CAS pack database")
+        target_resolved = _resolve_path_strict(target, label="snapshot destination")
+        pack_target_resolved = _resolve_path_strict(
+            pack_target, label="snapshot pack destination"
+        )
+        live_paths = (self_resolved, pack_resolved)
+        if target_resolved in live_paths:
             raise ValueError(
-                "snapshot destination must differ from the evidence database"
+                "snapshot destination must differ from the evidence and CAS pack databases"
             )
-        if pack_target.resolve() == self.pack_path.resolve():
+        if pack_target_resolved in live_paths:
             raise ValueError(
-                "snapshot pack destination must differ from the CAS pack database"
+                "snapshot pack destination must differ from the evidence and CAS pack databases"
             )
-        if target.resolve() == pack_target.resolve():
+        if target_resolved == pack_target_resolved:
             raise ValueError("snapshot destination and pack destination must differ")
+
+        live_resolved, live_ids = _live_file_identities((self.path, self.pack_path))
+        base_ids: list[tuple[int, int] | None] = []
+        for candidate, label in (
+            (target, "snapshot destination"),
+            (pack_target, "snapshot pack destination"),
+        ):
+            base_id: tuple[int, int] | None = None
+            for suffix in ("", "-wal", "-shm", "-journal"):
+                side = candidate.with_name(candidate.name + suffix)
+                side_resolved = _resolve_path_strict(side, label=f"{label}{suffix}")
+                if side_resolved in live_resolved:
+                    raise ValueError(
+                        f"{label}{suffix} must not alias a live database file"
+                    )
+                ident = _stat_regular_identity(side, label=f"{label}{suffix}")
+                if ident is not None and ident in live_ids:
+                    raise ValueError(
+                        f"{label}{suffix} must not alias a live database file"
+                    )
+                if suffix == "":
+                    base_id = ident
+            base_ids.append(base_id)
+        if base_ids[0] is not None and base_ids[0] == base_ids[1]:
+            raise ValueError("snapshot destination and pack destination must differ")
+
         target.parent.mkdir(parents=True, exist_ok=True)
-        for existing in (target, pack_target):
-            try:
-                os.unlink(existing)
-            except FileNotFoundError:
-                pass
-        self.db.execute("VACUUM INTO ?", (str(target),))
-        _reject_non_regular_sqlite_targets(pack_target, label="snapshot pack target")
+        try:
+            parent_fd = os.open(
+                target.parent, os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC
+            )
+        except OSError as exc:
+            if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                raise ValueError(
+                    f"refusing non-regular snapshot parent directory: {target.parent}"
+                ) from exc
+            raise
+
+        tmp_dir_name: str | None = None
+        tmp_dir_fd: int | None = None
+        tmp_db_name = "db.sqlite3"
+        tmp_pack_name = "pack.sqlite3"
         destination_db: sqlite3.Connection | None = None
         try:
-            destination_db = sqlite3.connect(pack_target)
-            self.pack_db.backup(destination_db)
+            target_id = _check_sqlite_target_dirfd(
+                parent_fd,
+                target.name,
+                label="snapshot target",
+                live_ids=live_ids,
+            )
+            pack_target_id = _check_sqlite_target_dirfd(
+                parent_fd,
+                pack_target.name,
+                label="snapshot pack target",
+                live_ids=live_ids,
+            )
+            if target_id is not None and target_id == pack_target_id:
+                raise ValueError("snapshot destination and pack destination must differ")
+
+            for _ in range(32):
+                candidate_name = f".s1-snapshot-{os.urandom(8).hex()}.tmp"
+                try:
+                    os.mkdir(candidate_name, 0o700, dir_fd=parent_fd)
+                except FileExistsError:
+                    continue
+                tmp_dir_name = candidate_name
+                break
+            if tmp_dir_name is None:
+                raise RuntimeError("failed to create temporary snapshot directory")
+
+            tmp_dir_fd = os.open(
+                tmp_dir_name,
+                os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC,
+                dir_fd=parent_fd,
+            )
+            os.fchmod(tmp_dir_fd, 0o700)
+
+            tmp_dir_path = target.parent / tmp_dir_name
+            tmp_db_path = tmp_dir_path / tmp_db_name
+            tmp_pack_path = tmp_dir_path / tmp_pack_name
+
+            self.db.execute("VACUUM INTO ?", (os.fspath(tmp_db_path),))
+            _harden_temp_sqlite_file(
+                tmp_dir_fd, tmp_db_name, label="temporary snapshot target"
+            )
+
+            pack_fd = os.open(
+                tmp_pack_name,
+                os.O_RDWR | os.O_CREAT | os.O_EXCL | _O_NOFOLLOW | _O_CLOEXEC,
+                0o600,
+                dir_fd=tmp_dir_fd,
+            )
+            try:
+                os.fchmod(pack_fd, 0o600)
+            finally:
+                _safe_close_fd(pack_fd)
+
+            try:
+                destination_db = sqlite3.connect(tmp_pack_path)
+                self.pack_db.backup(destination_db)
+            finally:
+                if destination_db is not None:
+                    destination_db.close()
+                    destination_db = None
+
+            _harden_temp_sqlite_file(
+                tmp_dir_fd, tmp_pack_name, label="temporary snapshot pack target"
+            )
+
+            target_id = _check_sqlite_target_dirfd(
+                parent_fd,
+                target.name,
+                label="snapshot target",
+                live_ids=live_ids,
+            )
+            pack_target_id = _check_sqlite_target_dirfd(
+                parent_fd,
+                pack_target.name,
+                label="snapshot pack target",
+                live_ids=live_ids,
+            )
+            if target_id is not None and target_id == pack_target_id:
+                raise ValueError("snapshot destination and pack destination must differ")
+
+            os.replace(
+                tmp_db_name,
+                target.name,
+                src_dir_fd=tmp_dir_fd,
+                dst_dir_fd=parent_fd,
+            )
+            os.replace(
+                tmp_pack_name,
+                pack_target.name,
+                src_dir_fd=tmp_dir_fd,
+                dst_dir_fd=parent_fd,
+            )
+            for name in (target.name, pack_target.name):
+                for suffix in ("-wal", "-shm", "-journal"):
+                    side = name + suffix
+                    try:
+                        st = os.lstat(side, dir_fd=parent_fd)
+                    except FileNotFoundError:
+                        continue
+                    if (
+                        stat.S_ISLNK(st.st_mode)
+                        or not stat.S_ISREG(st.st_mode)
+                        or (st.st_dev, st.st_ino) in live_ids
+                    ):
+                        continue
+                    try:
+                        os.unlink(side, dir_fd=parent_fd)
+                    except FileNotFoundError:
+                        pass
+            return target
         finally:
-            if destination_db is not None:
-                destination_db.close()
-        return target
+            if tmp_dir_fd is not None:
+                for name in (tmp_db_name, tmp_pack_name):
+                    for suffix in ("", "-wal", "-shm", "-journal"):
+                        try:
+                            os.unlink(name + suffix, dir_fd=tmp_dir_fd)
+                        except OSError:
+                            pass
+                _safe_close_fd(tmp_dir_fd)
+            if tmp_dir_name is not None:
+                try:
+                    os.rmdir(tmp_dir_name, dir_fd=parent_fd)
+                except OSError:
+                    pass
+            _safe_close_fd(parent_fd)
 
     def close(self) -> None:
-        if getattr(self, "db", None) is not None:
-            self.db.close()
-        if getattr(self, "pack_db", None) is not None:
-            self.pack_db.close()
-        if getattr(self, "_zstd", None) is not None:
-            self._zstd.close()
+        first_exc: BaseException | None = None
+        for attr in ("db", "pack_db", "_zstd"):
+            resource = getattr(self, attr, None)
+            if resource is None:
+                continue
+            try:
+                resource.close()
+            # Ensure every resource closes; re-raise the first failure below.
+            except BaseException as exc:  # noqa: BLE001
+                if first_exc is None:
+                    first_exc = exc
+        if first_exc is not None:
+            raise first_exc
 
 
 def main(argv: list[str] | None = None) -> int:

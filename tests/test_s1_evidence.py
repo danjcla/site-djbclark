@@ -976,6 +976,210 @@ class TestSecurityAndCLIGuards(S1TestCase):
                 self.assertEqual(rc, 1)
                 self.assertIn("too deep", err_buf.getvalue())
 
+    def test_snapshot_rejects_cross_aliases_hardlinks_and_preserves_existing_on_failure(
+        self,
+    ) -> None:
+        self.ingest(raw=b"snap-guard-data")
+        pack_ino_before = os.lstat(self.store.pack_path).st_ino
+        db_ino_before = os.lstat(self.store.path).st_ino
+
+        def tables(conn) -> list[str]:
+            return [
+                r[0]
+                for r in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name"
+                )
+            ]
+
+        pack_tables_before = tables(self.store.pack_db)
+        db_tables_before = tables(self.store.db)
+
+        # Committed snapshot(self.store.path) and snapshot(self.store.pack_path) fail without touching live DBs.
+        for bad_dest in (self.store.path, self.store.pack_path):
+            with self.subTest(dest=bad_dest), self.assertRaises(ValueError):
+                self.store.snapshot(bad_dest)
+        self.assertEqual(os.lstat(self.store.pack_path).st_ino, pack_ino_before)
+        self.assertEqual(tables(self.store.pack_db), pack_tables_before)
+        self.assertEqual(os.lstat(self.store.path).st_ino, db_ino_before)
+        self.assertEqual(tables(self.store.db), db_tables_before)
+
+        # Uncommitted write + snapshot(st.pack_path) raises ValueError and leaves pack.sqlite3 intact.
+        self.store.db.execute(
+            "INSERT OR REPLACE INTO s1_meta (key, value) VALUES ('probe', 'uncommitted')"
+        )
+        try:
+            with self.assertRaises(ValueError):
+                self.store.snapshot(self.store.pack_path)
+            self.assertEqual(os.lstat(self.store.pack_path).st_ino, pack_ino_before)
+            self.assertEqual(tables(self.store.pack_db), pack_tables_before)
+        finally:
+            self.store.db.rollback()
+
+        # Cross-aliased names: ev.cas-pack.sqlite3 + ev.sqlite3 must be rejected with both DBs untouched.
+        cross_db = self.root / "ev.cas-pack.sqlite3"
+        cross_pack = self.root / "ev.sqlite3"
+        cross_store = s1.EvidenceStore(cross_db, self.root / "cross-cas", cross_pack)
+        try:
+            cross_store.put_event(
+                producer="claude-code",
+                source_uri="file:///cross.jsonl",
+                source_locator="0#0",
+                raw=b"cross-payload",
+                ts_utc="2026-08-23T20:00:00Z",
+                role="user",
+                origin="human",
+            )
+            cross_db_ino = os.lstat(cross_db).st_ino
+            cross_pack_ino = os.lstat(cross_pack).st_ino
+            cross_db_tables = tables(cross_store.db)
+            cross_pack_tables = tables(cross_store.pack_db)
+            with self.assertRaises(ValueError):
+                cross_store.snapshot(cross_pack)
+            self.assertEqual(os.lstat(cross_db).st_ino, cross_db_ino)
+            self.assertEqual(os.lstat(cross_pack).st_ino, cross_pack_ino)
+            self.assertEqual(tables(cross_store.db), cross_db_tables)
+            self.assertEqual(tables(cross_store.pack_db), cross_pack_tables)
+        finally:
+            cross_store.close()
+
+        # pack_target colliding with self.pack_path when target itself differs.
+        named_pack = self.root / "bar.cas-pack.sqlite3"
+        named_store = s1.EvidenceStore(
+            self.root / "bar-main.sqlite3", self.root / "bar-cas", named_pack
+        )
+        try:
+            with self.assertRaises(ValueError):
+                named_store.snapshot(self.root / "bar.sqlite3")
+        finally:
+            named_store.close()
+
+        # Hardlinks to live DB and pack DB are rejected without altering either.
+        hard_db = self.root / "hard-db.sqlite3"
+        hard_pack = self.root / "hard-pack.sqlite3"
+        os.link(self.store.path, hard_db)
+        os.link(self.store.pack_path, hard_pack)
+        with self.assertRaises(ValueError):
+            self.store.snapshot(hard_db)
+        with self.assertRaises(ValueError):
+            self.store.snapshot(hard_pack)
+        hard_pack_side = self.root / "hard-side.cas-pack.sqlite3"
+        os.link(self.store.pack_path, hard_pack_side)
+        with self.assertRaises(ValueError):
+            self.store.snapshot(self.root / "hard-side.sqlite3")
+        self.assertEqual(os.lstat(self.store.path).st_ino, db_ino_before)
+        self.assertEqual(os.lstat(self.store.pack_path).st_ino, pack_ino_before)
+
+        # Symlinked snapshot parent directory is rejected.
+        real_dir = self.root / "real-snap-dir"
+        real_dir.mkdir()
+        sym_dir = self.root / "sym-snap-dir"
+        os.symlink(real_dir, sym_dir)
+        with self.assertRaises(ValueError):
+            self.store.snapshot(sym_dir / "snap.sqlite3")
+        self.assertEqual(list(real_dir.iterdir()), [])
+
+        # Existing snapshot files are preserved on uncommitted VACUUM failure and atomically replaced on success.
+        snap_dest = self.root / "existing-snap.sqlite3"
+        snap_pack = self.root / "existing-snap.cas-pack.sqlite3"
+        self.store.snapshot(snap_dest)
+        self.assertEqual(stat.S_IMODE(os.lstat(snap_dest).st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(os.lstat(snap_pack).st_mode), 0o600)
+        old_snap_ino = os.lstat(snap_dest).st_ino
+        old_pack_ino = os.lstat(snap_pack).st_ino
+        self.store.db.execute(
+            "INSERT OR REPLACE INTO s1_meta (key, value) VALUES ('probe', 'fail-vacuum')"
+        )
+        try:
+            with self.assertRaises(s1.sqlite3.OperationalError):
+                self.store.snapshot(snap_dest)
+            self.assertEqual(os.lstat(snap_dest).st_ino, old_snap_ino)
+            self.assertEqual(os.lstat(snap_pack).st_ino, old_pack_ino)
+        finally:
+            self.store.db.rollback()
+
+        self.ingest(raw=b"snap-second-event", locator="1:18#1")
+        self.store.snapshot(snap_dest)
+        self.assertEqual(stat.S_IMODE(os.lstat(snap_dest).st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(os.lstat(snap_pack).st_mode), 0o600)
+        restored = s1.EvidenceStore(snap_dest, self.root / "cas", snap_pack)
+        try:
+            report = restored.verify()
+            self.assertTrue(report["healthy"], report)
+            self.assertEqual(report["events"], 2)
+        finally:
+            restored.close()
+        self.assertEqual(
+            [p.name for p in self.root.glob(".s1-snapshot-*.tmp")], []
+        )
+
+    def test_get_bytes_prefix_and_verify_sample_strict_int_guards(self) -> None:
+        event_id, _ = self.ingest(raw=b"hello-prefix")
+        digest = self.store.get_event(event_id)["raw_sha256"]
+        for bad_max in (True, False, -1, 1.5, "1", None):
+            with self.subTest(max_bytes=bad_max), self.assertRaises(ValueError):
+                self.store.get_bytes_prefix(digest, bad_max)
+        with self.assertRaises(ValueError):
+            self.store.get_bytes_prefix("not-a-digest", 0)
+        self.assertEqual(self.store.get_bytes_prefix(digest, 0), b"")
+        self.assertEqual(self.store.get_bytes_prefix(digest, 5), b"hello")
+
+        for bad_sample in (True, False, -1, 1.5, "5"):
+            with self.subTest(sample=bad_sample), self.assertRaises(ValueError):
+                self.store.verify(sample=bad_sample)
+        self.assertTrue(self.store.verify(sample=0)["healthy"])
+        self.assertTrue(self.store.verify(sample=1)["healthy"])
+
+    def test_sanitize_error_ansi_whitespace_and_non_rfc_urls(self) -> None:
+        self.assertEqual(
+            s1._sanitize_error("a\nb\x1b[31mc https://u:pw@ex.com/p?t=1#f"),
+            "a bc https://ex.com/p",
+        )
+        self.assertEqual(
+            s1._sanitize_error(" \t\r\nerr\x1b]0;title\x07\x1b]8;;https://evil.test\x1b\\ok\r\n "),
+            "errok",
+        )
+        cases = {
+            "https://u:p/w@ex.com/p?t=1#f": "https://ex.com/p",
+            "https://u:123/a/b@ex.com/p?t=1#f": "https://ex.com/p",
+            "https://u:p@ss/w@ex.com/p?t=1#f": "https://ex.com/p",
+            "https://u:p/w@ex.com:8443/p/@alice/r?t=1#f": "https://ex.com:8443/p/@alice/r",
+            "https://ex.com/@alice/r?t=1#f": "https://ex.com/@alice/r",
+            "https://localhost:8080/@alice/r?t=1#f": "https://localhost:8080/@alice/r",
+            "https://ex.com:8443/users/bob@company.com?t=1#f": "https://ex.com:8443/users/bob@company.com",
+        }
+        for raw, expected in cases.items():
+            with self.subTest(url=raw):
+                self.assertEqual(s1._sanitize_error(raw), expected)
+
+    def test_close_isolates_db_pack_db_and_zstd_errors(self) -> None:
+        closed_calls = []
+
+        class FailingResource:
+            def __init__(self, name: str, err: BaseException | None = None) -> None:
+                self.name = name
+                self.err = err
+
+            def close(self) -> None:
+                closed_calls.append(self.name)
+                if self.err is not None:
+                    raise self.err
+
+        store = s1.EvidenceStore(self.root / "iso.sqlite3", self.root / "iso-cas")
+        real_db = store.db
+        real_pack = store.pack_db
+        store.db = FailingResource("db", RuntimeError("db close boom"))
+        store.pack_db = FailingResource("pack_db", RuntimeError("pack close boom"))
+        store._zstd = FailingResource("zstd")
+        try:
+            with self.assertRaisesRegex(RuntimeError, "db close boom"):
+                store.close()
+        finally:
+            store.db = real_db
+            store.pack_db = real_pack
+            store._zstd = None
+            store.close()
+        self.assertEqual(closed_calls, ["db", "pack_db", "zstd"])
+
 
 if __name__ == "__main__":
     unittest.main()
