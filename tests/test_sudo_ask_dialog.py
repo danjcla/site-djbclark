@@ -594,16 +594,39 @@ class HardeningTests(unittest.TestCase):
         bearer_w = "Bea" + "rer"
         pem_hdr = "-----BEG" + "IN RSA PRIVATE KEY-----"
         pem_ftr = "-----E" + "ND RSA PRIVATE KEY-----"
+        evil = "evil" + ".test"
+        at_sw = "s" + "/" + "w"
+        at_scw = "s.com" + "/" + "w"
+        slash_user = "alice" + "/" + sec
+        user_pw = "user" + ":" + sec
+        user_only = "us" + "er"
         cases = (
             ("https://[::1]:8080/@alice/repo", "https://[::1]:8080/@alice/repo"),
             ("https://intranet:8080/@alice/repo", "https://intranet:8080/@alice/repo"),
+            ("https://example.com/@alice/repo", "https://example.com/@alice/repo"),
+            ("https://example.com/?page=2&sort=asc", "https://example.com/?page=2&sort=asc"),
             ("@alice/repo", "@alice/repo"),
             ("#section-2", "#section-2"),
             ("https://example.com/doc#section-2", "https://example.com/doc#section-2"),
-            (f"https://user:{sec}@example.com/p", "https://[REDACTED]@example.com/p"),
-            (f"https://user:{sec}/@example.com", "https://[REDACTED]/@example.com"),
+            (f"https://{user_pw}@example.com/p", "https://[REDACTED]@example.com/p"),
+            (f"https://{user_pw}/@example.com", "https://[REDACTED]/@example.com"),
             ("https://user:/@example.com", "https://[REDACTED]/@example.com"),
             (f"https://user:p/{sec}@example.com", "https://[REDACTED]@example.com"),
+            (f"https://{user_pw}@{at_sw}@{evil}/p", f"https://[REDACTED]@{evil}/p"),
+            (f"https://{user_only}@{at_sw}@{evil}/p", f"https://[REDACTED]@{evil}/p"),
+            (f"https://{user_pw}@{at_scw}@{evil}/p", f"https://[REDACTED]@{evil}/p"),
+            (f"https://{user_only}@{at_scw}@{evil}/p", f"https://[REDACTED]@{evil}/p"),
+            (f"https://{user_pw}@{at_sw}@{evil}/@alice/repo", f"https://[REDACTED]@{evil}/@alice/repo"),
+            (f"https://{user_pw}@{at_sw}%40{evil}/p", f"https://[REDACTED]@{evil}/p"),
+            (f"https://{user_pw}@{at_sw}%2540{evil}/p", "https://[REDACTED]/[REDACTED]"),
+            (f"https://{user_pw}@{at_sw}@t%40{evil}/p", f"https://[REDACTED]@{evil}/p"),
+            (f"https://{slash_user}@{evil}", f"https://[REDACTED]@{evil}"),
+            (f"https://{slash_user}@{evil}/p", f"https://[REDACTED]@{evil}/p"),
+            (f"https://{'alice'}:{'1234'}/{sec}@{evil}/p", f"https://[REDACTED]@{evil}/p"),
+            (f"https://{slash_user}%40{evil}/p", f"https://[REDACTED]@{evil}/p"),
+            (f"https://{slash_user}%2540{evil}/p", "https://[REDACTED]/[REDACTED]"),
+            (f"https://{user_pw}@example.com/@alice/repo", "https://[REDACTED]@example.com/@alice/repo"),
+            (f"https://{user_pw}@example.com/org/@alice/repo", "https://[REDACTED]@example.com/org/@alice/repo"),
             ("https://user:12.34/@alice/repo", "https://[REDACTED]/@alice/repo"),
             ("https://user:08080/@alice/repo", "https://[REDACTED]/@alice/repo"),
             ("https://user:0/@alice/repo", "https://[REDACTED]/@alice/repo"),
@@ -612,7 +635,7 @@ class HardeningTests(unittest.TestCase):
             ("https://[::1]:12.34/@alice/repo", "https://[REDACTED]/@alice/repo"),
             ("https://[::1]:/@alice/repo", "https://[REDACTED]/@alice/repo"),
             (
-                f"go_https://user:{sec}@example.com/?{tok_k}={sec}",
+                f"go_https://{user_pw}@example.com/?{tok_k}={sec}",
                 "go_https://[REDACTED]@example.com/?token=[REDACTED]",
             ),
             (
@@ -624,11 +647,15 @@ class HardeningTests(unittest.TestCase):
                 "https://outer.example/?next=[REDACTED]",
             ),
             (
-                f"https://outer.example/?next=https://user:{sec}@inner.example/",
+                f"https://outer.example/?next=https://{user_pw}@inner.example/",
                 "https://outer.example/?next=https://[REDACTED]@inner.example/",
             ),
             (
-                f"https://outer.example/?a=1,https://user:{sec}@inner.example/?{tok_k}={sec}",
+                f"https://outer.example/r/https://{user_pw}@inner.example/p",
+                "https://[REDACTED]@inner.example/p",
+            ),
+            (
+                f"https://outer.example/?a=1,https://{user_pw}@inner.example/?{tok_k}={sec}",
                 "https://outer.example/?a=1,https://[REDACTED]@inner.example/?token=[REDACTED]",
             ),
             (
@@ -665,8 +692,12 @@ class HardeningTests(unittest.TestCase):
                 self.assertEqual(ctx.sanitize(got, max_len=400), got)
                 if raw not in ("https://user:/@example.com",) and sec in raw:
                     self.assertNotIn(sec, got)
+                if at_sw in raw:
+                    self.assertNotIn(at_sw, got)
+                if at_scw in raw:
+                    self.assertNotIn(at_scw, got)
 
-        cut_inp = "prefix " + f"https://user:{sec}@example.com/" + ("a" * 70_000)
+        cut_inp = "prefix " + f"https://{user_pw}@example.com/" + ("a" * 70_000)
         self.assertEqual(ctx.sanitize(cut_inp, max_len=400), "prefix")
 
     def test_sanitizer_benchmarks_linear_time(self) -> None:
@@ -910,6 +941,49 @@ class HardeningTests(unittest.TestCase):
             self.assertIsNone(ctx._open_dir_nofollow("/var/sub"))
         self.assertIn(11, closed)
         self.assertIn(10, closed)
+
+        # Group/world-writable without sticky bit rejected on both private_fd and target_fd; sticky 0o1777 allowed.
+        for bad_fd, bad_mode, expect_closed in (
+            (11, 0o775, (10, 11)),
+            (11, 0o777, (10, 11)),
+            (12, 0o775, (10, 11, 12)),
+            (12, 0o757, (10, 11, 12)),
+        ):
+            with self.subTest(bad_fd=bad_fd, bad_mode=oct(bad_mode)):
+                closed.clear()
+
+                def fake_fstat_mode(fd: int, _bad_fd: int = bad_fd, _bad_mode: int = bad_mode) -> os.stat_result:
+                    mode = _bad_mode if fd == _bad_fd else 0o755
+                    return os.stat_result((stat.S_IFDIR | mode, 1, 1, 1, 0, 0, 0, 0, 0, 0))
+
+                with mock.patch.object(sys, "platform", "darwin"), \
+                        mock.patch.object(ctx.os, "open", side_effect=fake_open_ok), \
+                        mock.patch.object(ctx.os, "close", side_effect=fake_close), \
+                        mock.patch.object(ctx.os, "fstat", side_effect=fake_fstat_mode), \
+                        mock.patch.object(ctx.os, "lstat", side_effect=fake_lstat), \
+                        mock.patch.object(ctx.os, "readlink", return_value="private/var"):
+                    self.assertIsNone(ctx._open_dir_nofollow("/var/sub"))
+                for fd in expect_closed:
+                    self.assertIn(fd, closed)
+
+        for sticky_fd in (11, 12):
+            with self.subTest(sticky_fd=sticky_fd):
+                closed.clear()
+
+                def fake_fstat_sticky(fd: int, _sticky_fd: int = sticky_fd) -> os.stat_result:
+                    mode = 0o1777 if fd == _sticky_fd else 0o755
+                    return os.stat_result((stat.S_IFDIR | mode, 1, 1, 1, 0, 0, 0, 0, 0, 0))
+
+                with mock.patch.object(sys, "platform", "darwin"), \
+                        mock.patch.object(ctx.os, "open", side_effect=fake_open_ok), \
+                        mock.patch.object(ctx.os, "close", side_effect=fake_close), \
+                        mock.patch.object(ctx.os, "fstat", side_effect=fake_fstat_sticky), \
+                        mock.patch.object(ctx.os, "lstat", side_effect=fake_lstat), \
+                        mock.patch.object(ctx.os, "readlink", return_value="private/var"):
+                    self.assertEqual(ctx._open_dir_nofollow("/var/sub"), 13)
+                self.assertIn(10, closed)
+                self.assertIn(11, closed)
+                self.assertIn(12, closed)
 
         # Non-zero uid symlink rejected.
         with mock.patch.object(sys, "platform", "darwin"), \

@@ -586,7 +586,39 @@ def _has_encoded_userinfo(text: str) -> bool:
     return "@" in dec or ":" in dec
 
 
-def _is_valid_host_port(authority: str, *, path_has_at: bool) -> bool:
+def _find_last_nonslash_at(path_part: str) -> int:
+    """Return index of the rightmost '@' in path_part not immediately preceded by '/', or -1."""
+    pos = len(path_part)
+    while pos > 0:
+        at = path_part.rfind("@", 0, pos)
+        if at == -1:
+            return -1
+        if at > 1 and path_part[at - 1] != "/":
+            return at
+        pos = at
+    return -1
+
+
+def _find_last_nonslash_pct40(path_part: str) -> int:
+    """Return index of the rightmost '%40' in path_part not immediately preceded by '/', or -1."""
+    p_low = path_part.lower()
+    pos = len(p_low)
+    while pos > 0:
+        at = p_low.rfind("%40", 0, pos)
+        if at == -1:
+            return -1
+        if at > 1 and path_part[at - 1] != "/":
+            return at
+        pos = at
+    return -1
+
+
+def _is_valid_host_port(
+    authority: str,
+    *,
+    path_has_at: bool,
+    path_has_nonslash_at: bool = False,
+) -> bool:
     """Return True iff authority is a clean host[:port] or [IPv6][:port] without userinfo."""
     if not authority or "@" in authority:
         return False
@@ -613,7 +645,7 @@ def _is_valid_host_port(authority: str, *, path_has_at: bool) -> bool:
             return not path_has_at
         return _is_valid_port(port)
     if ":" not in authority:
-        return not _has_encoded_userinfo(authority)
+        return not path_has_nonslash_at and not _has_encoded_userinfo(authority)
     if authority.count(":") > 1:
         return False
     host, port = authority.split(":", 1)
@@ -621,7 +653,7 @@ def _is_valid_host_port(authority: str, *, path_has_at: bool) -> bool:
         return False
     if port == "":
         return not path_has_at
-    return _is_valid_port(port)
+    return _is_valid_port(port) and not path_has_nonslash_at
 
 
 def _is_secret_param_name(raw_key: str) -> bool:
@@ -823,15 +855,42 @@ def _redact_urls(text: str, *, _depth: int = 0) -> str:
             query_part = None
             frag_part = None
 
-        path_has_at = "@" in path_part or (
-            "%" in path_part and "@" in _multi_unquote(path_part)
+        dec_path = _multi_unquote(path_part) if "%" in path_part else path_part
+        ns_at = _find_last_nonslash_at(path_part)
+        ns_pct40 = _find_last_nonslash_pct40(path_part) if "%" in path_part else -1
+        path_has_at = "@" in dec_path
+        path_has_nonslash_at = (
+            ns_at != -1
+            or ns_pct40 != -1
+            or (
+                "%" in path_part
+                and path_has_at
+                and _find_last_nonslash_at(dec_path) != -1
+            )
         )
         if "@" in authority:
-            at = authority.rfind("@")
-            new_authority = "[REDACTED]" + authority[at:]
-        elif not _is_valid_host_port(authority, path_has_at=path_has_at):
+            if path_has_nonslash_at:
+                new_authority = "[REDACTED]"
+                if ns_at != -1 and ns_at >= ns_pct40:
+                    path_part = path_part[ns_at:]
+                elif ns_pct40 != -1:
+                    path_part = "@" + path_part[ns_pct40 + 3 :]
+                else:
+                    path_part = "/[REDACTED]"
+            else:
+                at = authority.rfind("@")
+                new_authority = "[REDACTED]" + authority[at:]
+        elif not _is_valid_host_port(
+            authority,
+            path_has_at=path_has_at,
+            path_has_nonslash_at=path_has_nonslash_at,
+        ):
             new_authority = "[REDACTED]"
-            if "@" in path_part:
+            if ns_at != -1 and ns_at >= ns_pct40:
+                path_part = path_part[ns_at:]
+            elif ns_pct40 != -1:
+                path_part = "@" + path_part[ns_pct40 + 3 :]
+            elif "@" in path_part:
                 pat = path_part.rfind("@")
                 if pat > 1:
                     path_part = path_part[pat:]
@@ -840,6 +899,8 @@ def _redact_urls(text: str, *, _depth: int = 0) -> str:
                 pat40 = p_low.rfind("%40")
                 if pat40 > 1:
                     path_part = "@" + path_part[pat40 + 3 :]
+                elif path_has_nonslash_at:
+                    path_part = "/[REDACTED]"
         else:
             new_authority = authority
 
@@ -1022,6 +1083,14 @@ def format_ny_time(epoch: int) -> str:
             return "unknown time"
 
 
+def _check_root_dir_stat(st: os.stat_result) -> bool:
+    """Return True iff st is a root-owned directory not group/world-writable without sticky bit."""
+    mode = st.st_mode
+    if not (stat.S_ISDIR(mode) and st.st_uid == 0):
+        return False
+    return not ((mode & 0o022) != 0 and not (mode & stat.S_ISVTX))
+
+
 def _open_macos_root_symlink(root_fd: int, part: str, flags: int) -> int | None:
     """Allow macOS root-owned /var, /tmp, /etc -> private/<part> or /private/<part>."""
     try:
@@ -1041,12 +1110,10 @@ def _open_macos_root_symlink(root_fd: int, part: str, flags: int) -> int | None:
     target_fd: int | None = None
     try:
         private_fd = os.open("private", flags, dir_fd=root_fd)
-        pst = os.fstat(private_fd)
-        if not (stat.S_ISDIR(pst.st_mode) and pst.st_uid == 0):
+        if not _check_root_dir_stat(os.fstat(private_fd)):
             return None
         target_fd = os.open(part, flags, dir_fd=private_fd)
-        tst = os.fstat(target_fd)
-        if not (stat.S_ISDIR(tst.st_mode) and tst.st_uid == 0):
+        if not _check_root_dir_stat(os.fstat(target_fd)):
             return None
         ret = target_fd
         target_fd = None
