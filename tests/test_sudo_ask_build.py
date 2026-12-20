@@ -342,6 +342,7 @@ class TestBoundedDirFdAndSymlinkGuards:
             link_target: str,
             private_st: SimpleNamespace,
             var_st: SimpleNamespace,
+            root_part: str = "var",
             idx1_eloop: bool = False,
         ) -> tuple[int | None, list[int]]:
             monkeypatch.setattr(build.sys, "platform", platform_name)
@@ -359,15 +360,19 @@ class TestBoundedDirFdAndSymlinkGuards:
                 if path == "/":
                     fd = 100
                     fd_stats[fd] = root_st
-                elif dir_fd == 100 and path == "var":
+                elif dir_fd == 100 and path == root_part:
+                    assert flags & os.O_NOFOLLOW
                     raise OSError(errno.ELOOP, "loop")
                 elif dir_fd == 100 and path == "private":
+                    assert flags & os.O_NOFOLLOW
                     fd = 101
                     fd_stats[fd] = private_st
-                elif dir_fd == 101 and path == "var":
+                elif dir_fd == 101 and path == root_part:
+                    assert flags & os.O_NOFOLLOW
                     fd = 102
                     fd_stats[fd] = var_st
                 elif dir_fd == 102 and path == "folders":
+                    assert flags & os.O_NOFOLLOW
                     if idx1_eloop:
                         raise OSError(errno.ELOOP, "loop")
                     fd = 103
@@ -389,12 +394,12 @@ class TestBoundedDirFdAndSymlinkGuards:
                 return real_fstat(fd)
 
             def fake_lstat(path: str, dir_fd: int | None = None) -> SimpleNamespace:
-                if dir_fd == 100 and path == "var":
+                if dir_fd == 100 and path == root_part:
                     return link_st
                 return real_lstat(path, dir_fd=dir_fd)
 
             def fake_readlink(path: str, dir_fd: int | None = None) -> str:
-                if dir_fd == 100 and path == "var":
+                if dir_fd == 100 and path == root_part:
                     return link_target
                 return real_readlink(path, dir_fd=dir_fd)
 
@@ -405,7 +410,7 @@ class TestBoundedDirFdAndSymlinkGuards:
             monkeypatch.setattr(build.os, "readlink", fake_readlink)
 
             try:
-                res_fd = build._open_dir_nofollow(Path("/var/folders"))
+                res_fd = build._open_dir_nofollow(Path("/" + root_part + "/folders"))
             except ValueError:
                 leaked = [fd for fd in opened if fd not in closed]
                 return None, leaked
@@ -418,17 +423,20 @@ class TestBoundedDirFdAndSymlinkGuards:
         sticky_dir = _fake_stat(stat.S_IFDIR | 0o1777, 0)
         ok_lnk = _fake_stat(stat.S_IFLNK | 0o755, 0)
 
-        # Allowed on darwin when root, link, and target dirs are trusted (incl. sticky 0o1777)
-        fd, leaked = run_case(
-            platform_name="darwin",
-            root_st=ok_dir,
-            link_st=ok_lnk,
-            link_target="private/var",
-            private_st=ok_dir,
-            var_st=sticky_dir,
-        )
-        assert fd == 103
-        assert leaked == []
+        # Allowed on darwin for allowlisted var/tmp/etc -> (/)private/{part} (incl. sticky 0o1777)
+        for allowed_part in ("var", "tmp", "etc"):
+            for allowed_target in ("private/" + allowed_part, "/private/" + allowed_part):
+                fd, leaked = run_case(
+                    platform_name="darwin",
+                    root_st=ok_dir,
+                    link_st=ok_lnk,
+                    link_target=allowed_target,
+                    private_st=ok_dir,
+                    var_st=sticky_dir,
+                    root_part=allowed_part,
+                )
+                assert fd == 103
+                assert leaked == []
 
         # Rejected on non-darwin
         fd, leaked = run_case(
@@ -495,8 +503,18 @@ class TestBoundedDirFdAndSymlinkGuards:
             )
             assert fd2 is None and leaked2 == []
 
-        # Rejected for bad link target or idx > 0 ELOOP
-        for bad_link_target in ("../etc", "var", "/var", "private/\x00var"):
+        # Rejected for non-allowlisted root names or link targets, or idx > 0 ELOOP
+        for bad_link_target in (
+            "../etc",
+            "var",
+            "/var",
+            "private/\x00var",
+            "private/etc",
+            "/private/tmp",
+            "private/var/",
+            "./private/var",
+            "other/var",
+        ):
             fd, leaked = run_case(
                 platform_name="darwin",
                 root_st=ok_dir,
@@ -506,6 +524,17 @@ class TestBoundedDirFdAndSymlinkGuards:
                 var_st=ok_dir,
             )
             assert fd is None and leaked == []
+
+        fd, leaked = run_case(
+            platform_name="darwin",
+            root_st=ok_dir,
+            link_st=ok_lnk,
+            link_target="private/foo",
+            private_st=ok_dir,
+            var_st=ok_dir,
+            root_part="foo",
+        )
+        assert fd is None and leaked == []
 
         fd, leaked = run_case(
             platform_name="darwin",
@@ -939,6 +968,87 @@ class TestSanitizerAndBenchmarks:
         for redacted in (out, out_pct, out_dbl, out_m, out_f, out_bq, out_pd, out_pq, out_n):
             assert build._sanitize_text(redacted) == redacted
 
+    def test_urls_slash_authority_prefixed_scheme_and_pct2(self) -> None:
+        def _cat(*parts: str) -> str:
+            return "".join(parts)
+
+        u = "EX" + "ID1"
+        p = _synth_val("sp")
+        s = _synth_val("sl")
+        p_key = "pass" + "word"
+        f_key = "id_" + "tok" + "en"
+
+        cases = [
+            # Non-slash '@' after '/' (including after an earlier '@' in authority)
+            (_cat("https://", "@", "/", s, "@", _EX_COM), (s,)),
+            (_cat("https://", "@", "/", s, ".com", "@", _EX_COM), (s, s + ".com")),
+            (_cat("https://", u, "@", "/", s, "@", _EX_ORG), (u, s)),
+            (_cat("https://", u, "@", _EX_COM, "/", s, "@", _EX_ORG), (u, s)),
+            (_cat("https://", u, ":", p, "@", _EX_COM, "/", s, "@", _EX_ORG), (u, p, s)),
+            (_cat("https://", u, ":", p, "/", s, "@", _EX_INV), (u, p, s)),
+            # Slash-only / empty-user / double-slash passwords (raw and pct-encoded)
+            (_cat("https://", u, ":", "/", "@", _EX_COM), (u,)),
+            (_cat("https://", u, ":", "//", "@", _EX_COM), (u,)),
+            (_cat("https://", ":", "/", "@", _EX_COM), ()),
+            (_cat("https://", ":", p, "/", "@", _EX_COM), (p,)),
+            (_cat("https://", u, ":", "%2f", "@", _EX_COM), (u,)),
+            (_cat("https://", u, ":", "%2f%2f", "@", _EX_COM), (u,)),
+            (_cat("https://", u, "%3A", "/", "%40", _EX_COM), (u,)),
+            # Prefixed scheme (e.g. go_https://...)
+            (_cat("go_https://", u, ":", p, "@", _EX_COM, "/x"), (u, p)),
+            (_cat("go_http://", s, "@", _EX_ORG, "/x"), (s,)),
+            (
+                _cat("https://", _EX_COM, "/cb?next=go_https://", u, ":", p, "@", _EX_ORG, "/x"),
+                (u, p),
+            ),
+            # Double-percent-encoded nested URLs and bare fragments
+            (
+                _cat(
+                    "https://",
+                    _EX_COM,
+                    "/cb?next=https%253A%252F%252F",
+                    _EX_ORG,
+                    "%252Fx%253F",
+                    p_key,
+                    "%253D",
+                    p,
+                    "%2526page%253D1",
+                ),
+                (p,),
+            ),
+            (_cat("%2523", f_key, "%253D", s, ".hdr.sig"), (s,)),
+            (_cat("%2523", "%2574oken", "%253D", s, "%2526sort%253Dasc"), (s,)),
+            (_cat("https://", _EX_COM, "/cb%253Fapi%255Fkey%253D", s, "%2526lang%253Den"), (s,)),
+        ]
+        for raw, secrets_to_hide in cases:
+            out = build._sanitize_text(raw)
+            for secret in secrets_to_hide:
+                assert secret not in out, f"leaked {secret!r} from {raw!r} -> {out!r}"
+            assert "[REDACTED]" in out, f"missing redaction marker for {raw!r} -> {out!r}"
+            assert build._sanitize_text(out) == out
+
+        # Verify trailing non-sensitive pct2 params are preserved
+        q_out = build._sanitize_text(
+            _cat(
+                "https://",
+                _EX_COM,
+                "/cb?next=https%253A%252F%252F",
+                _EX_ORG,
+                "%252Fx%253F",
+                p_key,
+                "%253D",
+                p,
+                "%2526page%253D1",
+            )
+        )
+        assert "%2526page%253D1" in q_out
+
+        # Nested URL with empty-user slash pw inside a URL that has a trailing slash-@
+        nested_empty = _cat("https://", u, ":", p, "@", _EX_COM, "/a/https://:", s, "/@", _EX_ORG)
+        out_ne = build._sanitize_text(nested_empty)
+        assert u not in out_ne and p not in out_ne and s not in out_ne
+        assert build._sanitize_text(out_ne) == out_ne
+
     def test_auth_headers_single_two_quoted_digest_and_custom(self) -> None:
         v1 = _synth_val("1")
         v2 = _synth_val("2")
@@ -1026,6 +1136,14 @@ class TestSanitizerAndBenchmarks:
             "https://" + _EX_COM + "/search?q=swift&page=2&lang=en",
             "https://" + _EX_COM + "/api;v=1/items",
             "https://" + _EX_COM + "/@djbclark",
+            "https://[::1]:8080/@alice/repo",
+            "http://intranet:8080/@alice/repo",
+            "[::1]:8080/@alice/repo",
+            "intranet:8080/@alice/repo",
+            "@alice/repo",
+            "Unauthor" + "ized: bad",
+            "#section-2",
+            "?page=2&sort=asc",
             "ssh://git@" + _EX_COM + "/org/repo.git",
             "git@" + _EX_COM + ":org/repo.git",
             "mailto:dev@" + _EX_COM,
@@ -1049,7 +1167,15 @@ class TestSanitizerAndBenchmarks:
             "\x1b/" + "def" * 16666,
             "%3f" * 16666,
             "https://a@" * 5000,
+            "%253f" * 10000,
+            "%25" * 16666,
+            "https://[::1]:8080/@a/" * 2270,
+            "https://a://" * 4166,
+            "a" * 50000 + "://",
+            "https://a/" * 5000,
+            "go_https://" * 4545,
         ]
+        assert len(vectors) == 18
         for vec in vectors:
             t0 = time.perf_counter()
             build._sanitize_text(vec)
