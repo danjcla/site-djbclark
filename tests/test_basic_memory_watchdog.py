@@ -234,6 +234,51 @@ class LoadStateTests(unittest.TestCase):
                 self.assertEqual(normalized, watchdog._default_state())
                 self.assertNotIn("last_restart_at", normalized)
 
+    def test_safe_timestamp_rejects_overflowing_integers(self) -> None:
+        self.assertIsNone(watchdog._safe_timestamp(10**400))
+        self.assertIsNone(watchdog._safe_timestamp(-(10**400)))
+
+    def test_load_state_drops_overflowing_integer_timestamps(self) -> None:
+        for last_escalation, last_restart_at in (
+            (10**400, 10**400),
+            (-(10**400), -(10**400)),
+        ):
+            with (
+                self.subTest(
+                    last_escalation=last_escalation > 0,
+                    last_restart_at=last_restart_at > 0,
+                ),
+                tempfile.TemporaryDirectory() as d,
+            ):
+                path = Path(d) / "state.json"
+                path.write_text(
+                    json.dumps(
+                        {
+                            "status": "down",
+                            "last_escalation": last_escalation,
+                            "last_restart_at": last_restart_at,
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                with (
+                    mock.patch.object(watchdog, "STATE_FILE", str(path)),
+                    mock.patch.object(watchdog, "log") as log,
+                ):
+                    state = watchdog.load_state()
+                self.assertEqual(
+                    state,
+                    {
+                        "status": "down",
+                        "consecutive_failures": 0,
+                        "consecutive_slow": 0,
+                        "last_escalation": 0,
+                        "attempts_since_healthy": 0,
+                    },
+                )
+                self.assertNotIn("last_restart_at", state)
+                log.assert_not_called()
+
 
 class SaveStateTests(unittest.TestCase):
     def test_atomic_write_creates_parent_dirs_and_leaves_no_tmp(self) -> None:
@@ -539,6 +584,59 @@ class MainHardeningTests(unittest.TestCase):
         notify.assert_called_once()
         save_state.assert_called_once_with(state)
         self.assertEqual(state["last_escalation"], now)
+
+    def test_overflowing_int_last_restart_at_does_not_block_restart(self) -> None:
+        for bad in (10**400, -(10**400)):
+            with self.subTest(positive=bad > 0):
+                state = {
+                    "status": "down",
+                    "consecutive_failures": 1,
+                    "attempts_since_healthy": 1,
+                    "last_restart_at": bad,
+                }
+                with (
+                    mock.patch.object(watchdog, "load_state", return_value=state),
+                    mock.patch.object(watchdog, "health_check", return_value="down"),
+                    mock.patch.object(watchdog.time, "time", return_value=200),
+                    mock.patch.object(watchdog, "restart_service") as restart,
+                    mock.patch.object(watchdog, "save_state") as save_state,
+                    mock.patch.object(watchdog, "notify"),
+                    mock.patch.object(watchdog, "log"),
+                ):
+                    watchdog.main()
+
+                restart.assert_called_once()
+                save_state.assert_called_once_with(state)
+                self.assertEqual(state["attempts_since_healthy"], 2)
+                self.assertEqual(state["last_restart_at"], 200)
+
+    def test_overflowing_int_last_escalation_defaults_to_zero_and_renotifies(
+        self,
+    ) -> None:
+        now = watchdog.ESCALATION_COOLDOWN_S + 100
+        for bad in (10**400, -(10**400)):
+            with self.subTest(positive=bad > 0):
+                state = {
+                    "status": "escalated",
+                    "consecutive_failures": 4,
+                    "attempts_since_healthy": watchdog.MAX_RESTART_ATTEMPTS,
+                    "last_escalation": bad,
+                }
+                with (
+                    mock.patch.object(watchdog, "load_state", return_value=state),
+                    mock.patch.object(watchdog, "health_check", return_value="down"),
+                    mock.patch.object(watchdog.time, "time", return_value=now),
+                    mock.patch.object(watchdog, "restart_service") as restart,
+                    mock.patch.object(watchdog, "save_state") as save_state,
+                    mock.patch.object(watchdog, "notify") as notify,
+                    mock.patch.object(watchdog, "log"),
+                ):
+                    watchdog.main()
+
+                restart.assert_not_called()
+                notify.assert_called_once()
+                save_state.assert_called_once_with(state)
+                self.assertEqual(state["last_escalation"], now)
 
 
 if __name__ == "__main__":

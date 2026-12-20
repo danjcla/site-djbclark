@@ -105,7 +105,10 @@ def _safe_count(value: object) -> int:
 def _safe_timestamp(value: object) -> int | float | None:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    if not math.isfinite(value):
+    try:
+        if not math.isfinite(value):
+            return None
+    except OverflowError:
         return None
     return value
 
@@ -134,7 +137,7 @@ def load_state() -> dict:
             data = json.load(f)
     except FileNotFoundError:
         return _default_state()
-    except (OSError, ValueError, RecursionError) as e:
+    except (OSError, ValueError, OverflowError, RecursionError) as e:
         log(f"state load failed, using default: {e!r}")
         return _default_state()
     if not isinstance(data, dict):
@@ -300,13 +303,8 @@ def main():
             save_state(state)
             return
 
-    last_restart_at = state.get("last_restart_at")
-    if (
-        status == "down"
-        and not isinstance(last_restart_at, bool)
-        and isinstance(last_restart_at, (int, float))
-        and math.isfinite(last_restart_at)
-    ):
+    last_restart_at = _safe_timestamp(state.get("last_restart_at"))
+    if status == "down" and last_restart_at is not None:
         elapsed = now - last_restart_at
         if 0 <= elapsed < STARTUP_GRACE_S:
             log(
