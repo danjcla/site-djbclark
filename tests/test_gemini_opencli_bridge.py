@@ -865,6 +865,80 @@ class HardeningSubprocessAndValidationTests(unittest.TestCase):
             self.assertNotIn("NaN", printed)
             self.assertFalse(json.loads(printed)["ok"])
 
+    def test_run_opencli_rejects_invalid_args_and_nul_bytes(self) -> None:
+        with mock.patch.object(bridge, "resolve_opencli_bin", return_value="/usr/bin/opencli"):
+            with mock.patch("subprocess.run", return_value=cp(stdout="{}")) as run_mock:
+                for bad_args in (
+                    ["gemini", "ask", "hello\x00world"],
+                    [],
+                    "gemini status",
+                    [123],
+                    [b"gemini"],
+                ):
+                    with self.assertRaises(bridge.BridgeError) as ctx:
+                        bridge.run_opencli(bad_args, timeout=5)  # type: ignore[arg-type]
+                    self.assertEqual(ctx.exception.error_type, bridge.ErrorType.UI_MISMATCH)
+                    self.assertNotIn("hello", ctx.exception.message)
+                    self.assertNotIn("world", ctx.exception.message)
+                run_mock.assert_not_called()
+
+                bridge.run_opencli(("gemini", "status"), timeout=5)  # type: ignore[arg-type]
+                run_mock.assert_called_once()
+                self.assertEqual(run_mock.call_args.args[0], ["/usr/bin/opencli", "gemini", "status"])
+
+    def test_run_opencli_catches_subprocess_value_error(self) -> None:
+        with mock.patch.object(bridge, "resolve_opencli_bin", return_value="/usr/bin/opencli"):
+            with mock.patch(
+                "subprocess.run",
+                side_effect=ValueError("embedded null byte\x00\nline"),
+            ):
+                with self.assertRaises(bridge.BridgeError) as ctx:
+                    bridge.run_opencli(["gemini", "status"], timeout=5)
+        self.assertEqual(ctx.exception.error_type, bridge.ErrorType.UI_MISMATCH)
+        self.assertIn("failed to invoke opencli", ctx.exception.message)
+        self.assertFalse(bridge._has_ctrl(ctx.exception.message))
+        self.assertNotIn("\n", ctx.exception.message)
+
+    def test_do_ask_rejects_nul_and_non_string_prompt(self) -> None:
+        runner = SequenceRunner([])
+        for bad_prompt in ("hello\x00world", None):
+            with self.assertRaises(bridge.BridgeError) as ctx:
+                bridge.do_ask(
+                    "hermes-gemini",
+                    bad_prompt,  # type: ignore[arg-type]
+                    ask_timeout=10,
+                    read_timeout=10,
+                    runner=runner,
+                )
+            self.assertEqual(ctx.exception.error_type, bridge.ErrorType.UI_MISMATCH)
+            self.assertNotIn("hello", ctx.exception.message)
+            self.assertNotIn("world", ctx.exception.message)
+        self.assertEqual(runner.calls, [])
+
+    def test_main_rejects_nul_prompt_with_structured_json_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "GEMINI_BRIDGE_STATE_DIR": tmp,
+                    "OPENCLI_PROFILE_LEASE_STATE_DIR": tmp,
+                },
+                clear=False,
+            ):
+                with mock.patch("subprocess.run") as run_mock:
+                    with mock.patch("builtins.print") as print_mock:
+                        rc = bridge.main(["ask", "hello\x00world"])
+            run_mock.assert_not_called()
+            self.assertEqual(rc, bridge.EXIT_CODES[bridge.ErrorType.UI_MISMATCH])
+            printed = print_mock.call_args.args[0]
+            payload = json.loads(printed)
+            self.assertFalse(payload["ok"])
+            self.assertEqual(payload["command"], "ask")
+            self.assertEqual(payload["error_type"], bridge.ErrorType.UI_MISMATCH)
+            self.assertIn("NUL", payload["error_message"])
+            self.assertNotIn("hello", printed)
+            self.assertNotIn("world", printed)
+
 
 if __name__ == "__main__":
     unittest.main()

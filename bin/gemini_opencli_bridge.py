@@ -173,6 +173,12 @@ def _validate_owner(owner: object) -> str:
     return owner
 
 
+def _validate_prompt(prompt: object) -> str:
+    if not isinstance(prompt, str) or "\x00" in prompt:
+        raise BridgeError(ErrorType.UI_MISMATCH, "prompt must be a string without NUL bytes")
+    return prompt
+
+
 def _unique_json_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     obj: dict[str, Any] = {}
     for key, value in pairs:
@@ -387,6 +393,14 @@ def resolve_opencli_bin() -> str:
 def run_opencli(args: list[str], *, timeout: float) -> subprocess.CompletedProcess:
     """Invoke opencli as an argv list -- never shell=True, never string-joined."""
     timeout = _validate_timeout(timeout)
+    if not isinstance(args, (list, tuple)) or not args:
+        raise BridgeError(ErrorType.UI_MISMATCH, "opencli args must be a non-empty list or tuple")
+    for idx, arg in enumerate(args):
+        if not isinstance(arg, str) or "\x00" in arg:
+            raise BridgeError(
+                ErrorType.UI_MISMATCH,
+                f"opencli arg[{idx}] must be a string without NUL bytes",
+            )
     opencli_bin = resolve_opencli_bin()
     cmd = [opencli_bin, *args]
     env = os.environ.copy()
@@ -416,6 +430,10 @@ def run_opencli(args: list[str], *, timeout: float) -> subprocess.CompletedProce
     except OSError as exc:
         raise BridgeError(
             ErrorType.DAEMON_UNAVAILABLE, f"failed to invoke opencli: {_sanitize_line(exc)}"
+        ) from exc
+    except ValueError as exc:
+        raise BridgeError(
+            ErrorType.UI_MISMATCH, f"failed to invoke opencli: {_sanitize_line(exc)}"
         ) from exc
 
 
@@ -593,6 +611,7 @@ def do_ask(
         raise ValueError(
             f"ask_timeout + ASK_SUBPROCESS_MARGIN must be <= {_MAX_TIMEOUT_S}"
         )
+    prompt = _validate_prompt(prompt)
     # Response-ownership check (site-djbclark#105): fingerprint the
     # conversation before and after the ask, and only accept the reply if a
     # genuinely new assistant turn appeared -- otherwise a stale/prior
@@ -894,6 +913,8 @@ def main(argv: list[str]) -> int:
             return 2
         start = time.monotonic()
         try:
+            if args.command == "ask":
+                args.prompt = _validate_prompt(args.prompt)
             with ProfileLease(
                 args.profile,
                 args.owner,
