@@ -75,6 +75,7 @@ _O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 _O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
 _O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
 _MAX_FACTS_BYTES = 32 * 1024 * 1024
+_MAX_TIMEOUT_S = 86400.0
 _CTRL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 
 
@@ -286,6 +287,13 @@ def _finite_positive_number(value: object) -> float | None:
     except (OverflowError, ValueError):
         return None
     if not math.isfinite(num) or num <= 0:
+        return None
+    return num
+
+
+def _validate_timeout(value: object) -> float | None:
+    num = _finite_positive_number(value)
+    if num is None or num > _MAX_TIMEOUT_S:
         return None
     return num
 
@@ -520,7 +528,7 @@ def just_recipes() -> set[str]:
             )
         except (OSError, subprocess.SubprocessError):
             continue
-        if proc.returncode != 0:
+        if type(proc.returncode) is not int or proc.returncode != 0:
             continue
         out = proc.stdout or ""
         for line in out.splitlines()[1:]:
@@ -639,9 +647,11 @@ def entail(claim: str, passage: str, *, model: str,
            timeout: float) -> dict[str, Any]:
     if not isinstance(claim, str) or not isinstance(passage, str):
         return {"entailed": None, "why": "invalid entailment input"}
+    if "\x00" in claim or "\x00" in passage:
+        return {"entailed": None, "why": "invalid claim or passage"}
     if not _valid_model(model):
         return {"entailed": None, "why": "invalid model name"}
-    valid_timeout = _finite_positive_number(timeout)
+    valid_timeout = _validate_timeout(timeout)
     if valid_timeout is None:
         return {"entailed": None, "why": "invalid timeout"}
     prompt = ENTAIL_PROMPT % (claim, passage[:6000])
@@ -655,9 +665,9 @@ def entail(claim: str, passage: str, *, model: str,
             timeout=valid_timeout,
             check=False,
         )
-    except (OSError, subprocess.SubprocessError):
+    except (OSError, subprocess.SubprocessError, ValueError, OverflowError):
         return {"entailed": None, "why": "model call failed"}
-    if out.returncode != 0:
+    if type(out.returncode) is not int or out.returncode != 0:
         return {"entailed": None, "why": "model call failed"}
     text = out.stdout or ""
     start, end = text.find("{"), text.rfind("}")
@@ -791,8 +801,8 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.limit is not None and args.limit <= 0:
             return _error("--limit must be a positive integer")
-        if _finite_positive_number(args.timeout) is None:
-            return _error("--timeout must be a positive integer")
+        if _validate_timeout(args.timeout) is None:
+            return _error(f"--timeout must be an integer between 1 and {int(_MAX_TIMEOUT_S)}")
         if not _valid_model(args.model):
             return _error("--model must be a non-empty name without leading '-' or whitespace")
 

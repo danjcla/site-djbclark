@@ -171,6 +171,30 @@ class HelperTests(unittest.TestCase):
             with self.subTest(num=repr(bad)[:20]):
                 self.assertIsNone(vf._finite_positive_number(bad))
 
+        self.assertEqual(vf._validate_timeout(1), 1.0)
+        self.assertEqual(vf._validate_timeout(0.5), 0.5)
+        self.assertEqual(vf._validate_timeout(86400), 86400.0)
+        self.assertEqual(vf._validate_timeout(vf._MAX_TIMEOUT_S), 86400.0)
+        for bad_timeout in (
+            True,
+            False,
+            "1",
+            None,
+            0,
+            -1,
+            float("nan"),
+            float("inf"),
+            float("-inf"),
+            86400.01,
+            86401,
+            100000,
+            10**10,
+            1e20,
+            10**400,
+        ):
+            with self.subTest(timeout=repr(bad_timeout)[:20]):
+                self.assertIsNone(vf._validate_timeout(bad_timeout))
+
 
 class GroundingAndEvidenceTests(unittest.TestCase):
     def test_literals_handles_non_str(self) -> None:
@@ -261,6 +285,11 @@ class ProbeAndSubprocessTests(unittest.TestCase):
                     self.assertFalse(kwargs["check"])
                 with mock.patch.object(vf.subprocess, "run", return_value=fail_proc):
                     self.assertEqual(vf.just_recipes(), set())
+                bool_proc = SimpleNamespace(
+                    returncode=False, stdout="Available recipes:\n    bogus\n"
+                )
+                with mock.patch.object(vf.subprocess, "run", return_value=bool_proc):
+                    self.assertEqual(vf.just_recipes(), set())
 
     def test_just_recipes_ignores_exists_oserror(self) -> None:
         with mock.patch.object(vf, "JUST_REPOS", (Path("/unreadable"),)), \
@@ -332,24 +361,52 @@ class ProbeAndSubprocessTests(unittest.TestCase):
             for bad_model in ("", "-pwn", "two words", "bad\nmodel", "bad\x00model"):
                 out = vf.entail("claim", "passage", model=bad_model, timeout=10)
                 self.assertIsNone(out["entailed"])
-            for bad_timeout in (0, -5, True, False, float("nan"), float("inf"), float("-inf")):
+            for bad_timeout in (
+                0,
+                -5,
+                True,
+                False,
+                float("nan"),
+                float("inf"),
+                float("-inf"),
+                86400.01,
+                86401,
+                10**10,
+                1e20,
+            ):
                 out = vf.entail("claim", "passage", model="m", timeout=bad_timeout)
-                self.assertIsNone(out["entailed"])
+                self.assertEqual(out, {"entailed": None, "why": "invalid timeout"})
+            for bad_claim, bad_passage in (
+                ("claim\x00bad", "passage"),
+                ("claim", "p\x00q"),
+                ("claim", ("a" * 6001) + "\x00"),
+            ):
+                with self.subTest(claim=bad_claim, passage_len=len(bad_passage)):
+                    out = vf.entail(bad_claim, bad_passage, model="m", timeout=10)
+                    self.assertEqual(out, {"entailed": None, "why": "invalid claim or passage"})
             self.assertIsNone(vf.entail(123, "p", model="m", timeout=10)["entailed"])  # type: ignore[arg-type]
             self.assertIsNone(vf.entail("c", 123, model="m", timeout=10)["entailed"])  # type: ignore[arg-type]
             run_mock.assert_not_called()
 
-        # Non-zero returncode rejected even if stdout has valid JSON.
-        fail_proc = SimpleNamespace(
-            returncode=1, stdout='{"entailed": true, "why": "should ignore"}'
-        )
-        with mock.patch.object(vf.subprocess, "run", return_value=fail_proc) as run_mock:
-            out = vf.entail("c", "p", model="m", timeout=10)
-            self.assertEqual(out, {"entailed": None, "why": "model call failed"})
-            kwargs = run_mock.call_args.kwargs
-            self.assertIs(kwargs["stdin"], subprocess.DEVNULL)
-            self.assertEqual(kwargs["encoding"], "utf-8")
-            self.assertEqual(kwargs["errors"], "replace")
+        for exc in (OverflowError("timestamp too large"), ValueError("embedded null byte")):
+            with self.subTest(exc=type(exc).__name__), \
+                    mock.patch.object(vf.subprocess, "run", side_effect=exc):
+                out = vf.entail("c", "p", model="m", timeout=10)
+                self.assertEqual(out, {"entailed": None, "why": "model call failed"})
+
+        # Non-zero or bool returncode rejected even if stdout has valid JSON.
+        for bad_rc in (1, False):
+            fail_proc = SimpleNamespace(
+                returncode=bad_rc, stdout='{"entailed": true, "why": "should ignore"}'
+            )
+            with self.subTest(returncode=bad_rc), \
+                    mock.patch.object(vf.subprocess, "run", return_value=fail_proc) as run_mock:
+                out = vf.entail("c", "p", model="m", timeout=10)
+                self.assertEqual(out, {"entailed": None, "why": "model call failed"})
+                kwargs = run_mock.call_args.kwargs
+                self.assertIs(kwargs["stdin"], subprocess.DEVNULL)
+                self.assertEqual(kwargs["encoding"], "utf-8")
+                self.assertEqual(kwargs["errors"], "replace")
 
         bad_replies = [
             "no json here",
@@ -515,6 +572,9 @@ class FileAndMainTests(unittest.TestCase):
                 ["--limit", "-1"],
                 ["--timeout", "0"],
                 ["--timeout", "-3"],
+                ["--timeout", "86401"],
+                ["--timeout", "100000"],
+                ["--timeout", str(10**10)],
                 ["--model=-bad"],
                 ["--model", "bad model"],
                 ["--out", ""],
@@ -526,6 +586,9 @@ class FileAndMainTests(unittest.TestCase):
                 with self.subTest(extra=extra):
                     rc, _, _ = self._run_main(["check", str(facts), *extra])
                     self.assertEqual(rc, 2)
+            with mock.patch.object(vf, "run", return_value=[]):
+                rc, _, _ = self._run_main(["check", str(facts), "--timeout", "86400"])
+                self.assertEqual(rc, 0)
             with self.assertRaises(SystemExit) as cm:
                 self._run_main(["check", str(facts), "--model", "-bad"])
             self.assertEqual(cm.exception.code, 2)
