@@ -82,6 +82,11 @@ EXIT_DEADLINE = 124
 # catch-up spreads across the 15-minute calendar slots). Remaining pending
 # events wait for the next cycle; build() is resumable.
 INDEX_LIMIT = 4000
+# Reserve headroom before the hard wedge guard so search-index commits, prints
+# closing JSON, and exits cleanly with rc=0 instead of taking SIGTERM.
+INDEX_DEADLINE_MARGIN_S = 60
+# Do not spawn search-index when too little budget remains for open + a batch.
+INDEX_MIN_BUDGET_S = 15
 # Steps that need not run every cycle: seconds that must pass since the step's
 # last successful run (marker file `<name>.last-ok` in the data dir). 3000 s
 # sits under the hourly spacing of a 15-minute cycle, so the step runs once an
@@ -459,7 +464,19 @@ class Cycle:
                             f" (last ok {age:.0f}s ago, every {min_gap}s)"
                         )
                         continue
-                statuses[name] = self.run_step(name, script, argv, Path(tmp))
+                step_argv = list(argv)
+                if name == "search-index":
+                    remaining = self.deadline - time.monotonic()
+                    if remaining <= INDEX_DEADLINE_MARGIN_S + INDEX_MIN_BUDGET_S:
+                        statuses[name] = "skipped"
+                        self.log.line(
+                            f"step={name} status=skipped reason=deadline-budget"
+                            f" remaining={remaining:.1f}s"
+                        )
+                        continue
+                    budget = max(1, int(remaining - INDEX_DEADLINE_MARGIN_S))
+                    step_argv.extend(["--time-budget-seconds", str(budget)])
+                statuses[name] = self.run_step(name, script, step_argv, Path(tmp))
                 if min_gap is not None and statuses[name] == "ok":
                     marker.touch()
         failed = [n for n, s in statuses.items() if s in ("failed", "deadline")]
