@@ -34,7 +34,6 @@ import subprocess
 import sys
 from collections.abc import Callable
 from datetime import datetime, timezone
-from functools import cache
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -85,6 +84,26 @@ def fingerprint_prefix(path: Path, upto: int) -> str:
         return hashlib.sha256(handle.read(window)).hexdigest()
 
 
+class _ScopeInterrupted(Exception):
+    """Raised internally when git scope resolution is terminated by SIGTERM."""
+
+
+def _resolve_repo_scope(cwd: str | None) -> tuple[str, int | None]:
+    """Resolve repo scope and git's return code (None if git did not run)."""
+    if not cwd:
+        return "unknown", None
+    try:
+        result = subprocess.run(
+            ["git", "-C", cwd, "rev-parse", "--show-toplevel"],
+            capture_output=True, text=True, timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return Path(cwd).name or "unknown", None
+    if result.returncode == 0 and result.stdout.strip():
+        return Path(result.stdout.strip()).name, 0
+    return Path(cwd).name or "unknown", result.returncode
+
+
 def repo_scope(cwd: str | None) -> str:
     """The project a record belongs to, resolved the way git would see it.
 
@@ -92,18 +111,24 @@ def repo_scope(cwd: str | None) -> str:
     toplevel's basename when cwd is inside a repo, otherwise the directory's
     own name. Recorded now because the transcript that proves it is transient.
     """
-    if not cwd:
-        return "unknown"
-    try:
-        result = subprocess.run(
-            ["git", "-C", cwd, "rev-parse", "--show-toplevel"],
-            capture_output=True, text=True, timeout=10,
-        )
-        if result.returncode == 0 and result.stdout.strip():
-            return Path(result.stdout.strip()).name
-    except (OSError, subprocess.SubprocessError):
-        pass
-    return Path(cwd).name or "unknown"
+    return _resolve_repo_scope(cwd)[0]
+
+
+def _make_scope_cache() -> Callable[[str | None], str]:
+    """Per-scan repo scope cache that skips signal-killed git lookups."""
+    cached: dict[str | None, str] = {}
+
+    def resolve(cwd: str | None) -> str:
+        if cwd in cached:
+            return cached[cwd]
+        scope, returncode = _resolve_repo_scope(cwd)
+        if returncode is None or returncode >= 0:
+            cached[cwd] = scope
+        if returncode == -int(signal.SIGTERM):
+            raise _ScopeInterrupted
+        return scope
+
+    return resolve
 
 
 def parse_locator(locator: str | None) -> int:
@@ -170,7 +195,7 @@ def ingest_file(
     if checkpoint_every < 0:
         raise ValueError("checkpoint_every must be non-negative")
     if resolve_scope is None:
-        resolve_scope = cache(repo_scope)
+        resolve_scope = _make_scope_cache()
 
     uri = path.resolve().as_uri()
     checkpoint = store.checkpoint(PRODUCER, uri)
@@ -240,6 +265,17 @@ def ingest_file(
             continue
 
         try:
+            scope = resolve_scope(record.get("cwd") or None)
+        except _ScopeInterrupted:
+            seen -= 1
+            interrupted = True
+            break
+        if should_stop is not None and should_stop():
+            seen -= 1
+            interrupted = True
+            break
+
+        try:
             event_id, was_created = store.put_event(
                 producer=PRODUCER,
                 producer_version=str(record.get("version") or "") or None,
@@ -255,7 +291,7 @@ def ingest_file(
                 tool_call_id=tool_call_id,
                 producer_session_id=str(session_id) if session_id else None,
                 source_seq=seen,
-                scope=resolve_scope(record.get("cwd") or None),
+                scope=scope,
                 ingest_batch=batch,
                 content_encoding="utf-8",
                 media_type="application/x-ndjson",
@@ -349,7 +385,7 @@ def main(argv: list[str] | None = None) -> int:
             paths = paths[: args.limit]
 
         batch = f"claude-tail:{now_iso()}"
-        resolve_scope = cache(repo_scope)
+        resolve_scope = _make_scope_cache()
         totals = {"files": 0, "read": 0, "created": 0, "skipped": 0}
         for path in paths:
             if stop_requested:
@@ -381,6 +417,8 @@ def main(argv: list[str] | None = None) -> int:
             if result.get("interrupted") or stop_requested:
                 interrupted = True
                 break
+        if stop_requested:
+            interrupted = True
         summary: dict[str, Any] = {"dry_run": args.dry_run, **totals}
         if interrupted:
             summary["interrupted"] = True
@@ -390,7 +428,8 @@ def main(argv: list[str] | None = None) -> int:
             if store is not None:
                 store.close()
         finally:
-            signal.signal(signal.SIGTERM, previous_sigterm)
+            if previous_sigterm is not None:
+                signal.signal(signal.SIGTERM, previous_sigterm)
     return 128 + int(signal.SIGTERM) if interrupted else 0
 
 
