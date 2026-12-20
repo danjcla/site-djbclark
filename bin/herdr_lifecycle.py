@@ -132,7 +132,7 @@ class HerdrLifecycleReporter:
         ]
         cleaned_message = _clean_message(message)
         if cleaned_message:
-            cmd.extend(["--message", cleaned_message])
+            cmd.append(f"--message={cleaned_message}")
 
         self._log(f"CLI: {' '.join(cmd)}")
         try:

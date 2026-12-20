@@ -171,7 +171,8 @@ class SubprocessGuardTests(unittest.TestCase):
 
         self.assertEqual(run_mock.call_count, 2)
         first_cmd, first_kwargs = run_mock.call_args_list[0].args[0], run_mock.call_args_list[0].kwargs
-        self.assertEqual(first_cmd[-2:], ["--message", "build now ok"])
+        self.assertEqual(first_cmd[-1], "--message=build now ok")
+        self.assertNotIn("--message", first_cmd)
         self.assertEqual(first_kwargs["encoding"], "utf-8")
         self.assertEqual(first_kwargs["errors"], "replace")
         self.assertEqual(first_kwargs["timeout"], 5.0)
@@ -186,13 +187,24 @@ class SubprocessGuardTests(unittest.TestCase):
         self.assertEqual(second_kwargs["timeout"], 5.0)
         self.assertIs(second_kwargs["check"], False)
 
+    def test_leading_dash_message_uses_equals_form(self) -> None:
+        reporter = self._reporter()
+        ok_proc = subprocess.CompletedProcess(args=["herdr"], returncode=0, stdout="", stderr="")
+        for msg in ("-x", "--bad"):
+            with self.subTest(msg=msg):
+                with mock.patch.object(hl.subprocess, "run", return_value=ok_proc) as run_mock:
+                    self.assertTrue(reporter._run_cli("working", msg))
+                cmd = run_mock.call_args.args[0]
+                self.assertEqual(cmd[-3:], ["--seq", str(reporter.last_seq), f"--message={msg}"])
+                self.assertNotIn("--message", cmd)
+
     def test_empty_or_control_only_message_omitted(self) -> None:
         reporter = self._reporter()
         ok_proc = subprocess.CompletedProcess(args=["herdr"], returncode=0, stdout="", stderr="")
         with mock.patch.object(hl.subprocess, "run", return_value=ok_proc) as run_mock:
             self.assertTrue(reporter._run_cli("working", "\x00\n\t  \x7f"))
         cmd = run_mock.call_args.args[0]
-        self.assertNotIn("--message", cmd)
+        self.assertFalse(any(arg == "--message" or arg.startswith("--message=") for arg in cmd))
 
     def test_invalid_state_returns_false_without_subprocess(self) -> None:
         for in_herdr_env in ("1", "0"):
