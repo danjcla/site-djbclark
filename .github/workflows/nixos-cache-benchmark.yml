@@ -193,7 +193,7 @@ jobs:
             TOTAL_S="N/A"
           fi
           STORE_KB_AFTER=$(du -sk /nix/store 2>/dev/null | awk '{print $1}' || echo "0")
-          STORE_PATHS_AFTER=$(nix path-info --all 2>/dev/null | wc -l | tr -d ' ' || echo "0")
+          STORE_PATHS_AFTER=$( (nix path-info --all 2>/dev/null || true) | wc -l | tr -d ' ' )
           export TOTAL_S STORE_KB_AFTER STORE_PATHS_AFTER
           python3 - <<'PYCODE'
           import json, os, re
@@ -201,8 +201,14 @@ jobs:
 
           log_path = Path(os.environ["RUNNER_TEMP"]) / "build.log"
           log_text = log_path.read_text(errors="replace") if log_path.exists() else ""
-          drvs_built = sum(int(x) for x in re.findall(r"these (\d+) derivations will be built:", log_text))
-          paths_fetched = sum(int(x) for x in re.findall(r"these (\d+) paths will be fetched", log_text))
+          drvs_built = (
+              sum(int(x) for x in re.findall(r"these (\d+) derivations will be built:", log_text))
+              + len(re.findall(r"this derivation will be built:", log_text))
+          )
+          paths_fetched = (
+              sum(int(x) for x in re.findall(r"these (\d+) paths will be fetched", log_text))
+              + len(re.findall(r"this path will be fetched", log_text))
+          )
           fetch_local = len(re.findall(r"copying path '.*' from 'http://127\.0\.0\.1:37515'", log_text))
           fetch_upstream = len(re.findall(r"copying path '.*' from 'https://cache\.nixos\.org'", log_text))
 
@@ -251,6 +257,9 @@ jobs:
     name: Benchmark cold save (${{ inputs.candidate }}, ${{ inputs.target }}, ${{ inputs.run_tag }})
     if: inputs.mode == 'cold'
     runs-on: ubuntu-26.04
+    # Keep write (not write-only): neither cache-nix-action@v7.0.2 nor
+    # magic-nix-cache-action@v15 reads ACTIONS_CACHE_MODE, and magic-nix-cache's
+    # get_narinfo propagates get_file_url errors via `?`.
     cache-mode: write
     timeout-minutes: 90
     steps:
@@ -375,12 +384,24 @@ jobs:
           t1=$(python3 -c 'import time; print(f"{time.time():.3f}")')
           echo "build_s=$(python3 -c "print(f'{float(${t1}) - float(${t0}):.3f}')")" >> "$GITHUB_OUTPUT"
 
+      - name: Check whether cache-nix-action primary key already exists (lookup only)
+        id: save_lookup
+        if: >-
+          inputs.candidate == 'cache-nix-action'
+          && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+        uses: nix-community/cache-nix-action/restore@7df957e333c1e5da7721f60227dbba6d06080569 # v7.0.2
+        with:
+          primary-key: ${{ steps.meta.outputs.cache_key }}
+          nix: "true"
+          save: "false"
+          lookup-only: "true"
+
       - name: Capture pre-save store metrics and start save timer
         id: presave
         run: |
           set -euo pipefail
           store_kb_after=$(du -sk /nix/store 2>/dev/null | awk '{print $1}' || echo "0")
-          store_paths_after=$(nix path-info --all 2>/dev/null | wc -l | tr -d ' ' || echo "0")
+          store_paths_after=$( (nix path-info --all 2>/dev/null || true) | wc -l | tr -d ' ' )
           {
             echo "store_kb_after=$store_kb_after"
             echo "store_paths_after=$store_paths_after"
@@ -423,6 +444,9 @@ jobs:
           STORE_KB_AFTER: ${{ steps.presave.outputs.store_kb_after }}
           STORE_PATHS_AFTER: ${{ steps.presave.outputs.store_paths_after }}
           BUILD_OUTCOME: ${{ steps.build.outcome }}
+          SAVE_LOOKUP_OUTCOME: ${{ steps.save_lookup.outcome }}
+          SAVE_LOOKUP_HIT_PRIMARY: ${{ steps.save_lookup.outputs.hit-primary-key }}
+          SAVE_LOOKUP_HIT_ANY: ${{ steps.save_lookup.outputs.hit }}
           SAVE_OUTCOME: ${{ steps.save.outcome }}
         run: |
           set -euo pipefail
@@ -448,12 +472,32 @@ jobs:
 
           log_path = Path(os.environ["RUNNER_TEMP"]) / "build.log"
           log_text = log_path.read_text(errors="replace") if log_path.exists() else ""
-          drvs_built = sum(int(x) for x in re.findall(r"these (\d+) derivations will be built:", log_text))
-          paths_fetched = sum(int(x) for x in re.findall(r"these (\d+) paths will be fetched", log_text))
+          drvs_built = (
+              sum(int(x) for x in re.findall(r"these (\d+) derivations will be built:", log_text))
+              + len(re.findall(r"this derivation will be built:", log_text))
+          )
+          paths_fetched = (
+              sum(int(x) for x in re.findall(r"these (\d+) paths will be fetched", log_text))
+              + len(re.findall(r"this path will be fetched", log_text))
+          )
           fetch_local = len(re.findall(r"copying path '.*' from 'http://127\.0\.0\.1:37515'", log_text))
           fetch_upstream = len(re.findall(r"copying path '.*' from 'https://cache\.nixos\.org'", log_text))
 
           candidate = os.environ["CANDIDATE"]
+          if candidate == "cache-nix-action":
+              lookup_outcome = os.environ["SAVE_LOOKUP_OUTCOME"]
+              lookup_primary = os.environ["SAVE_LOOKUP_HIT_PRIMARY"]
+              lookup_any = os.environ["SAVE_LOOKUP_HIT_ANY"]
+              if lookup_outcome == "success" and lookup_primary in ("true", "false"):
+                  hit_primary = lookup_primary
+                  hit_any = lookup_any if lookup_any in ("true", "false") else hit_primary
+              else:
+                  hit_primary = "unknown"
+                  hit_any = "unknown"
+          else:
+              hit_primary = "true" if fetch_local > 0 else "unknown"
+              hit_any = hit_primary
+
           row = {
               "mode": os.environ["MODE"],
               "candidate": candidate,
@@ -467,8 +511,8 @@ jobs:
               "cfengine_nix_sha256": os.environ["PKG_SHA"],
               "installable": os.environ["INSTALLABLE"],
               "cache_key": os.environ["CACHE_KEY"] if candidate == "cache-nix-action" else "magic-nix-cache-managed",
-              "cache_hit_primary": "false",
-              "cache_hit": "false",
+              "cache_hit_primary": hit_primary,
+              "cache_hit": hit_any,
               "restored_key": "",
               "install_nix_s": os.environ["INSTALL_NIX_S"],
               "restore_s": os.environ["MNC_STARTUP_S"] if candidate == "magic-nix-cache-action" else "0.000",
@@ -492,11 +536,25 @@ jobs:
               "| Field | Value |",
               "| --- | --- |",
           ] + [f"| `{k}` | `{v}` |" for k, v in row.items()]
+          if candidate == "cache-nix-action":
+              if hit_primary == "true":
+                  lines.append("")
+                  lines.append("> Warning: `cache-nix-action` pre-save lookup matched an existing `primary-key` for this `run_tag`; `save` skips GC and upload on a primary-key hit. Re-run with a unique `run_tag` for a true cold measurement.")
+              elif hit_primary == "false":
+                  lines.append("")
+                  lines.append("> Note: `cache-nix-action/save@v7.0.2` emits no hit output, so `cache_hit_primary` reflects the pre-save `lookup-only` check. Confirm `Saved the new cache.` in the save step log (and no `Failed to restore:` warning in the lookup step, which `restore@v7.0.2` reports as `false`).")
+              else:
+                  lines.append("")
+                  lines.append("> Note: `cache-nix-action/save@v7.0.2` emits no hit output and the pre-save `lookup-only` check did not report a hit/miss result, so `cache_hit_primary` is `unknown`.")
           if candidate == "magic-nix-cache-action":
               lines.append("")
-              lines.append("> Note: `magic-nix-cache-action` uploads in its `Post` step after this summary runs. Record exact `save_s` and full job wall time from `gh run view <run-id> --json jobs`.")
+              lines.append("> Note: `magic-nix-cache-action` uploads in its `Post` step after this summary runs, and `cache_hit*` is `unknown` unless local daemon copies were logged. Record exact `save_s`, daemon hit stats, and full job wall time from `gh run view <run-id> --json jobs`.")
           summary = Path(os.environ["GITHUB_STEP_SUMMARY"])
           summary.write_text(summary.read_text() + "\n".join(lines) + "\n" if summary.exists() else "\n".join(lines) + "\n")
+          if candidate == "cache-nix-action" and hit_primary == "true":
+              print(f"::warning::Cold cache-nix-action run matched an existing primary-key for run_tag={os.environ['RUN_TAG']}; save skips GC and upload on a primary-key hit. Re-run with a unique run_tag for a true cold measurement.")
+          if candidate == "magic-nix-cache-action" and fetch_local > 0:
+              print(f"::warning::Cold magic-nix-cache-action run copied {fetch_local} path(s) from http://127.0.0.1:37515; existing GHA cache entries contaminated this cold measurement.")
           PYCODE
 
   warm:
@@ -667,7 +725,7 @@ jobs:
             TOTAL_S="N/A"
           fi
           STORE_KB_AFTER=$(du -sk /nix/store 2>/dev/null | awk '{print $1}' || echo "0")
-          STORE_PATHS_AFTER=$(nix path-info --all 2>/dev/null | wc -l | tr -d ' ' || echo "0")
+          STORE_PATHS_AFTER=$( (nix path-info --all 2>/dev/null || true) | wc -l | tr -d ' ' )
           export TOTAL_S STORE_KB_AFTER STORE_PATHS_AFTER
           python3 - <<'PYCODE'
           import json, os, re, sys
@@ -675,8 +733,14 @@ jobs:
 
           log_path = Path(os.environ["RUNNER_TEMP"]) / "build.log"
           log_text = log_path.read_text(errors="replace") if log_path.exists() else ""
-          drvs_built = sum(int(x) for x in re.findall(r"these (\d+) derivations will be built:", log_text))
-          paths_fetched = sum(int(x) for x in re.findall(r"these (\d+) paths will be fetched", log_text))
+          drvs_built = (
+              sum(int(x) for x in re.findall(r"these (\d+) derivations will be built:", log_text))
+              + len(re.findall(r"this derivation will be built:", log_text))
+          )
+          paths_fetched = (
+              sum(int(x) for x in re.findall(r"these (\d+) paths will be fetched", log_text))
+              + len(re.findall(r"this path will be fetched", log_text))
+          )
           fetch_local = len(re.findall(r"copying path '.*' from 'http://127\.0\.0\.1:37515'", log_text))
           fetch_upstream = len(re.findall(r"copying path '.*' from 'https://cache\.nixos\.org'", log_text))
 
