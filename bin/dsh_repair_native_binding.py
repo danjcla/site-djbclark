@@ -71,7 +71,7 @@ def _resolve_bin_js(shim: Path) -> Path | None:
         try:
             resolved = candidate.resolve()
             is_file = resolved.is_file()
-        except (OSError, ValueError):
+        except (OSError, ValueError, RuntimeError):
             continue
         if is_file and resolved.suffix == ".js":
             return resolved

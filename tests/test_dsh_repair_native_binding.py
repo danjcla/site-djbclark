@@ -182,6 +182,13 @@ class TestResolveBinJs:
         with mock.patch.object(Path, "is_file", side_effect=exc_cls("bad stat")):
             assert repair._resolve_bin_js(shim) is None
 
+    def test_circular_symlink_returns_none(self, tmp_path: Path) -> None:
+        a = tmp_path / "a.js"
+        b = tmp_path / "b.js"
+        a.symlink_to(b)
+        b.symlink_to(a)
+        assert repair._resolve_bin_js(a) is None
+
     def test_non_js_target_and_shim_ignored(self, tmp_path: Path) -> None:
         other = tmp_path / "bin.mjs"
         other.write_text("", encoding="utf-8")
