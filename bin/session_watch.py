@@ -40,7 +40,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from datetime import UTC, datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -234,7 +234,8 @@ def check() -> tuple[list[dict[str, Any]], list[str]]:
                 s["idle_min"] - prev.get("idle_min", 0) < GIVE_UP_AFTER_MIN:
             continue
         at_risk.append(s)
-        state[s["session_id"]] = {"alerted_at": datetime.now(UTC)
+        # Keep timezone.utc for Python 3.9/3.10 compatibility.
+        state[s["session_id"]] = {"alerted_at": datetime.now(timezone.utc)  # noqa: UP017
                                   .replace(microsecond=0).isoformat().replace("+00:00", "Z"),
                                   "idle_min": s["idle_min"]}
     if at_risk:
