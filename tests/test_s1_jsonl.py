@@ -156,6 +156,15 @@ class S1JsonlTestCase(unittest.TestCase):
             with self.subTest(locator=locator):
                 self.assertEqual(s1_jsonl.parse_locator(locator), 0)  # type: ignore[arg-type]
 
+    def test_parse_locator_oversized_digits_return_zero(self) -> None:
+        cases = [
+            "0:" + "9" * 5000,
+            "9" * 5000 + ":10",
+        ]
+        for locator in cases:
+            with self.subTest(length=len(locator), prefix=locator[:4]):
+                self.assertEqual(s1_jsonl.parse_locator(locator), 0)
+
     def test_fingerprint_prefix_empty_zero_negative_and_invalid_upto(self) -> None:
         self.data_file.write_bytes(b"hello")
         self.assertEqual(s1_jsonl.fingerprint_prefix(self.data_file, 0), "")

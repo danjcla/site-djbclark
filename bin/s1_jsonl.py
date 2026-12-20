@@ -86,9 +86,15 @@ def parse_locator(locator: str | None) -> int:
     begin_s, sep, end_s = span.partition(":")
     if sep != ":" or not (end_s.isascii() and end_s.isdigit()):
         return 0
-    if begin_s and (not (begin_s.isascii() and begin_s.isdigit()) or int(begin_s) > int(end_s)):
+    if begin_s and not (begin_s.isascii() and begin_s.isdigit()):
         return 0
-    return int(end_s)
+    try:
+        end = int(end_s)
+        if begin_s and int(begin_s) > end:
+            return 0
+    except ValueError:
+        return 0
+    return end
 
 
 def fingerprint_prefix(path: Path, upto: int) -> str:
