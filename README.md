@@ -31,6 +31,11 @@ can reuse a run of a configured equivalent full-suite workflow on the exact
 commit. See [bgrun admission and CI offload](docs/load-governor.md#bgrun-admission-and-ci-offload)
 for the allowlist, configuration, and exit codes.
 
+For eligible fleet builds, bgrun uses ADE's memory classifier and host
+preference. Memory-heavy commands can use the interactive host when its build
+admission and the command's OS and capability requirements pass. The caller can
+keep the build if it ranks first. Normal builds retain the headless preference.
+
 ## Paseo pool readiness
 
 Run [`check_pool_health.py`](bin/check_pool_health.py) through fleet-watch's
