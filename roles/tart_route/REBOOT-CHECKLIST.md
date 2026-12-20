@@ -119,7 +119,7 @@ Record the UTC timestamp and command output for every check. Redact secrets and 
   - *Optional offline fixture check:* setting `FIX_VMNET_ROUTE_FIXTURE_DIR=<dir>` with `netstat` and `ifconfig` files automatically implies `FIX_VMNET_ROUTE_DRYRUN=1` (and `fail` / `netstat_after` files simulate a failed `route` call and subsequent re-read).
 - [ ] **Watcher and launcher logs reviewed:**
   ```bash
-  tail -n 30 ~/.orchard/route-watch.log 2>&1
+  test -f ~/.orchard/route-watch.log && tail -n 30 ~/.orchard/route-watch.log || echo "(absent — healthy/nothing logged)"
   tail -n 30 ~/.orchard/launchd.stderr.log 2>&1
   ```
   - **Pass:** `launchd.stderr.log` shows `orchard-launch: controller + worker bigmac up on https://127.0.0.1:6120` without restart loops; `route-watch.log` (if present) shows no recurring `rc=3` (`300` s backoff) or `rc=1` (uncovered route).
