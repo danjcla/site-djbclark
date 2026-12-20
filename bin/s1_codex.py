@@ -32,16 +32,15 @@ from __future__ import annotations
 import argparse
 import json
 import signal
+import subprocess
 import sys
 from collections.abc import Callable
 from datetime import datetime, timezone
-from functools import cache
 from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from s1_claude import repo_scope  # noqa: E402
 from s1_evidence import EvidenceStore, SourceMutated, now_iso  # noqa: E402
 from s1_jsonl import fingerprint_prefix, iter_records, parse_locator  # noqa: E402
 
@@ -49,6 +48,54 @@ PRODUCER = "codex"
 ADAPTER_VERSION = "codex-tail-1"
 SESSIONS_ROOT = Path.home() / ".codex" / "sessions"
 DEFAULT_CHECKPOINT_EVERY = 200
+
+
+class _ScopeInterrupted(Exception):
+    """Raised internally when git scope resolution is terminated by SIGTERM."""
+
+
+def _resolve_repo_scope(cwd: str | None) -> tuple[str, int | None]:
+    """Resolve repo scope and git's return code (None if git did not run)."""
+    if not cwd:
+        return "unknown", None
+    try:
+        result = subprocess.run(
+            ["git", "-C", cwd, "rev-parse", "--show-toplevel"],
+            capture_output=True, text=True, timeout=10, check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return Path(cwd).name or "unknown", None
+    if result.returncode == 0 and result.stdout.strip():
+        return Path(result.stdout.strip()).name, 0
+    return Path(cwd).name or "unknown", result.returncode
+
+
+def repo_scope(cwd: str | None) -> str:
+    """The project a record belongs to, resolved the way git would see it.
+
+    Mirrors how bank ids are derived elsewhere on this machine: the git
+    toplevel's basename when cwd is inside a repo, otherwise the directory's
+    own name. Recorded now because the transcript that proves it is transient.
+    """
+    return _resolve_repo_scope(cwd)[0]
+
+
+def _make_scope_cache() -> Callable[[str | None], str]:
+    """Per-scan repo scope cache that skips signal-killed git lookups."""
+    cached: dict[str | None, str] = {}
+
+    def resolve(cwd: str | None) -> str:
+        if cwd in cached:
+            return cached[cwd]
+        scope, returncode = _resolve_repo_scope(cwd)
+        if returncode is None or returncode >= 0:
+            cached[cwd] = scope
+        if returncode == -int(signal.SIGTERM):
+            raise _ScopeInterrupted
+        return scope
+
+    return resolve
+
 
 # response_item message role -> (role, origin). Unlisted payload types are
 # retained as system events: a lossless store keeps records it does not
@@ -147,7 +194,7 @@ def ingest_file(
     if checkpoint_every < 0:
         raise ValueError("checkpoint_every must be non-negative")
     if resolve_scope is None:
-        resolve_scope = repo_scope
+        resolve_scope = _make_scope_cache()
 
     meta = session_meta(path)
     if meta is None:
@@ -194,7 +241,24 @@ def ingest_file(
     created = seen = skipped = unsaved = 0
     interrupted = False
     last_locator = checkpoint["committed_locator"] if checkpoint else None
-    scope = resolve_scope(str(meta.get("cwd") or "") or None)
+    try:
+        scope = resolve_scope(str(meta.get("cwd") or "") or None)
+    except _ScopeInterrupted:
+        return {
+            "file": path.name,
+            "read": 0,
+            "created": 0,
+            "skipped": 0,
+            "interrupted": True,
+        }
+    if should_stop is not None and should_stop():
+        return {
+            "file": path.name,
+            "read": 0,
+            "created": 0,
+            "skipped": 0,
+            "interrupted": True,
+        }
     producer_version = str(meta.get("cli_version") or "") or None
 
     def flush_checkpoint() -> None:
@@ -348,6 +412,14 @@ def main(argv: list[str] | None = None) -> int:
     if args.cas:
         kwargs["cas_root"] = args.cas
 
+    root = Path(args.sessions).expanduser()
+    explicit_path: Path | None = None
+    if args.path:
+        candidate = Path(args.path).expanduser()
+        if not is_allowed(candidate, root):
+            parser.error(f"{candidate} is not an allow-listed rollout under {root}")
+        explicit_path = candidate
+
     stop_requested = False
 
     def _on_term(_signum: int, _frame: Any) -> None:
@@ -359,19 +431,12 @@ def main(argv: list[str] | None = None) -> int:
     interrupted = False
     try:
         store = EvidenceStore(**kwargs)
-        root = Path(args.sessions).expanduser()
-        if args.path:
-            candidate = Path(args.path).expanduser()
-            if not is_allowed(candidate, root):
-                parser.error(f"{candidate} is not an allow-listed rollout under {root}")
-            paths = [candidate]
-        else:
-            paths = rollout_paths(root)
+        paths = [explicit_path] if explicit_path is not None else rollout_paths(root)
         if args.limit:
             paths = paths[: args.limit]
 
         batch = f"codex-tail:{now_iso()}"
-        resolve_scope = cache(repo_scope)
+        resolve_scope = _make_scope_cache()
         totals = {"files": 0, "read": 0, "created": 0, "skipped": 0}
         for path in paths:
             if stop_requested:
@@ -403,6 +468,8 @@ def main(argv: list[str] | None = None) -> int:
             if result.get("interrupted") or stop_requested:
                 interrupted = True
                 break
+        if stop_requested:
+            interrupted = True
         summary: dict[str, Any] = {"dry_run": args.dry_run, **totals}
         if interrupted:
             summary["interrupted"] = True
@@ -412,7 +479,8 @@ def main(argv: list[str] | None = None) -> int:
             if store is not None:
                 store.close()
         finally:
-            signal.signal(signal.SIGTERM, previous_sigterm)
+            if previous_sigterm is not None:
+                signal.signal(signal.SIGTERM, previous_sigterm)
     return 128 + int(signal.SIGTERM) if interrupted else 0
 
 

@@ -18,7 +18,7 @@ import sys
 import tempfile
 import time
 import unittest
-from contextlib import redirect_stderr
+from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 from pathlib import Path
 from unittest.mock import patch
@@ -202,12 +202,8 @@ class TestTailSemantics(AdapterTestCase):
         lines = [meta_line(), *(record(i) for i in range(1, 7))]
         self.write(*lines)
         expected_offset = sum(len((line + "\n").encode()) for line in lines[:5])
-        checks = 0
-
         def stop_before_sixth() -> bool:
-            nonlocal checks
-            checks += 1
-            return checks >= 6
+            return self.store.stats()["events"] >= 5
 
         first = self.ingest(checkpoint_every=2, should_stop=stop_before_sixth)
         self.assertEqual(first, {
@@ -253,6 +249,97 @@ class TestTailSemantics(AdapterTestCase):
         self.assertEqual(ckpt_spy.call_count, 0)
         self.assertIsNone(self.store.checkpoint(adapter.PRODUCER, uri))
         self.assertNotIn(None, [call.args[0] for call in parse_spy.call_args_list])
+
+    def test_signal_killed_git_not_cached_and_sigterm_interrupts_without_commit(self) -> None:
+        repo_cwd = "/work/repo/a"
+        self.write(meta_line(cwd=repo_cwd), record(1))
+        uri = f"{adapter.PRODUCER}://sessions/{SESSION_ID}"
+
+        sigterm_result = subprocess.CompletedProcess(
+            ["git", "-C", repo_cwd, "rev-parse", "--show-toplevel"],
+            -int(signal.SIGTERM),
+            stdout="",
+        )
+        sigkill_result = subprocess.CompletedProcess(
+            ["git", "-C", repo_cwd, "rev-parse", "--show-toplevel"],
+            -int(signal.SIGKILL),
+            stdout="",
+        )
+        ok_result = subprocess.CompletedProcess(
+            ["git", "-C", repo_cwd, "rev-parse", "--show-toplevel"],
+            0,
+            stdout="/work/repo\n",
+        )
+
+        # Public repo_scope() keeps returning a string for external importers.
+        with patch.object(adapter.subprocess, "run", return_value=sigterm_result):
+            self.assertEqual(adapter.repo_scope(repo_cwd), "a")
+
+        # Negative return codes (-9 and -15) are never cached by _make_scope_cache().
+        resolver = adapter._make_scope_cache()
+        with patch.object(adapter.subprocess, "run", side_effect=[sigkill_result, ok_result]) as git:
+            self.assertEqual(resolver(repo_cwd), "a")
+            self.assertEqual(resolver(repo_cwd), "repo")
+            self.assertEqual(git.call_count, 2)
+
+        resolver_term = adapter._make_scope_cache()
+        with patch.object(adapter.subprocess, "run", side_effect=[sigterm_result, ok_result]) as git:
+            with self.assertRaises(adapter._ScopeInterrupted):
+                resolver_term(repo_cwd)
+            self.assertEqual(resolver_term(repo_cwd), "repo")
+            self.assertEqual(git.call_count, 2)
+
+        # Even if Python has not processed SIGTERM yet (should_stop=None), a -SIGTERM
+        # git exit interrupts before iter_records/put_event and leaves no checkpoint.
+        with (
+            patch.object(adapter.subprocess, "run", return_value=sigterm_result),
+            patch.object(adapter, "iter_records", wraps=adapter.iter_records) as iter_spy,
+        ):
+            first = self.ingest()
+        self.assertEqual(first, {
+            "file": self.rollout.name,
+            "read": 0,
+            "created": 0,
+            "skipped": 0,
+            "interrupted": True,
+        })
+        self.assertEqual(iter_spy.call_count, 0)
+        self.assertEqual(self.store.stats()["events"], 0)
+        self.assertIsNone(self.store.checkpoint(adapter.PRODUCER, uri))
+
+        with patch.object(adapter.subprocess, "run", return_value=ok_result):
+            second = self.ingest()
+        self.assertEqual(second["read"], 2)
+        self.assertEqual(second["created"], 2)
+        self.assertNotIn("interrupted", second)
+        scopes = {
+            row["scope"]
+            for row in self.store.db.execute("SELECT scope FROM event").fetchall()
+        }
+        self.assertEqual(scopes, {"repo"})
+
+    def test_should_stop_after_resolve_scope_skips_iter_records(self) -> None:
+        self.write(meta_line(cwd="/work/dir-1"), record(1))
+        uri = f"{adapter.PRODUCER}://sessions/{SESSION_ID}"
+        stopped = False
+
+        def stop_during_scope(_cwd: str | None) -> str:
+            nonlocal stopped
+            stopped = True
+            return "dir-1"
+
+        with patch.object(adapter, "iter_records", wraps=adapter.iter_records) as iter_spy:
+            result = self.ingest(resolve_scope=stop_during_scope, should_stop=lambda: stopped)
+        self.assertEqual(result, {
+            "file": self.rollout.name,
+            "read": 0,
+            "created": 0,
+            "skipped": 0,
+            "interrupted": True,
+        })
+        self.assertEqual(iter_spy.call_count, 0)
+        self.assertEqual(self.store.stats()["events"], 0)
+        self.assertIsNone(self.store.checkpoint(adapter.PRODUCER, uri))
 
 
 class TestContentKeyedIdentity(AdapterTestCase):
@@ -323,6 +410,7 @@ class TestAllowList(AdapterTestCase):
                           "--db", str(self.root / "x.sqlite3"),
                           "--cas", str(self.root / "x-cas")])
         self.assertEqual(ctx.exception.code, 2)
+        self.assertFalse((self.root / "x.sqlite3").exists())
 
     def test_scan_end_to_end_through_main(self) -> None:
         self.write(meta_line(), record(1, role="user"))
@@ -355,8 +443,11 @@ class TestScan(AdapterTestCase):
         second.write_text(meta_line(id=SESSION_ID_2, cwd=repo_cwd) + "\n" + record(1) + "\n")
         third.write_text(meta_line(id=SESSION_ID_3, cwd=other_cwd) + "\n" + record(1) + "\n")
 
-        def fake_scope(cwd: str | None) -> str:
-            return "repo" if cwd == repo_cwd else "other"
+        def lookup(command, **_kwargs):
+            if command[2] == other_cwd:
+                raise FileNotFoundError(other_cwd)
+            self.assertEqual(command[2], repo_cwd)
+            return subprocess.CompletedProcess(command, 0, stdout="/work/repo\n")
 
         argv = [
             "--db", str(self.root / "db.sqlite3"),
@@ -364,20 +455,20 @@ class TestScan(AdapterTestCase):
             "--sessions", str(self.sessions),
             "scan", "--quiet",
         ]
-        with patch.object(adapter, "repo_scope", side_effect=fake_scope) as scope_spy:
+        with patch.object(adapter.subprocess, "run", side_effect=lookup) as git:
             rc = adapter.main(argv)
             self.assertEqual(rc, 0)
-            self.assertEqual([call.args[0] for call in scope_spy.call_args_list],
+            self.assertEqual([call.args[0][2] for call in git.call_args_list],
                              [repo_cwd, other_cwd])
             scopes = self.store.db.execute(
                 "SELECT scope, COUNT(*) FROM event GROUP BY scope"
             ).fetchall()
             self.assertEqual(dict(map(tuple, scopes)), {"repo": 4, "other": 2})
 
-            scope_spy.reset_mock()
+            git.reset_mock()
             rc = adapter.main(argv)
             self.assertEqual(rc, 0)
-            self.assertEqual([call.args[0] for call in scope_spy.call_args_list],
+            self.assertEqual([call.args[0][2] for call in git.call_args_list],
                              [repo_cwd, other_cwd])
 
     def test_cli_rejects_negative_checkpoint_every(self) -> None:
@@ -387,7 +478,7 @@ class TestScan(AdapterTestCase):
         self.assertEqual(ctx.exception.code, 2)
         self.assertIn("--checkpoint-every", stderr.getvalue())
 
-    def test_subprocess_sigterm_flushes_partial_progress_and_resumes(self) -> None:
+    def _run_gated_sigterm_scan(self, *, signal_group: bool) -> None:
         # s1_codex resolves repo_scope once per file from session_meta.cwd, so
         # fake git gates on the second file's cwd while file 1 has already
         # flushed 5 records (past the periodic flush at 4).
@@ -411,6 +502,7 @@ class TestScan(AdapterTestCase):
         bin_dir.mkdir()
         ready_fifo = self.root / "ready.fifo"
         gate_fifo = self.root / "gate.fifo"
+        after_gate = self.root / "after-gate"
         os.mkfifo(ready_fifo)
         os.mkfifo(gate_fifo)
         fake_git = bin_dir / "git"
@@ -419,6 +511,7 @@ class TestScan(AdapterTestCase):
             'if [ "$GATE_ENABLED" = "1" ] && [ "$2" = "/work/dir-2" ]; then\n'
             '    printf "R" > "$READY_FIFO"\n'
             '    IFS= read -r _ < "$GATE_FIFO"\n'
+            '    printf "after\\n" > "$AFTER_GATE_FILE"\n'
             "fi\n"
             'printf "/work/repo\\n"\n'
         )
@@ -437,14 +530,22 @@ class TestScan(AdapterTestCase):
             PATH=f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
             READY_FIFO=str(ready_fifo),
             GATE_FIFO=str(gate_fifo),
+            AFTER_GATE_FILE=str(after_gate),
             GATE_ENABLED="1",
         )
 
-        # Open O_RDWR so fake git's write succeeds even before our select wakes,
-        # and select never reports spurious EOF before fake git starts.
+        # Open both FIFOs O_RDWR | O_NONBLOCK before spawning so writes never
+        # block if fake git exits early and select sees no spurious EOF.
         ready_fd = os.open(ready_fifo, os.O_RDWR | os.O_NONBLOCK)
-        gate_released = False
-        proc = subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        gate_fd = os.open(gate_fifo, os.O_RDWR | os.O_NONBLOCK)
+        proc = subprocess.Popen(
+            cmd,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            start_new_session=True,
+        )
         try:
             deadline = time.monotonic() + 20
             ready = False
@@ -459,31 +560,27 @@ class TestScan(AdapterTestCase):
                     self.fail(f"s1_codex exited early rc={proc.returncode}: {stderr}")
             self.assertTrue(ready, "fake git never reached second file")
 
-            proc.send_signal(signal.SIGTERM)
-            with gate_fifo.open("w") as gate:
-                gate.write("G\n")
-            gate_released = True
+            if signal_group:
+                os.killpg(proc.pid, signal.SIGTERM)
+            else:
+                proc.send_signal(signal.SIGTERM)
+                os.write(gate_fd, b"G\n")
             stdout, stderr = proc.communicate(timeout=20)
         finally:
-            os.close(ready_fd)
-            if not gate_released and proc.poll() is None:
+            try:
                 try:
-                    fd = os.open(gate_fifo, os.O_WRONLY | os.O_NONBLOCK)
-                except OSError:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError):
                     pass
-                else:
-                    try:
-                        os.write(fd, b"G\n")
-                    except OSError:
-                        pass
-                    finally:
-                        os.close(fd)
-            if proc.poll() is None:
-                proc.kill()
-                proc.communicate(timeout=5)
+                if proc.poll() is None:
+                    proc.communicate(timeout=5)
+            finally:
+                os.close(ready_fd)
+                os.close(gate_fd)
 
         self.assertEqual(proc.returncode, 128 + int(signal.SIGTERM), stderr)
         self.assertEqual(stderr, "")
+        self.assertEqual(after_gate.exists(), not signal_group)
         self.assertEqual(json.loads(stdout), {
             "dry_run": False,
             "files": 1,
@@ -494,6 +591,12 @@ class TestScan(AdapterTestCase):
         })
 
         self.assertEqual(self.store.stats()["events"], 5)
+        scopes = {
+            row["scope"]
+            for row in self.store.db.execute("SELECT scope FROM event").fetchall()
+        }
+        self.assertNotIn("dir-2", scopes)
+        self.assertEqual(scopes, {"repo"})
         first_uri = f"{adapter.PRODUCER}://sessions/{SESSION_ID}"
         second_uri = f"{adapter.PRODUCER}://sessions/{SESSION_ID_2}"
         ckpt = self.store.checkpoint(adapter.PRODUCER, first_uri)
@@ -520,7 +623,7 @@ class TestScan(AdapterTestCase):
         })
         self.assertEqual(self.store.stats()["events"], 8)
         rows = self.store.db.execute(
-            "SELECT event_id, producer_session_id FROM event ORDER BY ingest_lsn"
+            "SELECT event_id, producer_session_id, scope FROM event ORDER BY ingest_lsn"
         ).fetchall()
         observed = [
             (row["producer_session_id"], json.loads(self.store.raw_for(row["event_id"])).get("ordinal"))
@@ -539,6 +642,84 @@ class TestScan(AdapterTestCase):
                 (SESSION_ID_2, 2),
             ],
         )
+        self.assertEqual({row["scope"] for row in rows}, {"repo"})
+
+    def test_subprocess_sigterm_flushes_partial_progress_and_resumes(self) -> None:
+        self._run_gated_sigterm_scan(signal_group=False)
+
+    def test_subprocess_sigterm_process_group_does_not_commit_fallback_scope(self) -> None:
+        self._run_gated_sigterm_scan(signal_group=True)
+
+    def test_main_zero_progress_interrupted_file_not_counted(self) -> None:
+        self.write(meta_line(cwd="/work/repo/a"), record(1))
+        args = [
+            "--db", str(self.root / "db.sqlite3"),
+            "--cas", str(self.root / "cas"),
+            "--sessions", str(self.sessions),
+            "scan", "--quiet",
+        ]
+        sigterm_result = subprocess.CompletedProcess(
+            ["git", "-C", "/work/repo/a", "rev-parse", "--show-toplevel"],
+            -int(signal.SIGTERM),
+            stdout="",
+        )
+        stdout = StringIO()
+        with (
+            patch.object(adapter.subprocess, "run", return_value=sigterm_result),
+            redirect_stdout(stdout),
+        ):
+            rc = adapter.main(args)
+        self.assertEqual(rc, 128 + int(signal.SIGTERM))
+        self.assertEqual(json.loads(stdout.getvalue()), {
+            "dry_run": False,
+            "files": 0,
+            "read": 0,
+            "created": 0,
+            "skipped": 0,
+            "interrupted": True,
+        })
+
+    def test_main_sigterm_on_empty_paths_and_last_file_oserror(self) -> None:
+        args = [
+            "--db", str(self.root / "db.sqlite3"),
+            "--cas", str(self.root / "cas"),
+            "--sessions", str(self.sessions),
+            "scan", "--quiet",
+        ]
+        prev_handler = signal.getsignal(signal.SIGTERM)
+
+        def empty_after_sigterm(_root: Path) -> list[Path]:
+            os.kill(os.getpid(), signal.SIGTERM)
+            return []
+
+        stdout = StringIO()
+        with (
+            patch.object(adapter, "rollout_paths", side_effect=empty_after_sigterm),
+            redirect_stdout(stdout),
+        ):
+            rc = adapter.main(args)
+        self.assertEqual(rc, 128 + int(signal.SIGTERM))
+        self.assertTrue(json.loads(stdout.getvalue())["interrupted"])
+        self.assertIs(signal.getsignal(signal.SIGTERM), prev_handler)
+
+        self.write(meta_line(), record(1))
+
+        def oserror_after_sigterm(*_args, **_kwargs):
+            os.kill(os.getpid(), signal.SIGTERM)
+            raise OSError("boom")
+
+        stdout = StringIO()
+        stderr = StringIO()
+        with (
+            patch.object(adapter, "ingest_file", side_effect=oserror_after_sigterm),
+            redirect_stdout(stdout),
+            redirect_stderr(stderr),
+        ):
+            rc = adapter.main(args)
+        self.assertEqual(rc, 128 + int(signal.SIGTERM))
+        self.assertTrue(json.loads(stdout.getvalue())["interrupted"])
+        self.assertIn("unreadable", stderr.getvalue())
+        self.assertIs(signal.getsignal(signal.SIGTERM), prev_handler)
 
 
 class TestMetadata(AdapterTestCase):
