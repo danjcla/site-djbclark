@@ -514,7 +514,8 @@ bg_scrub_run() {
   local lang=${LANG-} term=${TERM-} user=${USER-}
   [[ "$lang" =~ ^[A-Za-z0-9_.@-]+$ ]] || lang=en_US.UTF-8
   [[ "$term" =~ ^[A-Za-z0-9_.@-]+$ ]] || term=dumb
-  [[ "$user" =~ ^[A-Za-z0-9_.@-]+$ ]] || user=$(/usr/bin/id -un)
+  # NixOS has no absolute id(1) under /usr/bin. command id follows PATH (the caller's, before the scrub).
+  [[ "$user" =~ ^[A-Za-z0-9_.@-]+$ ]] || user=$(command id -un)
   /usr/bin/env -i PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin HOME="$HOME" USER="$user" LANG="$lang" TERM="$term" "$@"
 }
 # bg_gate_window GATE [MAXTTL]: 0 when an OPEN sudo-ask approval window (roles/sudo_ask_grant) covers GATE. The decision is made
