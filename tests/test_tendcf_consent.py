@@ -1231,7 +1231,7 @@ def test_sanitize_diagnostic_secrets_ansi_preserve_and_perf():
         (_join("-----BEGIN ", "OPENSSH ", "PRI", "VATE ", "KEY-----\n", key_body), key_body),
         (_join("pass", "word=", pw), pw),
         (_join("pass", "word=[REDACTED]", pw), pw),
-        (_join("curl -u alice:", pw, " https://example.com"), pw),
+        (_join("curl ", "-u ", "alice", ":", pw, " https://example.com"), pw),
         (_join("x-access-token:", tok), tok),
         (_join("err ", ghp), ghp),
         (_join("err ", ghpat), ghpat),
@@ -1243,11 +1243,67 @@ def test_sanitize_diagnostic_secrets_ansi_preserve_and_perf():
         (_join("err ", "eyJ", "hbGciOiJIUzI1NiJ9.", "eyJzdWIiOiIxMjM0NTY3ODkwIn0.", "sigPart123456"), "sigPart123456"),
         (_join("gh", "\x1b[31m", "p_", "a1B2c3D4e5F6g7H8i9J0k1L2m3N4"), "a1B2c3D4e5F6"),
         (_join("Bea", "\u202e", "rer ", tok), tok),
+        (_join("https://a.example/x;", "https://", "alice:", pw, "@b.example/y"), pw),
+        (_join("https://", "alice:", pw, "@a.example;", "https://", "bob:", pw, "@b.example"), pw),
+        (_join("alice", ":", pw, "@/"), pw),
+        (_join("alice", ":", pw, "/@"), pw),
+        (_join("alice", ":", pw, "/@host.example"), pw),
+        (_join("?next=", "alice", ":", pw, "@/"), pw),
+        (_join("?next=", urllib.parse.quote(_join("alice", ":", pw, "@/"), safe="")), urllib.parse.quote(pw, safe="")),
+        (_join("https://a.example/", "alice", ":", pw, "@/"), pw),
+        (_join("https://proxy.example/fetch/", "https://", "alice:", pw, "@evil.example/x"), pw),
+        (_join("https://proxy.example:8080/fetch/", "https://", "alice:", pw, "@evil.example/x"), pw),
+        (_join("https://", "u:", "v://", "@evil.example/p"), "u:v"),
+        (_join("https://e.example/?access", "%255F", "token=", tok), tok),
+        (_join("https://e.example/app;", "jsess", "ionid=", tok), tok),
+        (_join("https://e.example/app;", "jsess", "ionid=", tok, "?a=1"), tok),
+        (_join("/app;", "jsess", "ionid=", tok), tok),
+        (_join("%23", "id_", "token%3D", tok), tok),
+        (_join("%2523", "id_", "token%253D", tok), tok),
+        (_join("https://e.example/%2523", "id_", "token%253D", tok), tok),
+        (_join("https://e.example/?foo&%23", "id_", "token%3D", tok), tok),
+        (_join("https://e.example/?foo=1;", "jsess", "ionid=", tok), tok),
+        (_join('"', "Authori", 'zation": "', "Bea", "rer ", tok, '"'), tok),
+        (_join("Authori", 'zation: "', "Custom", "Scheme ", tok, '"'), tok),
+        (_join('{\\"', "Authori", 'zation\\":\\"', "Bea", "rer ", tok, '\\"}'), tok),
+        (_join('{\\"', "Authori", 'zation\\":\\"', tok, '\\"}'), tok),
+        (_join('{\\"', "proxy-", "authori", 'zation\\":\\"', "Ha", 'wk id=\\\\\\"a\\\\\\", mac=\\\\\\"', tok, '\\\\\\"\\"}'), tok),
+        (_join("Authori", "zation: ", "Ha", 'wk id="abc", mac="', tok, '"'), tok),
+        (_join("Authori", "zation: ", "Custom", "Scheme ", tok), tok),
+        (_join("Proxy-", "Authori", "zation: ", "Ha", 'wk id="abc", mac="', tok, '"'), tok),
+        (_join("Proxy-", "Authori", "zation: ", "Custom", "Scheme ", tok), tok),
+        (_join("Ha", 'wk id="abc", mac="', tok, '"'), tok),
+        (_join("Authori", "zation: ", "Bea", "rer [REDACTED] ", tok), tok),
+        (_join("Authori", "zation: [REDACTED] ", tok), tok),
+        (_join("[REDACTED]://", "alice:", pw, "@evil.example/x"), pw),
+        (_join("https://[REDACTED]://", "alice:", pw, "@evil.example/x"), pw),
+        (_join("Proxy-", "Authori", "zation: ", "Ba", "sic [REDACTED] ", tok), tok),
+        (_join('{"', "Authori", 'zation":"', "Bea", "rer [REDACTED] ", tok, '"}'), tok),
+        (_join("Authori", 'zation: "[REDACTED]" ', tok), tok),
+        (_join("Authori", "zation: ", "Bea", 'rer "[REDACTED]" ', tok), tok),
+        (_join("Authori", "zation: ", "Bea", 'rer [REDACTED] "', tok, '"'), tok),
+        (_join("Authori", 'zation: [REDACTED]" ', tok), tok),
+        (_join("Authori", "zation: [[REDACTED]] ", tok), tok),
+        (_join("Authori", "zation: ", "Bea", "rer [[REDACTED]] ", tok), tok),
+        (_join("Bea", "rer [REDACTED] ", tok), tok),
+        (_join("Ba", "sic [REDACTED] ", b64), b64),
+        (_join("Dig", 'est [REDACTED] username="a", response="', tok, '"'), tok),
+        (_join("to", "ken=//", tok), tok),
+        (_join("url=//", "alice:", pw, "@evil.example/x"), pw),
+        (_join("?next=//", "alice:", pw, "@evil.example/x"), pw),
+        (_join("=//", pw, "@evil.example/x"), pw),
     ]
     for inp, forbidden in secret_cases:
         out = s(inp)
         assert forbidden not in out, (inp, out)
         assert s(out) == out
+        if inp.startswith(
+            (
+                _join("Authori", "zation: [[REDACTED]]"),
+                _join("Authori", "zation: ", "Bea", "rer [[REDACTED]]"),
+            )
+        ):
+            assert "]]" not in out, (inp, out)
 
     ansi_cases = [
         ("\x1b[31mred\x1b[0m", "red"),
@@ -1291,9 +1347,13 @@ def test_sanitize_diagnostic_secrets_ansi_preserve_and_perf():
         f"/nix/store/{hex32}-cfengine-tendcf-3.24",
         f"git diff failed (128): fatal: bad object {hex40}",
         "basic usage: bearer of good news, digest report ready, code=1",
+        "basic settings for users",
         "https://example.com/pkg/@scope/name?ref=master&tab=readme",
         "ci@example.invalid",
         "https://example.com:8443/api/v1/status",
+        "https://[::1]:8443/@scope/pkg",
+        _join('{"', "Authori", 'zation": "', "Bea", 'rer [REDACTED]", "ok": true}'),
+        _join("Authori", "zation: ", "Bea", "rer [REDACTED] Host: example.com"),
     ]
     for inp in preserve_cases:
         assert s(inp) == inp
@@ -1315,10 +1375,15 @@ def test_sanitize_diagnostic_secrets_ansi_preserve_and_perf():
         _join("-----BEGIN ", "PRI", "VATE ", "KEY-----") * 2000,
         "https:// " * 7000,
         "https://a.com," * 4500,
+        "https://a.com;" * 3600,
+        "https://a.com/" * 3600,
         "https://u:p@a.com," * 3500,
         "=//" * 18000,
         "[REDACTED]" * 5500,
         _join("pass", "word=") + "a" * 55000,
+        _join("Authori", "zation: ") + "a\n" * 25000,
+        _join("Authori", "zation: ") + "a:b\n" * 12500,
+        _join("Authori", 'zation: "') + '\\"' * 25000,
     ]
     for inp in adv_cases:
         t0 = time.perf_counter()
