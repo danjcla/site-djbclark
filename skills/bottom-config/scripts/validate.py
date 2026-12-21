@@ -105,12 +105,15 @@ _SENSITIVE_HEADERS: tuple[str, ...] = (
     "set-cookie",
     "x-api-key",
     "api-key",
+    "api key",
     "apikey",
     "cookie",
 )
 _HDR_FAST_RE = re.compile(
     r"(?<![a-z0-9])"
-    r"(?P<name>" + "|".join(re.escape(h) for h in _SENSITIVE_HEADERS) + r")"
+    r"(?P<name>"
+    + "|".join(re.escape(h).replace(r"\ ", r"[ \t]+") for h in _SENSITIVE_HEADERS)
+    + r")"
     r'(?P<q2>\\"|["\'])?'
     r"[ \t]*:[ \t]*"
 )
@@ -436,6 +439,14 @@ _CLI_FLAG_NAMES: tuple[str, ...] = (
     "api_token",
     "bearer-token",
     "bearer_token",
+    "oauth2-bearer",
+    "oauth2_bearer",
+    "oauth-bearer",
+    "oauth_bearer",
+    "oauth2-token",
+    "oauth2_token",
+    "oauth-token",
+    "oauth_token",
     "github-token",
     "github_token",
     "gh-token",
@@ -473,10 +484,13 @@ _CLI_USER_FLAG_RE = re.compile(
 )
 _CLI_FLAG_LIKE_RE = re.compile(r"\A--[a-z][a-z0-9-]*\Z")
 _CRED_SHORT_U_CMDS: frozenset[str] = frozenset({"curl", "wget"})
-_PREV_CMD_WORD_RE = re.compile(r"([A-Za-z0-9_.-]+)[ \t]+$")
 
 _SLACK_WEBHOOK_RE = re.compile(
     r"(https?(?::\\?/\\?/|%3a%2f%2f)hooks\.slack\.com(?:\\?/|%2f)(?:services|workflows|triggers)(?:\\?/|%2f))[A-Za-z0-9_/%\\-]{10,}",
+    re.IGNORECASE,
+)
+_DISCORD_WEBHOOK_RE = re.compile(
+    r"(https?(?::\\{0,2}/\\{0,2}/|%(?:25)?3a%(?:25)?2f%(?:25)?2f)(?:(?:ptb|canary)\.)?discord(?:app)?\.com(?:\\{0,2}/|%(?:25)?2f)api(?:(?:\\{0,2}/|%(?:25)?2f)v\d+)?(?:\\{0,2}/|%(?:25)?2f)webhooks(?:\\{0,2}/|%(?:25)?2f))[0-9]{6,}(?:\\{0,2}/|%(?:25)?2f)[A-Za-z0-9_-]{10,}",
     re.IGNORECASE,
 )
 _PREFIXED_TOKEN_RE = re.compile(
@@ -486,6 +500,8 @@ _PREFIXED_TOKEN_RE = re.compile(
     r"|sk-(?:proj|ant|svcacct|admin)-[A-Za-z0-9_-]{10,}"
     r"|sk-[A-Za-z0-9_-]{16,}"
     r"|[sr]k_(?:live|test)_[A-Za-z0-9]{10,}"
+    r"|pypi-[A-Za-z0-9_-]{12,}"
+    r"|SG\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"
     r"|xai-[A-Za-z0-9_-]{12,}"
     r"|glpat-[A-Za-z0-9._-]{10,}"
     r"|ya29\.[A-Za-z0-9._-]{12,}"
@@ -499,13 +515,13 @@ _PREFIXED_TOKEN_RE = re.compile(
     r")"
 )
 _DER_KEY_RE = re.compile(
-    r"(?<![A-Za-z0-9+/=])(?:MII[BCEFGJ]|MHcCAQEE)[A-Za-z0-9+/=_-]{40,}(?![A-Za-z0-9+/=])"
+    r"(?<![A-Za-z0-9+/])(?:MII[A-J][A-Za-z0-9+/=_-]{20,}|(?:MHcCAQEE|MIGHAgEA|MIG[2Tk]AgE[AB]|MC4CAQAw|MD4CAQAw)[A-Za-z0-9+/=_-]{16,})(?![A-Za-z0-9+/=])"
     r"|(?<![0-9A-Fa-f])308[12][0-9A-Fa-f]{4}02010[01][0-9A-Fa-f]{40,}(?![0-9A-Fa-f])"
 )
 _DOTTED_RUN_RE = re.compile(r"[A-Za-z0-9_.-]{20,}")
 _JWT_PART_RE = re.compile(r"\AeyJ[A-Za-z0-9_-]{6,}\Z")
 _B64U_RE = re.compile(r"\A[A-Za-z0-9_-]{6,}\Z")
-_DISCORD_P1_RE = re.compile(r"\A[MNO][A-Za-z0-9_-]{22,29}\Z")
+_DISCORD_P1_RE = re.compile(r"\A[MNO][A-Za-z0-9_-]{17,29}\Z")
 _DISCORD_P2_RE = re.compile(r"\A[A-Za-z0-9_-]{5,8}\Z")
 _DISCORD_P3_RE = re.compile(r"\A[A-Za-z0-9_-]{24,}\Z")
 _RED_DOUBLE_BRACKET_RE = re.compile(r"\[\[REDACTED\]\]")
@@ -680,6 +696,12 @@ def _consume_token_with_brackets(text: str, start: int, stop_finder: _NeedleFind
     while pos < length:
         sm = stop_finder.next_from(pos)
         raw_end = length if sm is None else sm.start()
+        if (
+            depth == 0
+            and text.find("[", pos, raw_end) == -1
+            and text.find("]", pos, raw_end) == -1
+        ):
+            return raw_end
         i = pos
         while i < raw_end:
             c = text[i]
@@ -698,6 +720,57 @@ def _consume_token_with_brackets(text: str, start: int, stop_finder: _NeedleFind
             continue
         return raw_end
     return length
+
+
+def _looks_like_smuggled_token(tok: str, *, allow_colon: bool = False) -> bool:
+    """Return True if a token following '[REDACTED] ' looks like a smuggled secret."""
+    if not tok or tok.startswith("-"):
+        return False
+    if ("/" in tok or "%" in tok) and _DBL_SLASH_RE.search(tok) is not None:
+        return False
+    if tok[0] == "[" and _ENC_RED_PREFIX_RE.match(tok) is not None:
+        return True
+    if tok.endswith(":"):
+        return False
+    if ":" in tok:
+        return allow_colon and not tok.lower().startswith(("http:", "https:"))
+    eq_idx = tok.find("=")
+    if eq_idx != -1 and tok[eq_idx:].strip("="):
+        return False
+    core = tok.rstrip(".,;:!?")
+    if len(core) < 6:
+        return False
+    has_upper_inner = any(c.isupper() for c in core[1:]) and not core.isupper()
+    if has_upper_inner or len(core) >= 20:
+        return True
+    if any("0" <= c <= "9" or c in "_+/=" for c in core):
+        return True
+    return core.isupper() and len(core) >= 16
+
+
+def _consume_redacted_smuggled_tail(
+    text: str,
+    end: int,
+    stop_finder: _NeedleFinder,
+    *,
+    allow_colon: bool = False,
+) -> int:
+    """Swallow '[REDACTED] <secret>' smuggling tokens on the same line in O(N)."""
+    length = len(text)
+    scan = end
+    while scan < length and text[scan] in (" ", "\t"):
+        nxt_start = scan + 1
+        while nxt_start < length and text[nxt_start] in (" ", "\t"):
+            nxt_start += 1
+        nxt_end = _consume_token_with_brackets(text, nxt_start, stop_finder)
+        if nxt_end <= nxt_start:
+            break
+        nxt_tok = text[nxt_start:nxt_end]
+        if not _looks_like_smuggled_token(nxt_tok, allow_colon=allow_colon):
+            break
+        end = nxt_end
+        scan = end
+    return end
 
 
 def _consume_kv_pair_list(text: str, start: int) -> int:
@@ -960,22 +1033,9 @@ def _redact_auth_schemes(text: str) -> str:
             pos = end
             m = _AUTH_SCHEME_RE.search(text, pos)
             continue
-        # Swallow "[REDACTED] extra" smuggling on the same line.
-        if _ENC_RED_PREFIX_RE.match(tok):
-            scan = end
-            while scan < length and text[scan] in (" ", "\t"):
-                nxt_start = scan + 1
-                while nxt_start < length and text[nxt_start] in (" ", "\t"):
-                    nxt_start += 1
-                nxt_end = _consume_token_with_brackets(text, nxt_start, stop_finder)
-                if nxt_end <= nxt_start:
-                    break
-                nxt_tok = text[nxt_start:nxt_end]
-                if ":" in nxt_tok or _CLI_FLAG_LIKE_RE.match(nxt_tok):
-                    break
-                end = nxt_end
-                scan = end
-                break
+        # Swallow "[REDACTED] <secret>" smuggling without eating ordinary prose words.
+        if tok[0] == "[" and _ENC_RED_PREFIX_RE.match(tok):
+            end = _consume_redacted_smuggled_tail(text, end, stop_finder)
         out.append(text[pos:val_start])
         out.append(REDACTED)
         pos = end
@@ -991,12 +1051,16 @@ def _find_last_at_in_authority(seg: str, start: int) -> tuple[int, int] | None:
     last_at: tuple[int, int] | None = None
     seen_colon = False
     colon_digits_only = True
+    colon_empty = False
+    after_at = False
     while i < length:
         ch = seg[i]
         if ch == "@":
             last_at = (i, i + 1)
             seen_colon = False
             colon_digits_only = True
+            colon_empty = False
+            after_at = True
             i += 1
             continue
         if ch == "%":
@@ -1005,42 +1069,73 @@ def _find_last_at_in_authority(seg: str, start: int) -> tuple[int, int] | None:
                 last_at = (i, am.end())
                 seen_colon = False
                 colon_digits_only = True
+                colon_empty = False
+                after_at = True
                 i = am.end()
                 continue
             cm = _COLON_MARKER_RE.match(seg, i)
             if cm is not None:
                 seen_colon = True
                 colon_digits_only = True
+                colon_empty = True
+                after_at = False
                 i = cm.end()
                 continue
             sm = _ENC_SLASH_RE.match(seg, i)
             if sm is not None:
-                if not (seen_colon and not colon_digits_only):
+                if not ((seen_colon and (colon_empty or not colon_digits_only)) or after_at or i == start):
                     break
+                seen_colon = True
+                colon_digits_only = False
+                colon_empty = False
+                after_at = False
                 i = sm.end()
                 continue
+            if seen_colon:
+                colon_digits_only = False
+            colon_empty = False
+            after_at = False
         elif ch == ":":
             seen_colon = True
             colon_digits_only = True
+            colon_empty = True
+            after_at = False
             i += 1
             continue
         elif ch == "/":
-            if not (seen_colon and not colon_digits_only):
+            if not ((seen_colon and (colon_empty or not colon_digits_only)) or after_at or i == start):
                 break
+            seen_colon = True
+            colon_digits_only = False
+            colon_empty = False
+            after_at = False
             i += 1
             continue
         elif ch == "\\" and i + 2 < length and seg[i + 1] == "\\" and seg[i + 2] == "/":
-            if not (seen_colon and not colon_digits_only):
+            if not ((seen_colon and (colon_empty or not colon_digits_only)) or after_at or i == start):
                 break
+            seen_colon = True
+            colon_digits_only = False
+            colon_empty = False
+            after_at = False
             i += 3
             continue
         elif ch == "\\" and i + 1 < length and seg[i + 1] == "/":
-            if not (seen_colon and not colon_digits_only):
+            if not ((seen_colon and (colon_empty or not colon_digits_only)) or after_at or i == start):
                 break
+            seen_colon = True
+            colon_digits_only = False
+            colon_empty = False
+            after_at = False
             i += 2
             continue
         elif seen_colon and not ("0" <= ch <= "9"):
             colon_digits_only = False
+            colon_empty = False
+            after_at = False
+        else:
+            colon_empty = False
+            after_at = False
         i += 1
     return last_at
 
@@ -1185,9 +1280,12 @@ def _redact_uris_and_bare_creds(text: str) -> str:
 
 
 def _normalize_kv_name(name: str) -> str:
+    low = name.lower()
+    if "%" not in low:
+        return low
     return _NORM_SEP_RE.sub(
         lambda m: "_" if m.group(0).lower().endswith("5f") else "-",
-        name.lower(),
+        low,
     )
 
 
@@ -1366,6 +1464,8 @@ def _redact_kv_and_query(text: str) -> str:
             pos = end
             m = kv_re.search(scan_text, pos)
             continue
+        if val[0] == "[" and _ENC_RED_PREFIX_RE.match(val):
+            end = _consume_redacted_smuggled_tail(text, end, stop_finder)
         out.append(REDACTED)
         pos = end
         m = kv_re.search(scan_text, pos)
@@ -1397,19 +1497,37 @@ def _consume_flag_value(
     return "", "", end
 
 
+def _has_cred_prev_cmd(text: str, start: int) -> bool:
+    """Return True if the command word immediately preceding start is curl or wget."""
+    j = start
+    while j > 0 and text[j - 1] in (" ", "\t"):
+        j -= 1
+    if j < 4 or text[j - 1] not in ("l", "L", "t", "T"):
+        return False
+    i = j
+    while i > 0 and (text[i - 1].isalnum() or text[i - 1] in "_.-"):
+        i -= 1
+    return text[i:j].lower() in _CRED_SHORT_U_CMDS
+
+
 def _redact_cli_flags(text: str) -> str:
     if "-" not in text:
         return text
-    stop_finder = _NeedleFinder(text, _CRED_TOKEN_STOP_RE)
-    dq_finder = _LiteralFinder(text, '"')
-    sq_finder = _LiteralFinder(text, "'")
-    jeq_finder = _LiteralFinder(text, '\\"')
+    has_dbl_dash = "--" in text
+    m = _CLI_FLAG_RE.search(text) if has_dbl_dash else None
     length = len(text)
+    stop_finder: _NeedleFinder | None = None
+    dq_finder: _LiteralFinder | None = None
+    sq_finder: _LiteralFinder | None = None
+    jeq_finder: _LiteralFinder | None = None
 
-    if _CLI_FLAG_RE.search(text) is not None:
+    if m is not None:
+        stop_finder = _NeedleFinder(text, _CRED_TOKEN_STOP_RE)
+        dq_finder = _LiteralFinder(text, '"')
+        sq_finder = _LiteralFinder(text, "'")
+        jeq_finder = _LiteralFinder(text, '\\"')
         out: list[str] = []
         pos = 0
-        m = _CLI_FLAG_RE.search(text, pos)
         while m is not None:
             val_start = m.end()
             out.append(text[pos:val_start])
@@ -1430,35 +1548,30 @@ def _redact_cli_flags(text: str) -> str:
                     out.append(tok)
                     pos = end
                 else:
-                    if _ENC_RED_PREFIX_RE.match(tok):
-                        scan = end
-                        if scan < length and text[scan] in (" ", "\t"):
-                            nxt_start = scan + 1
-                            while nxt_start < length and text[nxt_start] in (" ", "\t"):
-                                nxt_start += 1
-                            nxt_end = _consume_token_with_brackets(text, nxt_start, stop_finder)
-                            nxt_tok = text[nxt_start:nxt_end]
-                            if (
-                                nxt_tok
-                                and not nxt_tok.startswith("-")
-                                and _DBL_SLASH_RE.search(nxt_tok) is None
-                            ):
-                                end = nxt_end
+                    if tok[0] == "[" and _ENC_RED_PREFIX_RE.match(tok):
+                        end = _consume_redacted_smuggled_tail(text, end, stop_finder)
                     out.append(REDACTED)
                     pos = end
             m = _CLI_FLAG_RE.search(text, pos)
         out.append(text[pos:])
         text = "".join(out)
         length = len(text)
-        stop_finder = _NeedleFinder(text, _CRED_TOKEN_STOP_RE)
-        dq_finder = _LiteralFinder(text, '"')
-        sq_finder = _LiteralFinder(text, "'")
-        jeq_finder = _LiteralFinder(text, '\\"')
+        stop_finder = None
 
-    if _CLI_USER_FLAG_RE.search(text) is not None:
+    if has_dbl_dash or "-u" in text or "-U" in text:
+        m = _CLI_USER_FLAG_RE.search(text)
+    else:
+        m = None
+    if m is not None:
+        if stop_finder is None:
+            stop_finder = _NeedleFinder(text, _CRED_TOKEN_STOP_RE)
+            dq_finder = _LiteralFinder(text, '"')
+            sq_finder = _LiteralFinder(text, "'")
+            jeq_finder = _LiteralFinder(text, '\\"')
+        if dq_finder is None or sq_finder is None or jeq_finder is None:
+            raise ValueError("internal finder initialization error")
         out = []
         pos = 0
-        m = _CLI_USER_FLAG_RE.search(text, pos)
         while m is not None:
             val_start = m.end()
             if val_start >= length:
@@ -1472,23 +1585,20 @@ def _redact_cli_flags(text: str) -> str:
                 text, val_start, stop_finder, dq_finder, sq_finder, jeq_finder
             )
             inner = text[val_start + len(oq) : end - len(cq)] if oq else text[val_start:end]
-            prev_slice = text[max(0, m.start() - 32) : m.start()]
-            prev_m = _PREV_CMD_WORD_RE.search(prev_slice)
-            prev_cmd = os.path.basename(prev_m.group(1)).lower() if prev_m is not None else ""
             should_redact = False
             if long_name == "proxy-user":
                 should_redact = bool(inner) and (bool(oq) or not _CLI_FLAG_LIKE_RE.match(inner))
-            elif ":" in inner or _ENC_RED_PREFIX_RE.match(inner):
+            elif ":" in inner or (inner and inner[0] == "[" and _ENC_RED_PREFIX_RE.match(inner)):
                 should_redact = True
             elif long_name == "user":
-                if prev_cmd in _CRED_SHORT_U_CMDS and bool(inner):
+                if bool(inner) and _has_cred_prev_cmd(text, m.start()):
                     should_redact = True
             elif (
                 is_short
                 and short_sep
-                and prev_cmd in _CRED_SHORT_U_CMDS
                 and bool(inner)
                 and not inner.startswith("-")
+                and _has_cred_prev_cmd(text, m.start())
             ):
                 should_redact = True
             # Note: attached '-uuser:pass' has ':' (caught above); '-uid' / '-utf8' / 'python -u script.py' preserved.
@@ -1504,18 +1614,10 @@ def _redact_cli_flags(text: str) -> str:
                 out.append(cq)
                 pos = end
             else:
-                if _ENC_RED_PREFIX_RE.match(inner) and end < length and text[end] in (" ", "\t"):
-                    nxt_start = end + 1
-                    while nxt_start < length and text[nxt_start] in (" ", "\t"):
-                        nxt_start += 1
-                    nxt_end = _consume_token_with_brackets(text, nxt_start, stop_finder)
-                    nxt_tok = text[nxt_start:nxt_end]
-                    if (
-                        nxt_tok
-                        and not nxt_tok.startswith("-")
-                        and _DBL_SLASH_RE.search(nxt_tok) is None
-                    ):
-                        end = nxt_end
+                if inner and inner[0] == "[" and _ENC_RED_PREFIX_RE.match(inner):
+                    end = _consume_redacted_smuggled_tail(
+                        text, end, stop_finder, allow_colon=True
+                    )
                 out.append(REDACTED)
                 pos = end
             m = _CLI_USER_FLAG_RE.search(text, pos)
@@ -1537,11 +1639,21 @@ def _redact_dotted_token(m: Match[str]) -> str:
 
 
 def _redact_prefixed_and_dotted(text: str) -> str:
-    if "hooks.slack.com" in text.lower():
+    low = text.lower()
+    if "hooks.slack.com" in low:
         text = _SLACK_WEBHOOK_RE.sub(lambda m: m.group(1) + REDACTED, text)
+    if "discord" in low and "webhooks" in low:
+        text = _DISCORD_WEBHOOK_RE.sub(lambda m: m.group(1) + REDACTED, text)
     if "_" in text or "-" in text or "." in text or "AIza" in text or "A" in text:
         text = _PREFIXED_TOKEN_RE.sub(REDACTED, text)
-    if "MII" in text or "MHcCAQEE" in text or "308" in text:
+    if (
+        "MII" in text
+        or "MHc" in text
+        or "MIG" in text
+        or "MC4" in text
+        or "MD4" in text
+        or "308" in text
+    ):
         text = _DER_KEY_RE.sub(REDACTED, text)
     if "." in text:
         text = _DOTTED_RUN_RE.sub(_redact_dotted_token, text)

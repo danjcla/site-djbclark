@@ -575,6 +575,10 @@ def _build_secret_probes() -> list[tuple[str, str, list[str]]]:
     pem_body = _j("abc", "def", "123", "456") * 3
     putty_hdr = _j("PuTTY-", "User-Key-File-3", ": ssh-ed25519")
     der_b64 = _j("MIIE", "owIB", "AAKCAQ") + "a" * 44
+    der_b64_pkcs8 = _j("MIIE", "vQIBADAN", "BgkqhkiG", "0123456789abcdef")
+    der_b64_ec = _j("MIGH", "AgEA", "MBMGByqGSM49", "AgEGCCqGSM49AwEH")
+    der_b64_ed = _j("MC4C", "AQAw", "BQYDK2VwBCIE", "abcdef0123456789")
+    der_b64_miid = _j("MIID", "vQIBADAN", "BgkqhkiG", "0123456789abcdef")
     der_hex = _j("3082", "010a", "020100") + "ab" * 24
 
     gh_tok = _j("g", "hp_", "z9y8x7w6" * 3)
@@ -583,6 +587,8 @@ def _build_secret_probes() -> list[tuple[str, str, list[str]]]:
     ant_tok = _j("sk", "-ant-", "ef56gh78" * 3)
     raw_sk = _j("sk", "-", "qwert12345" * 2)
     stripe_tok = _j("sk", "_live_", "99aa88bb77cc")
+    pypi_tok = _j("py", "pi-", "AgEI", "cHlwaS5vcmc", "a1b2c3d4" * 4)
+    sendgrid_tok = _j("SG", ".", "abcdefghij12", ".", "zyxwvutsrq98")
     xai_tok = _j("xai", "-", "1234abcd" * 2)
     gl_tok = _j("gl", "pat-", "5566aabb" * 2)
     google_oauth = _j("ya", "29.", "mnbv0987" * 2)
@@ -592,8 +598,25 @@ def _build_secret_probes() -> list[tuple[str, str, list[str]]]:
     slack_app = _j("xapp", "-1-", "999-888-777-666")
     aiza_tok = _j("AI", "za", "k" * 35)
     aws_key = _j("AK", "IA", "ABCDEFGHIJKLMNOP")
+    disc_19 = _j("M", "a" * 18, ".", "b" * 6, ".", "c" * 32)
     disc_m = _j("M", "a" * 23, ".", "b" * 6, ".", "c" * 25)
+    disc_o = _j("O", "a" * 25, ".", "b" * 6, ".", "c" * 32)
     disc_mfa = _j("mfa", ".", "d" * 24)
+    disc_wh_id = _j("1234567890", "12345678")
+    disc_wh_tok = _j("ab12", "cd34") * 5
+    disc_wh = _j("https://", "discord.com", "/api/webhooks/", disc_wh_id, "/", disc_wh_tok)
+    disc_wh_app = _j("https://", "discordapp.com", "/api/webhooks/", disc_wh_id, "/", disc_wh_tok)
+    disc_wh_esc = _j(
+        "https:\\/\\/", "discord.com", "\\/api\\/webhooks\\/", disc_wh_id, "\\/", disc_wh_tok
+    )
+    disc_wh_pct = _j(
+        "https%3a%2f%2f",
+        "discord.com",
+        "%2fapi%2fwebhooks%2f",
+        disc_wh_id,
+        "%2f",
+        disc_wh_tok,
+    )
     jwt_tok = _j("ey", "JhbGciOi", ".", "ey", "JzdWIiOi", ".", "sig", "123456")
     slack_hook_secret = _j("T000", "/B000/", "x1y2z3w4")
     slack_hook = _j("https://", "hooks.slack.com", "/services/", slack_hook_secret)
@@ -607,6 +630,11 @@ def _build_secret_probes() -> list[tuple[str, str, list[str]]]:
         ("pem_unterminated", _j(pem_hdr, "\n", pem_body), [pem_body]),
         ("putty", _j(putty_hdr, "\nEncryption: none\nKey: ", pw, "\n\nok"), [pw]),
         ("der_b64", _j("blob ", der_b64, " end"), [der_b64]),
+        ("der_b64_pkcs8", _j("blob ", der_b64_pkcs8, " end"), [der_b64_pkcs8]),
+        ("der_b64_pkcs8_eq", _j("key=", der_b64_pkcs8), [der_b64_pkcs8]),
+        ("der_b64_ec", _j("ec ", der_b64_ec, " end"), [der_b64_ec]),
+        ("der_b64_ed", _j("ed ", der_b64_ed, " end"), [der_b64_ed]),
+        ("der_b64_miid", _j("miid ", der_b64_miid, " end"), [der_b64_miid]),
         ("der_hex", _j("hex ", der_hex, " end"), [der_hex]),
         ("hdr_auth_multispace", _j("Authorization:   Bearer   ", val), [val]),
         ("hdr_auth_obs_fold", _j("Authorization: Bearer\n\t", val, "\nX-Ok: 1"), [val]),
@@ -617,10 +645,14 @@ def _build_secret_probes() -> list[tuple[str, str, list[str]]]:
         ("hdr_x_goog_sig", _j("X-Goog-Signature: ", val), [val]),
         ("hdr_x_amz_sig", _j("X-Amz-Signature: ", val), [val]),
         ("hdr_private_token", _j("Private-Token: ", val), [val]),
+        ("hdr_api_key_sp", _j("API ", "Key: ", pw), [pw]),
+        ("hdr_api_key_multispace", _j("API  ", "Key: ", pw), [pw]),
         ("hdr_api_key_quoted", _j('{"api-key": "', val, '", "ok": 1}'), [val]),
         ("hdr_auth_json_esc", _j('{\\"Authorization\\": \\"Bearer ', val, '\\", \\"ok\\": 1}'), [val]),
         ("scheme_bearer", _j("failed Bearer ", val), [val]),
+        ("scheme_bearer_prose", _j("error using Bearer ", pw, " for call"), [pw]),
         ("scheme_basic", _j("header Basic ", val), [val]),
+        ("scheme_basic_prose", _j("got Basic ", pw, " failure"), [pw]),
         ("scheme_digest", _j('Digest username="u", response="', val, '"'), [val]),
         ("scheme_hawk", _j('Hawk id="u", mac="', val, '"'), [val]),
         ("scheme_sigv4", _j("AWS4-HMAC-SHA256 Credential=abc, Signature=", val), [val]),
@@ -642,6 +674,12 @@ def _build_secret_probes() -> list[tuple[str, str, list[str]]]:
         ("uri_raw", _j("https://", usr, ":", pw, "@e.example/p"), [pw]),
         ("uri_at_in_pw", _j("https://", usr, ":p@ss", pw, "@e.example/p"), [pw]),
         ("uri_slash_in_pw", _j("https://", usr, ":p/", pw, "@e.example/p"), [pw]),
+        ("slash_only_pw", _j("https://", usr, ":/", pw, "@e.example"), [pw]),
+        ("slash_only_pw_bs", _j("https://", usr, ":\\/", pw, "@e.example"), [pw]),
+        ("slash_only_pw_pct", _j("https://", usr, ":%2f", pw, "@e.example"), [pw]),
+        ("slash_only_pw_dbl", _j("https://", usr, "://", pw, "@e.example"), [pw]),
+        ("slash_only_pw_empty_host", _j("https:///", pw, "@e.example"), [pw]),
+        ("at_slash_bare", _j("https://@/", pw, "@e.example"), [pw]),
         ("uri_pct1", _j("next=https%3A%2F%2F", usr, "%3A", pw, "%40e.example%2Fp"), [pw]),
         ("uri_pct2", _j("next=https%253A%252F%252F", usr, "%253A", pw, "%2540e.example"), [pw]),
         ("uri_bs_scheme", _j("https:\\/\\/", usr, ":", pw, "@e.example\\/p"), [pw]),
@@ -652,15 +690,26 @@ def _build_secret_probes() -> list[tuple[str, str, list[str]]]:
         ("eq_dbl_slash_red", _j("eq_dbl_slash_r=//[REDACTED] ", pw, "@e.example"), [pw]),
         ("bare_user_pass", _j(usr, ":", pw, "@e.example"), [pw]),
         ("smug_uri_space", _j("https://[REDACTED] ", pw, "@e.example"), [pw]),
+        ("red_smug_at_slash", _j("https://[REDACTED]@/", pw, "@e.example/a"), [pw]),
+        ("red_smug_at_slash_pct", _j("https://[REDACTED]%40%2f", pw, "%40e.example/a"), [pw]),
         ("smug_dbl_slash_space", _j("// [REDACTED] ", pw, "@e.example"), [pw]),
         ("smug_dbl_slash_attached", _j("// [REDACTED]", pw, "@e.example"), [pw]),
         ("smug_double_bracket", _j("https://[[REDACTED]]:", pw, "@e.example"), [pw]),
         ("smug_red_suffix", _j("token=[REDACTED]", pw), [pw]),
+        ("smug_dbl_bracket_eq_sp", _j("token=[[REDACTED]] ", pw), [pw]),
+        ("red_smug_tok_sp_eq", _j("token=[REDACTED] ", pw), [pw]),
+        ("red_smug_tok_sp_eq_q", _j("https://e.example/p?token=[REDACTED] ", pw, "&ok=1"), [pw]),
+        ("red_smug_tok_sp_scheme", _j("Token [REDACTED] ", pw), [pw]),
         ("smug_bearer_space", _j("Bearer [REDACTED] ", pw), [pw]),
+        ("smug_basic_space", _j("Basic [REDACTED] ", pw), [pw]),
         ("smug_flag_space", _j("--token [REDACTED] ", pw), [pw]),
+        ("smug_user_space_colon", _j("cu", "rl -u [REDACTED] ", usr, ":", pw), [pw]),
         ("smug_header_fold", _j("Authorization: [REDACTED]\n  ", pw), [pw]),
         ("cli_token", _j("tool --token ", val), [val]),
         ("cli_token_url", _j("cu", "rl --token ", val, " https://e.example"), [val]),
+        ("cli_oauth2_bearer", _j("cu", "rl --oauth2-bearer ", pw, " https://e.example"), [pw]),
+        ("cli_oauth2_bearer_eq", _j("cu", "rl --oauth2-bearer=", pw), [pw]),
+        ("cli_oauth_token", _j("cu", "rl --oauth-token ", pw, " https://e.example"), [pw]),
         ("cli_api_key_eq", _j("tool --api-key=", val), [val]),
         ("cli_password_quoted", _j('tool --password "', pw, ' arg"'), [pw]),
         ("cli_user_colon", _j("cu", "rl --user ", usr, ":", pw, " https://e.example"), [pw]),
@@ -675,6 +724,8 @@ def _build_secret_probes() -> list[tuple[str, str, list[str]]]:
         ("tok_ant", ant_tok, [ant_tok]),
         ("tok_sk", raw_sk, [raw_sk]),
         ("tok_stripe", stripe_tok, [stripe_tok]),
+        ("tok_pypi", pypi_tok, [pypi_tok]),
+        ("tok_sendgrid", sendgrid_tok, [sendgrid_tok]),
         ("tok_xai", xai_tok, [xai_tok]),
         ("tok_gl", gl_tok, [gl_tok]),
         ("tok_google_oauth", google_oauth, [google_oauth]),
@@ -684,8 +735,14 @@ def _build_secret_probes() -> list[tuple[str, str, list[str]]]:
         ("tok_slack_app", slack_app, [slack_app]),
         ("tok_aiza", aiza_tok, [aiza_tok]),
         ("tok_aws", aws_key, [aws_key]),
+        ("tok_disc_19", disc_19, [disc_19]),
         ("tok_disc_m", disc_m, [disc_m]),
+        ("tok_disc_o", disc_o, [disc_o]),
         ("tok_disc_mfa", disc_mfa, [disc_mfa]),
+        ("tok_disc_wh", disc_wh, [disc_wh_id, disc_wh_tok]),
+        ("tok_disc_wh_app", disc_wh_app, [disc_wh_id, disc_wh_tok]),
+        ("tok_disc_wh_esc", disc_wh_esc, [disc_wh_id, disc_wh_tok]),
+        ("tok_disc_wh_pct", disc_wh_pct, [disc_wh_id, disc_wh_tok]),
         ("tok_jwt", jwt_tok, [jwt_tok]),
         ("tok_slack_hook", slack_hook, [slack_hook_secret]),
         ("tok_slack_hook_esc", slack_hook_esc, [slack_hook_secret]),
@@ -708,6 +765,26 @@ def test_sanitizer_redaction_and_idempotency() -> None:
         assert f1 == f2, f"format not idempotent: {name}"
 
 
+def test_sanitizer_standalone_scheme_exact_idempotency() -> None:
+    pw = _j("s3cr3t", "Z9xQ7", "mK2p")
+    assert (
+        MOD.sanitize_diagnostic(_j("error using Bearer ", pw, " for call"))
+        == "error using Bearer [REDACTED] for call"
+    )
+    assert (
+        MOD.sanitize_diagnostic(_j("got Basic ", pw, " failure"))
+        == "got Basic [REDACTED] failure"
+    )
+    assert (
+        MOD.sanitize_diagnostic(_j("token=[REDACTED] ", pw, " status=ok"))
+        == "token=[REDACTED] status=ok"
+    )
+    assert (
+        MOD.sanitize_diagnostic(_j("https://[REDACTED]@/", pw, "@e.example/a"))
+        == "https://[REDACTED]@e.example/a"
+    )
+
+
 def test_sanitizer_ansi_and_controls() -> None:
     raw = "a\x1b[31mred\x1b[0m\x1b]52;c;QUJD\x07 \x9b32m \x9d0;t\x9c \u202e \u200b \ufeff \ud800 \x00 \x7f\nb\tc\r\nd\u2028e\u2029f"
     cleaned = MOD.sanitize_diagnostic(raw)
@@ -722,7 +799,10 @@ def test_sanitizer_preserves_benign_strings() -> None:
         _j("git", "@github.com:org/repo.git"),
         "https://example.com/path?foo=bar",
         "https://example.com/@alice",
+        "https://example.com/@alice/post",
         "https://example.com:8080/@alice",
+        "https://example.com:8080/users/@alice",
+        "https://[REDACTED]@example.com/path/@alice",
         _j("mail", "to:alice@example.com"),
         "exit code=0 status=ok",
         "python -u script.py",
@@ -735,7 +815,14 @@ def test_sanitizer_preserves_benign_strings() -> None:
         "Basic auth failed",
         "Digest mismatch",
         "token expired",
+        "error using Bearer [REDACTED] for call",
+        "got Basic [REDACTED] failure",
+        "tool --token [REDACTED] output",
+        "curl -u [REDACTED] https://example.com",
+        "curl --oauth2-bearer [REDACTED] https://example.com",
+        "token=[REDACTED] status=ok",
         'Authorization: ""',
+        "API Key: ",
         "password: null",
         "secret: true",
         "--token --other-flag",
@@ -758,6 +845,12 @@ def test_sanitizer_linear_time_probes() -> None:
         ("https_ats_up_8k", "https://" + _j("u", ":p@") * 8000 + "host"),
         ("https_ats_raw_8k", "https://" + "a@" * 8000 + "host"),
         ("https_tail_100k", "https://example.com/" + "a" * 100000 + "@alice"),
+        ("50k_basic", "Basic " + "a" * 50000),
+        ("50k_json_esc", '{\\"a\\": \\"b\\"} ' * 3846),
+        ("enc_https_bare_at_50k", "https%3A%2F%2F" + "a" * 50000 + "%40h"),
+        ("dbl_bracket_red_50k", "token=[[REDACTED]] " * 2631),
+        ("50k_cli_u", "-u " * 16666),
+        ("red_tok_sp_50k", "token=[REDACTED] ok " * 2500),
     ]
     for name, payload in probes:
         t0 = time.monotonic()
