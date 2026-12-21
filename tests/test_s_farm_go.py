@@ -655,6 +655,128 @@ def test_sanitizer_core_secrets_and_extra_url_smuggling_probes() -> None:
         ("st_hawk_q", _join('{"m": "', _SCH_HAWK, ' id=\\"h123\\", mac=\\"', sec, '\\""}'), (sec,)),
         ("two_uris_concat", _join(_SCHEME_HTTPS, "alice:", sec, "@", _SCHEME_HTTPS, "bob:", sec2, "@example.com/p"), ("alice", sec, "bob", sec2)),
         ("bare_at_pair", _join(_SCHEME_HTTPS, "@", _SCHEME_HTTPS, "@"), ()),
+        ("uri_proto_rel_1", _join("//alice:", sec, "@example.test/v1"), ("alice", sec)),
+        ("uri_proto_rel_2", _join("//", sec, "@example.test/v1"), (sec,)),
+        ("uri_proto_rel_3", _join("//alice:", sec, "@/path"), ("alice", sec)),
+        ("uri_proto_rel_4", _join("url=//alice:", sec, "@example.test/v1"), ("alice", sec)),
+        ("uri_proto_rel_5", _join("//alice:/@example.test/v1"), ("alice:",)),
+        ("uri_proto_rel_enc", _join("next=", urllib.parse.quote(_join("//alice:", sec, "@example.test/v1"), safe="")), (sec,)),
+        ("uri_proto_rel_pair", _join("//@", "//@"), ()),
+        (
+            "pfx_discord_m",
+            _join(
+                "err ",
+                "MT",
+                "IzND",
+                "U2Nzg5",
+                "MDEy",
+                "MzQ1Njc4",
+                ".",
+                "AbCd",
+                "Ef",
+                ".",
+                "0123",
+                "4567",
+                "89ab",
+                "cdef",
+                "0123",
+                "4567",
+                "89a",
+            ),
+            (
+                _join(
+                    "MT",
+                    "IzND",
+                    "U2Nzg5",
+                    "MDEy",
+                    "MzQ1Njc4",
+                    ".",
+                    "AbCd",
+                    "Ef",
+                    ".",
+                    "0123",
+                    "4567",
+                    "89ab",
+                    "cdef",
+                    "0123",
+                    "4567",
+                    "89a",
+                ),
+            ),
+        ),
+        (
+            "pfx_discord_o",
+            _join(
+                "err ",
+                "OD",
+                "QzMj",
+                "EwOTg3",
+                "NjU0",
+                "MzIxMDk4",
+                "AB",
+                ".",
+                "ZyXw",
+                "12",
+                ".",
+                "fedc",
+                "ba98",
+                "7654",
+                "3210",
+                "fedc",
+                "ba98",
+                "7654",
+                "3210",
+                "abcdef",
+            ),
+            (
+                _join(
+                    "OD",
+                    "QzMj",
+                    "EwOTg3",
+                    "NjU0",
+                    "MzIxMDk4",
+                    "AB",
+                    ".",
+                    "ZyXw",
+                    "12",
+                    ".",
+                    "fedc",
+                    "ba98",
+                    "7654",
+                    "3210",
+                    "fedc",
+                    "ba98",
+                    "7654",
+                    "3210",
+                    "abcdef",
+                ),
+            ),
+        ),
+        (
+            "pfx_discord_mfa",
+            _join("err ", "mf", "a.", "Ab12" * 16),
+            (_join("mf", "a.", "Ab12" * 16),),
+        ),
+        ("bearer_dquote_tok", _join("got ", _SCH_BEARER, ' "', sec, '"'), (sec,)),
+        ("bearer_squote_tok", _join("got ", _SCH_BEARER, " '", sec, "'"), (sec,)),
+        ("bearer_dquote_esc", _join('{"m": "', _SCH_BEARER, ' \\"', sec, '\\""}'), (sec,)),
+        ("basic_dquote_tok", _join("got ", _SCH_BASIC, ' "', basic_b64, '"'), (basic_b64,)),
+        ("bearer_dquote_smug", _join(_SCH_BEARER, ' "[REDACTED]" ', sec), (sec,)),
+        ("bearer_dquote_unclosed", _join("got ", _SCH_BEARER, ' "', sec), (sec,)),
+        ("cli_token_flag", _join("cmd --to", "ken ", sec), (sec,)),
+        ("cli_token_flag_q", _join("cmd --to", 'ken "', sec, '"'), (sec,)),
+        ("cli_token_flag_sq", _join("cmd --to", "ken '", sec, "'"), (sec,)),
+        ("cli_token_flag_esc", _join('{"c": "cmd --to', 'ken \\"', sec, '\\""}'), (sec,)),
+        ("cli_token_flag_start", _join("--to", "ken ", sec), (sec,)),
+        ("cli_token_flag_dbl", _join("cmd --to", "ken [[REDACTED]]", sec), (sec,)),
+        ("cli_pass_flag", _join("cmd --", _K_PW, " ", sec), (sec,)),
+        ("cli_secret_flag", _join("cmd --sec", "ret ", sec), (sec,)),
+        ("cli_access_token_flag", _join("cmd --access-to", "ken ", sec), (sec,)),
+        ("cli_api_key_eq", _join("cmd --api-", "key=", sec), (sec,)),
+        ("cli_api_key_eq_q", _join("cmd --api-", 'key="', sec, '"'), (sec,)),
+        ("cli_api_key_eq_start", _join("--api-", "key=", sec), (sec,)),
+        ("cli_api_key_single_dash", _join("cmd -api-", "key=", sec), (sec,)),
+        ("cli_token_eq", _join("cmd --to", "ken=", sec), (sec,)),
     ]
 
     assert len(core_probes) >= 46
@@ -679,7 +801,27 @@ def test_sanitizer_core_secrets_and_extra_url_smuggling_probes() -> None:
     assert go.sanitize_diagnostic(_join(_HDR_AUTH, ': "[REDACTED]"')) == _join(_HDR_AUTH, ': "[REDACTED]"')
     assert go.sanitize_diagnostic(_join("(", _HDR_AUTH, ': "[REDACTED]")')) == _join("(", _HDR_AUTH, ': "[REDACTED]")')
     assert '"ok\\": 1' in go.sanitize_diagnostic(_join('{\\"', _HDR_AUTH, '\\": \\"', _SCH_BEARER, " ", sec, '\\", \\"ok\\": 1}'))
-    for benign_extra in ("a hawk flew over the ridge", "key: value", "code: 200", "state: ready", "session: expired"):
+    for benign_extra in (
+        "a hawk flew over the ridge",
+        "key: value",
+        "code: 200",
+        "state: ready",
+        "session: expired",
+        "//example.com/@alice/post",
+        "//example.com:8443/@alice/post",
+        "///srv/alice@example.com/doc",
+        "// comment alice@example.com",
+        _join(_SCHEME_HTTPS, "example.com/a//alice@example.com"),
+        "cmd --state ready",
+        "cmd --code 200",
+        "cmd --key value",
+        "cmd --token --help",
+        _join('{"m": "', _SCH_BEARER, ' ", "ok": 1}'),
+        _join('{"m": "', _SCH_BEARER, ' \\"[REDACTED]\\" ok"}'),
+        _join("got ", _SCH_BEARER, ' "scheme"'),
+        _join("cmd --to", "ken [REDACTED] ", _SCHEME_HTTPS, "example.com"),
+        "MyShort.mod.name",
+    ):
         assert go.sanitize_diagnostic(benign_extra) == benign_extra
     # Truncation never splits [REDACTED].
     trunc = go.sanitize_diagnostic(_join(_K_PW, "=", sec), max_len=len(_K_PW) + 7)
@@ -758,6 +900,8 @@ def test_sanitizer_benign_preservation() -> None:
 
 def test_sanitizer_adversarial_linear_time() -> None:
     pem_h = _join(_PEM_OPEN, _PEM_TAIL_PK)
+    enc_https_at = urllib.parse.quote(_SCHEME_HTTPS + "@", safe="")
+    enc2_https_at = urllib.parse.quote(enc_https_at, safe="")
     adv_inputs = [
         "\x1b[31;" * 15000,
         "\x1b]0;" + "a" * 60000,
@@ -787,6 +931,9 @@ def test_sanitizer_adversarial_linear_time() -> None:
         "token=" + "[" * 50000,
         "token=[[REDACTED]]" * 2800,
         _join(_HDR_AUTH, ': "[REDACTED]" ') + "a" * 50000,
+        "M" * 60000,
+        _join(_SCH_BEARER, ' "x ') * 5000,
+        _join("--to", "ken ") * 6250,
     ]
     assert len(adv_inputs) >= 18
     for idx, sample in enumerate(adv_inputs):
@@ -798,12 +945,26 @@ def test_sanitizer_adversarial_linear_time() -> None:
 
     bare_at_50k = (_SCHEME_HTTPS + "@") * 5555
     bare_at_100k = (_SCHEME_HTTPS + "@") * 11111
+    enc_bare_at_50k = enc_https_at * 2941
+    enc_bare_at_100k = enc_https_at * 5882
+    enc2_bare_at_50k = enc2_https_at * 2000
+    enc2_bare_at_100k = enc2_https_at * 4000
     ats_up_8k = (_SCHEME_HTTPS + "u:p@") * 8000
     assert go._find_uri_auth_limit(bare_at_50k, len(_SCHEME_HTTPS)) == len(_SCHEME_HTTPS) + 6
     for label, sample in (
         ("https_bare_at_50k", bare_at_50k),
         ("https_bare_at_100k", bare_at_100k),
+        ("enc_https_bare_at_50k", enc_bare_at_50k),
+        ("enc_https_bare_at_100k", enc_bare_at_100k),
+        ("enc2_https_bare_at_50k", enc2_bare_at_50k),
+        ("enc2_https_bare_at_100k", enc2_bare_at_100k),
         ("https_ats_up_8k", ats_up_8k),
+        ("proto_rel_bare_at_50k", "//@" * 16666),
+        ("proto_rel_a_50k", "//a" * 16666),
+        ("proto_rel_colon_at_50k", "//:@" * 12500),
+        ("proto_rel_slashes_50k", "//" * 25000 + "@"),
+        ("enc_chained_no_at_50k", "%3A%2F%2Fa" * 5000),
+        ("enc_ats_up_50k", urllib.parse.quote(_SCHEME_HTTPS + "u:p@", safe="") * 2272),
     ):
         t0 = time.perf_counter()
         out = go.sanitize_diagnostic(sample)

@@ -263,6 +263,7 @@ _YAML_COLON_EXCLUDE = _JSON_ONLY_QUOTED_KEYS | frozenset(
         "sig",
     }
 )
+_CLI_FLAG_EXCLUDE = _JSON_ONLY_QUOTED_KEYS | frozenset({"auth", "key", "session"})
 _KEY_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-")
 _SCHEME_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+.-")
 _KV_STOPS = frozenset(" \t\n\r'\"<>)}`\\|&;,]")
@@ -279,8 +280,12 @@ _PCT_DELIM_CODES = {
 }
 _PCT_DELIM_LAST = frozenset("36bBdDfF")
 _NEEDS_STRIP_RE = re.compile(r"[^\x20-\x7e]")
-_URI_AUTH_STOP_RE = re.compile(r"\[REDACTED\]|['\"`<>?#)\]},;\\ ]|://")
-_URI_SCHEME_RE = re.compile(r"(?:\[REDACTED\]|(?<![A-Za-z0-9+.-])[A-Za-z][A-Za-z0-9+.-]{0,63})://")
+_URI_AUTH_STOP_RE = re.compile(r"\[REDACTED\]|['\"`<>?#)\]},;\\ ]|://|(?<![:/])//")
+_URI_SCHEME_RE = re.compile(
+    r"(?:\[REDACTED\]|(?<![A-Za-z0-9+.-])[A-Za-z][A-Za-z0-9+.-]{0,63})://|(?<![A-Za-z0-9+.-:/\\])//"
+)
+_ENC1_AUTH_STOP_RE = re.compile(r"['\"`<>?#)\]},;\\ ]|%(?:3[fb]|2[36]|3a%2f%2f)")
+_ENC2_AUTH_STOP_RE = re.compile(r"['\"`<>?#)\]},;\\ ]|%25(?:3[fb]|2[36]|3a%252f%252f)")
 _REDACTED_AT = _REDACTED + "@"
 _BARE_CRED_DELIMS = frozenset(" '\"`<>?#)]},;\\=")
 _BARE_CRED_DELIM_OR_SLASH_RE = re.compile(r"['\"`<>?#)\]},;\\ =/]")
@@ -343,6 +348,10 @@ _TOKEN_PREFIX_RE = re.compile(
     + r"[A-Za-z0-9_-]{6,}\."
     + _join("e", "yJ")
     + r"[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}"
+    + r"|[MNO][A-Za-z0-9_-]{22,}\.[A-Za-z0-9_-]{6,7}\.[A-Za-z0-9_-]{24,}"
+    + "|"
+    + _join("mf", "a.")
+    + r"[A-Za-z0-9_-]{60,}"
     + "|"
     + _join("hooks.", "slack.", "com/", "serv", "ices/")
     + r"[A-Za-z0-9]+/[A-Za-z0-9]+/[A-Za-z0-9_-]+"
@@ -519,10 +528,6 @@ def _redact_pem_blocks(text: str) -> str:
     return "".join(out)
 
 
-def _is_uri_auth_delim(ch: str) -> bool:
-    return ch in " '\"`<>?#)]},;\\"
-
-
 def _looks_like_host_with_port(host: str, port_text: str) -> bool:
     if not host or not port_text or not (1 <= len(port_text) <= 5):
         return False
@@ -552,7 +557,7 @@ def _find_uri_auth_limit(text: str, start: int) -> int:
         if ch == "[":
             i = match.end()
             continue
-        if ch == ":":
+        if ch == ":" or ch == "/":
             seg = text[scan_from:ms]
             if not seen_at and "@" in seg:
                 seen_at = True
@@ -569,7 +574,7 @@ def _find_uri_auth_limit(text: str, start: int) -> int:
 
 
 def _redact_uri_creds(text: str) -> str:
-    if "://" not in text:
+    if "://" not in text and "//" not in text:
         return text
     out: list[str] = []
     out_append = out.append
@@ -606,7 +611,7 @@ def _redact_uri_creds(text: str) -> str:
             if mch == "[":
                 scan_i = m_stop.end()
                 continue
-            if mch == ":":
+            if mch == ":" or mch == "/":
                 seg = text[scan_from:ms]
                 if not seen_at and "@" in seg:
                     seen_at = True
@@ -683,55 +688,77 @@ def _redact_encoded_uri_creds(text: str) -> str:
     lower = text.translate(_ASCII_LOWER_TABLE)
     if "%3a%2f%2f" not in lower and "%253a%252f%252f" not in lower:
         return text
-    for sep_tok, slash_tok, at_tok, stop_toks in (
-        ("%3a%2f%2f", "%2f", "%40", ("%3f", "%23", "%26", "%3b")),
-        ("%253a%252f%252f", "%252f", "%2540", ("%253f", "%2523", "%2526", "%253b")),
+    for sep_tok, slash_tok, at_tok, colon_tok, stop_re in (
+        ("%3a%2f%2f", "%2f", "%40", "%3a", _ENC1_AUTH_STOP_RE),
+        ("%253a%252f%252f", "%252f", "%2540", "%253a", _ENC2_AUTH_STOP_RE),
     ):
         if sep_tok not in lower:
             continue
         out: list[str] = []
+        out_append = out.append
         pos = 0
         no_at_until = 0
         n = len(text)
         sep_len = len(sep_tok)
         slash_len = len(slash_tok)
         at_len = len(at_tok)
-        colon_tok = "%3a" if sep_tok == "%3a%2f%2f" else "%253a"
         colon_len = len(colon_tok)
+        find_lower = lower.find
+        rfind_lower = lower.rfind
+        stop_search = stop_re.search
         while pos < n:
-            sep = lower.find(sep_tok, pos)
+            sep = find_lower(sep_tok, pos)
             if sep < 0:
-                out.append(text[pos:])
+                out_append(text[pos:])
                 break
             auth_start = sep + sep_len
             if auth_start < no_at_until:
-                out.append(text[pos:auth_start])
+                out_append(text[pos:auth_start])
                 pos = auth_start
                 continue
-            limit = auth_start
-            st_len = 3 if sep_len == 9 else 5
-            stop_set = frozenset(stop_toks)
-            while limit < n and not _is_uri_auth_delim(text[limit]):
-                if text[limit] == "%" and lower[limit : limit + st_len] in stop_set:
+            scan_i = auth_start
+            scan_from = auth_start
+            seen_at = False
+            seen_slash = False
+            seen_chained = False
+            limit = n
+            while scan_i < n:
+                m_stop = stop_search(lower, scan_i)
+                if m_stop is None:
                     break
-                limit += 1
-            at_pos = lower.rfind(at_tok, auth_start, limit)
+                ms = m_stop.start()
+                if lower.startswith(sep_tok, ms):
+                    seg = lower[scan_from:ms]
+                    if not seen_at and at_tok in seg:
+                        seen_at = True
+                    if not seen_slash and slash_tok in seg:
+                        seen_slash = True
+                    if seen_at or seen_slash or seen_chained:
+                        limit = ms
+                        break
+                    seen_chained = True
+                    scan_i = m_stop.end()
+                    scan_from = scan_i
+                    continue
+                limit = ms
+                break
+            at_pos = rfind_lower(at_tok, auth_start, limit)
             if at_pos < 0:
                 no_at_until = max(no_at_until, limit)
-                out.append(text[pos:auth_start])
+                out_append(text[pos:auth_start])
                 pos = auth_start
                 continue
-            slash_pos = lower.find(slash_tok, auth_start, at_pos)
-            colon_pos = lower.find(colon_tok, auth_start, at_pos)
+            slash_pos = find_lower(slash_tok, auth_start, at_pos)
+            colon_pos = find_lower(colon_tok, auth_start, at_pos)
             if slash_pos >= 0 and (colon_pos < 0 or colon_pos > slash_pos):
                 after_slash = slash_pos + slash_len
                 if after_slash == at_pos:
-                    out.append(text[pos:auth_start])
+                    out_append(text[pos:auth_start])
                     pos = auth_start
                     continue
-                out.append(text[pos:auth_start])
-                out.append(_REDACTED)
-                out.append(text[at_pos : at_pos + at_len])
+                out_append(text[pos:auth_start])
+                out_append(_REDACTED)
+                out_append(text[at_pos : at_pos + at_len])
                 pos = at_pos + at_len
                 continue
             if colon_pos >= 0 and slash_pos >= 0:
@@ -740,18 +767,18 @@ def _redact_encoded_uri_creds(text: str) -> str:
                     after_slash += slash_len
                 if (
                     after_slash != at_pos
-                    and lower.find(slash_tok, slash_pos + slash_len, at_pos) >= 0
+                    and find_lower(slash_tok, slash_pos + slash_len, at_pos) >= 0
                 ):
-                    out.append(text[pos:auth_start])
+                    out_append(text[pos:auth_start])
                     pos = auth_start
                     continue
                 if colon_pos + colon_len > slash_pos:
-                    out.append(text[pos:auth_start])
+                    out_append(text[pos:auth_start])
                     pos = auth_start
                     continue
-            out.append(text[pos:auth_start])
-            out.append(_REDACTED)
-            out.append(text[at_pos : at_pos + at_len])
+            out_append(text[pos:auth_start])
+            out_append(_REDACTED)
+            out_append(text[at_pos : at_pos + at_len])
             pos = at_pos + at_len
         text = "".join(out)
         lower = text.translate(_ASCII_LOWER_TABLE)
@@ -982,6 +1009,31 @@ def _is_bearer_token_candidate(val: str) -> bool:
     return any(ch.isdigit() or ch in "._~+/=-" for ch in val)
 
 
+def _scan_quoted_bearer_token(text: str, bs_start: int, bs_count: int) -> tuple[int, int, int, bool]:
+    """Scan a single quoted Bearer/Basic token value without crossing prose delimiters."""
+    n = len(text)
+    qchar = text[bs_start]
+    val_start = bs_start + 1
+    i = val_start
+    while i < n:
+        ch = text[i]
+        if ch == qchar:
+            run = 0
+            k = i - 1
+            while k >= val_start and text[k] == "\\":
+                run += 1
+                k -= 1
+            if bs_count == 0:
+                if run % 2 == 0:
+                    return val_start, i, i + 1, True
+            elif run == bs_count:
+                return val_start, i - bs_count, i + 1, True
+        elif ch in " \t\r\n,;{}|()<>":
+            return val_start, i, i, False
+        i += 1
+    return val_start, n, n, True
+
+
 def _redact_standalone_auth(text: str) -> str:
     lower = text.translate(_ASCII_LOWER_TABLE)
     if _join("bea", "rer ") in lower or _join("ba", "sic ") in lower:
@@ -996,6 +1048,44 @@ def _redact_standalone_auth(text: str) -> str:
             mstart, mend = match.start(0), match.end(0)
             bracket_wrapped = mstart > 0 and text[mstart - 1] == "["
             val_start = mend
+            bs_start = val_start
+            while bs_start < n and text[bs_start] == "\\":
+                bs_start += 1
+            bs_count = bs_start - val_start
+            if bs_start < n and text[bs_start] in ('"', "'"):
+                q_val_start, q_val_end, after_q, closed = _scan_quoted_bearer_token(
+                    text, bs_start, bs_count
+                )
+                q_tok = text[q_val_start:q_val_end]
+                is_red = q_tok.startswith("[") and q_tok.lstrip("[").startswith(_REDACTED[1:])
+                if (closed or q_val_end == n or (q_val_end > q_val_start and text[q_val_end] == " ")) and (
+                    is_red or _is_bearer_token_candidate(q_tok)
+                ):
+                    smug_end = after_q
+                    if is_red and closed:
+                        while smug_end < n and text[smug_end] == " ":
+                            look = smug_end + 1
+                            while look < n and text[look] not in " '\"`<>(),;{}|\\":
+                                look += 1
+                            nxt_tok = text[smug_end + 1 : look]
+                            if look > smug_end + 1 and (
+                                _is_bearer_token_candidate(nxt_tok)
+                                or (
+                                    nxt_tok.startswith("[")
+                                    and nxt_tok.lstrip("[").startswith(_REDACTED[1:])
+                                )
+                            ):
+                                smug_end = look
+                            else:
+                                break
+                    out.append(text[pos:q_val_start])
+                    out.append(_REDACTED)
+                    out.append(text[q_val_end:after_q])
+                    pos = smug_end
+                    continue
+                out.append(text[pos:mend])
+                pos = mend
+                continue
             val_end = val_start
             while val_end < n and text[val_end] not in " '\"`<>(),;{}|\\":
                 val_end += 1
@@ -1083,11 +1173,21 @@ def _match_pct_delim(text: str, i: int, n: int) -> tuple[str, int, int]:
     return ch, k + 2, passes
 
 
+def _is_cli_flag_start(text: str, start: int) -> bool:
+    if start >= 2 and text[start - 2] == "-" and text[start - 1] == "-":
+        return start == 2 or not _is_key_char(text[start - 3])
+    if start >= 1 and text[start - 1] == "-":
+        return start == 1 or not _is_key_char(text[start - 2])
+    return False
+
+
 def _has_param_left_boundary(text: str, start: int) -> bool:
     if start == 0:
         return True
     prev = text[start - 1]
     if not _is_key_char(prev):
+        return True
+    if prev == "-" and _is_cli_flag_start(text, start):
         return True
     if start >= 3 and text[start - 3 : start].translate(_ASCII_LOWER_TABLE) in (
         "%3f",
@@ -1159,7 +1259,7 @@ def _scrub_nested_encoded_val(text: str, depth: int) -> str:
     decoded = _unquote_bounded(text)
     if decoded == text:
         return text
-    scrubbed = _redact_uri_creds(decoded) if "://" in decoded else decoded
+    scrubbed = _redact_uri_creds(decoded) if ("://" in decoded or "//" in decoded) else decoded
     scrubbed = _redact_encoded_uri_creds(scrubbed)
     scrubbed = _redact_bare_creds(scrubbed)
     if depth < 2 and (
@@ -1175,7 +1275,14 @@ def _redact_kv_and_query_params(text: str, depth: int = 0) -> str:
     has_eq = "=" in text or "%3d" in lower or "%253d" in lower
     has_quoted_kv = ":" in text and ('"' in text or "'" in text)
     has_colon_kv = ": " in text
-    if not has_eq and not has_quoted_kv and not has_colon_kv:
+    has_cli_flag = (
+        " -" in text
+        or text.startswith("-")
+        or '"-' in text
+        or "'-" in text
+        or "(-" in text
+    )
+    if not has_eq and not has_quoted_kv and not has_colon_kv and not has_cli_flag:
         return text
     out: list[str] = []
     pos = 0
@@ -1292,6 +1399,33 @@ def _redact_kv_and_query_params(text: str, depth: int = 0) -> str:
                     vend = _scan_param_value_end(text, lower, sp)
                     if vend > sp:
                         out.append(text[pos:sp])
+                        out.append(_REDACTED)
+                        pos = vend
+                        continue
+            elif (
+                klower not in _CLI_FLAG_EXCLUDE
+                and _is_cli_flag_start(text, kstart)
+                and sp > kend
+                and sp < n
+            ):
+                bs_val_start = sp
+                while sp < n and text[sp] == "\\":
+                    sp += 1
+                bs_val = sp - bs_val_start
+                if sp < n and text[sp] in ('"', "'"):
+                    vq = text[sp]
+                    vstart = sp + 1
+                    vend, after_vq = _find_closing_quote(text, vstart, bs_val, vq)
+                    out.append(text[pos:vstart])
+                    if vend > vstart:
+                        out.append(_REDACTED)
+                    out.append(text[vend:after_vq])
+                    pos = after_vq
+                    continue
+                if bs_val == 0 and text[bs_val_start] != "-":
+                    vend = _scan_param_value_end(text, lower, bs_val_start)
+                    if vend > bs_val_start:
+                        out.append(text[pos:bs_val_start])
                         out.append(_REDACTED)
                         pos = vend
                         continue
