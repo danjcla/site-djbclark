@@ -466,6 +466,129 @@ def test_run_bounded_command_guards():
     _assert_equal("[REDACTED]" in str(exc_info.value), True)
 
 
+def test_terminate_child_reaps_group_and_guards_double_timeout(tmp_path: Path):
+    # Verify SIGKILL wait() timeout cannot raise out of _terminate_child().
+    class _StuckChild:
+        pid = -1
+
+        def __init__(self) -> None:
+            self.terminated = False
+            self.killed = False
+            self.waits = 0
+
+        def poll(self):
+            return None
+
+        def terminate(self) -> None:
+            self.terminated = True
+
+        def kill(self) -> None:
+            self.killed = True
+
+        def wait(self, timeout=None):
+            self.waits += 1
+            raise subprocess.TimeoutExpired(cmd="stuck", timeout=timeout or 0)
+
+    stuck = _StuckChild()
+    with mock.patch.object(
+        ec.os, "getpgid", side_effect=OSError("no pgid")
+    ), mock.patch.object(
+        ec, "PROCESS_TERMINATE_TIMEOUT_SECONDS", 0.01
+    ):
+        ec._terminate_child(stuck)
+    _assert_equal(stuck.waits, 2)
+
+    # Verify killpg is used when the child is its own process-group leader.
+    class _LeaderChild:
+        pid = 424242
+
+        def __init__(self) -> None:
+            self.waits = 0
+
+        def poll(self):
+            return None
+
+        def terminate(self) -> None:
+            raise AssertionError("terminate() should not be used when killpg succeeds")
+
+        def kill(self) -> None:
+            raise AssertionError("kill() should not be used when killpg succeeds")
+
+        def wait(self, timeout=None):
+            self.waits += 1
+            raise subprocess.TimeoutExpired(cmd="leader", timeout=timeout or 0)
+
+    leader = _LeaderChild()
+    signals_sent: list[tuple[int, int]] = []
+
+    def _fake_killpg(pgid: int, sig: int) -> None:
+        signals_sent.append((pgid, sig))
+
+    with mock.patch.object(
+        ec.os, "getpgid", return_value=leader.pid
+    ), mock.patch.object(
+        ec.os, "killpg", side_effect=_fake_killpg
+    ), mock.patch.object(
+        ec, "PROCESS_TERMINATE_TIMEOUT_SECONDS", 0.01
+    ):
+        ec._terminate_child(leader)
+    _assert_equal(
+        signals_sent,
+        [(leader.pid, ec.signal.SIGTERM), (leader.pid, ec.signal.SIGKILL)],
+    )
+    _assert_equal(leader.waits, 2)
+
+    # Verify a real timed-out parent kills its grandchild in the same session.
+    pid_file = tmp_path / "grandchild.pid"
+    spawn_code = (
+        "import subprocess, sys, time; "
+        "gc = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)']); "
+        f"open({str(pid_file)!r}, 'w').write(str(gc.pid)); "
+        "time.sleep(30)"
+    )
+    with pytest.raises(RuntimeError, match="timed out"):
+        ec._run_bounded_command(
+            [sys.executable, "-c", spawn_code],
+            timeout=0.4,
+            max_stdout=1024,
+            label="py-group",
+        )
+    gc_pid = int(pid_file.read_text(encoding="utf-8").strip())
+    deadline = time.monotonic() + 2.0
+    alive = True
+    while time.monotonic() < deadline:
+        try:
+            os.kill(gc_pid, 0)
+        except ProcessLookupError:
+            alive = False
+            break
+        time.sleep(0.05)
+    _assert_equal(alive, False, "grandchild process should be reaped on timeout")
+
+
+def test_json_dumps_disallows_nan():
+    source = SCRIPT.read_text(encoding="utf-8")
+    tree = ast.parse(source, filename=str(SCRIPT), feature_version=(3, 9))
+    dumps_calls = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and isinstance(node.func.value, ast.Name)
+        and node.func.value.id == "json"
+        and node.func.attr == "dumps"
+    ]
+    _assert_equal(len(dumps_calls) >= 2, True, "expected json.dumps calls in main()")
+    for call in dumps_calls:
+        kw = {k.arg: k.value for k in call.keywords}
+        _assert_equal("allow_nan" in kw, True, "json.dumps must pass allow_nan=False")
+        _assert_equal(
+            isinstance(kw["allow_nan"], ast.Constant) and kw["allow_nan"].value is False,
+            True,
+            "allow_nan must be False",
+        )
+
+
 def _install_stubs(bin_dir: Path, head_sha: str, requisites: list[str], nar_payload: bytes, log_path: Path) -> None:
     git_stub = bin_dir / "git"
     git_stub.write_text(
@@ -769,6 +892,67 @@ def test_sanitize_text_comprehensive_leaks_and_idempotency():
         (_join("tskey-", "auth-", "AbCd", "EfGh", "IjKl", "MnOp", "Qr"), [_join("AbCd", "EfGh", "IjKl")]),
         (_join("AGE-", "SEC", "RET-", "KEY", "-1", "ABCD", "EFGH", "JKLM", "NPQR", "STUV", "WXYZ", "2345"), [_join("ABCD", "EFGH", "JKLM", "NPQR")]),
         (_join("eyJ", "hbGc", "iOiJ", "IUzI", "1NiJ", "9.", "eyJ", "zdWI", "iOiI", "xMjM", "0NTY", "3ODk", "wIn0.", "sign", "atur", "ePar", "t123", "45"), [_join("sign", "atur", "ePar", "t123", "45")]),
+        # Wave 2 core leaks: JSON/YAML KV + DER private-key base64 prefixes.
+        (_join('{"to', 'ken": "', sec, '"}'), [sec]),
+        (_join('{"to', 'ken": "', sec, '", "ok": "1"}'), [sec]),
+        (_join('{"pass', 'word": "', sec, '"}'), [sec]),
+        (_join('{"to', 'ken": "ab\\"', sec, '", "ok": "1"}'), [sec]),
+        (_join("pass", "word: ", sec), [sec]),
+        (_join("pass", "word: ", sec, "\nhost: ok"), [sec]),
+        (_join("pass", "word: [REDACTED] ", sec), [sec]),
+        (_join("pass", "word: [[REDACTED]] ", sec), [sec]),
+        (_join("ke", "y=", "MII", "Evg", "IBADANBgkqhkiG9w0BAQEFAASCBK", sec, "A" * 34), [sec]),
+        (_join("ke", "y=", "MC4C", "AQAw", "BQYDK2VwBCIEI", sec, "A" * 24), [sec]),
+        (_join("ke", "y=", "MIGH", "AgEA", "MBMGByqGSM49AgEGCCqGSM49AwEH", sec, "A" * 16), [sec]),
+        (_join("ke", "y=", "MHcC", "AQEEI", sec, "A" * 32), [sec]),
+        # Wave 2 extra leaks: smuggling, slash-only, @/ bare/pct/raw, nocolon apikey, escaped JSON KV.
+        (_join("ht", "tps://[REDACTED]@/", sec, "@example.com/a"), [sec]),
+        (_join("ht", "tps://[REDACTED]/", sec, "@example.com/a"), [sec]),
+        (_join("ht", "tps://[REDACTED]%2F", sec, "@example.com/a"), [sec]),
+        (_join("ht", "tps://[REDACTED]%252F", sec, "%40example.com/a"), [sec]),
+        (_join("ht", "tps://[REDACTED]/@/", sec, "@example.com/a"), [sec]),
+        (_join("ht", "tps://user:[REDACTED]/", sec, "@example.com/a"), [sec]),
+        (_join("ht", "tps://user:[REDACTED]@/", sec, "@example.com/a"), [sec]),
+        (_join("ht", "tps:// [REDACTED] /", sec, "@example.com/a"), [sec]),
+        (_join("//=[REDACTED] ", sec), [sec]),
+        (_join("// = [REDACTED] ", sec), [sec]),
+        (_join("//=[REDACTED]] ", sec), [sec]),
+        (_join("//to", "ken=[REDACTED] ", sec), [sec]),
+        (_join("// [REDACTED]=", sec), [sec]),
+        (_join("url=// [REDACTED] ", sec), [sec]),
+        (_join("to", "ken=//=[REDACTED] ", sec), [sec]),
+        (_join("ht", "tps:///", sec, "@example.com/a"), [sec]),
+        (_join("ht", "tps://@/", sec, "@example.com/a"), [sec]),
+        (_join("ht", "tps://%40%2F", sec, "%40example.com/a"), [sec]),
+        (_join("ht", "tps%3A%2F%2F%40%2F", sec, "%40example.com/a"), [sec]),
+        (_join("@/", sec, "@example.com/a"), [sec]),
+        (_join("user@/", sec, "@example.com/a"), [sec]),
+        (_join("[REDACTED]@/", sec, "@example.com/a"), [sec]),
+        (_join("%40%2F", sec, "%40example.com/a"), [sec]),
+        (_join("%2540%252F", sec, "%2540example.com/a"), [sec]),
+        (_join("Api", "Key ", sec), [sec]),
+        (_join("X-Api", "Key ", sec), [sec]),
+        (_join("api_", "key ", sec), [sec]),
+        (_join("X-Api-", "Token ", sec), [sec]),
+        (_join('{\\"to', 'ken\\": \\"', sec, '\\"}'), [sec]),
+        (_join('{\\"pass', 'word\\": \\"', sec, '\\", \\"ok\\": \\"1\\"}'), [sec]),
+        (_join('{\\\\"to', 'ken\\\\": \\\\"', sec, '\\\\"}'), [sec]),
+        # ISO-2022 charset escapes and Unicode bidi / invisible format controls.
+        (_join("\x1b(B", "Bea", "rer ", sec), [sec, "(B", "\x1b"]),
+        (_join("\x1b)0", "Bea", "rer ", sec), [sec, ")0", "\x1b"]),
+        (_join("\x1b#8", "ok\x1b%G", "end"), ["\x1b", "#8", "%G"]),
+        (_join("\x1bc", "hi"), ["\x1b", "\x1bc"]),
+        (_join("Author", "ization: Dig", "est [[REDACTED]] ", 'response="', sec, '"'), [sec]),
+        (_join("Dig", "est [REDACTED] ", 'response="', sec, '"'), [sec]),
+        (_join("Dig", 'est response="', sec, '"'), [sec]),
+        (_join("ok\u202e", "tx\u202d", "\u2066\u2069\u200e\u200f\u061c\u200b\ufeff"), ["\u202e", "\u202d", "\u2066", "\u2069", "\u200e", "\u200f", "\u061c", "\u200b", "\ufeff"]),
+        # Short lowercase bearer token still redacts (stopword guard is narrow).
+        (_join("Bea", "rer ", "sec", "ret"), [_join("sec", "ret")]),
+        (_join("Bea", "rer ", "of_", "1234"), [_join("of_", "1234")]),
+        (_join("Author", "ization: Bea", "rer of"), ["Bea" + "rer of"]),
+        # Double-encoded userinfo (lower and upper hex).
+        (_join("ht", "tps%253a%252f%252f", "user%253a", sec, "%2540example.com%252fa"), [sec, "user"]),
+        (_join("ht", "tps%253A%252F%252F", "user%253A", sec, "%2540example.com%252Fa"), [sec, "user"]),
     ]
 
     for raw, forbidden in vectors:
@@ -777,6 +961,19 @@ def test_sanitize_text_comprehensive_leaks_and_idempotency():
             _assert_equal(item not in cleaned, True, f"leaked {item!r} in {cleaned!r} from {raw!r}")
         again = ec.sanitize_text(cleaned, max_len=None)
         _assert_equal(again, cleaned, f"non-idempotent output for {raw!r}")
+
+    # Verify JSON/YAML KV keeps sibling fields and empty values.
+    json_keep = ec.sanitize_text(_join('{"to', 'ken": "', sec, '", "ok": "1"}'), max_len=None)
+    _assert_equal('"ok": "1"' in json_keep, True, "expected sibling JSON field preserved")
+    _assert_equal(sec not in json_keep, True)
+    json_esc_keep = ec.sanitize_text(
+        _join('{\\"to', 'ken\\": \\"', sec, '\\", \\"ok\\": \\"1\\"}'), max_len=None
+    )
+    _assert_equal('\\"ok\\": \\"1\\"' in json_esc_keep, True, "expected sibling escaped JSON field")
+    _assert_equal(sec not in json_esc_keep, True)
+    yaml_keep = ec.sanitize_text(_join("pass", "word: ", sec, " status=401"), max_len=None)
+    _assert_equal("status=401" in yaml_keep, True, "expected trailing k=v preserved")
+    _assert_equal(sec not in yaml_keep, True)
 
     # Verify benign preservation of URLs, flags, prose, and Nix artifacts.
     benign_samples = [
@@ -788,11 +985,18 @@ def test_sanitize_text_comprehensive_leaks_and_idempotency():
         "Basic auth failed",
         "Token expired",
         "Digest authentication failed",
+        "the bearer of good news arrived",
+        "rate limit token bucket exhausted",
+        "SSH-2.0-OpenSSH_9.6p1 Debian-3+deb12u1",
         "python3 -u script.py",
         "mailto:alice@example.org",
         "alice@example.org",
         "git@github.com:org/repo.git",
         "https://localhost:8080/@alice",
+        _join("ht", "tps://example.com/@alice"),
+        _join("fi", "le:///srv/data/@alice"),
+        _join('{"to', 'ken": ""}'),
+        _join("pass", "word:\n  nested: ok"),
         _join("url=https://cache.nixos.org/", SAMPLE_HASH_A, ".narinfo"),
         _join("url=https%3A%2F%2Fcache.nixos.org%2F", SAMPLE_HASH_A, ".narinfo"),
     ]
@@ -813,10 +1017,18 @@ def test_sanitize_text_linear_timing_probes():
     probes = [
         "a" * 100_000,
         "\x1b[31;" * 16_000,
+        "\x1b " * 40_000,
         "\x9d0;" * 20_000,
         _join("Bea", "rer [REDACTED] ") * 5_000,
         _join("to", "ken=", "a" * 90_000),
+        _join("to", "ken=", "[[" * 25_000),
+        _join("to", "ken:", "[[" * 25_000),
+        _join("to", "ken:", "a" * 90_000),
+        _join('{\\"to', 'ken\\": \\"', '\\"' * 20_000),
+        _join('{\\"to', 'ken\\": \\"', '\\\\\\"' * 10_000),
         _join("https://", "a" * 90_000),
+        _join("https://", "a@" * 20_000),
+        _join("https:///", "a") * 10_000,
         _join("Dig", "est ") + "foo=bar," * 10_000,
         _join("-----", "BEGIN PRIVATE ", "KEY-----\n") * 2_000,
         _join("url=", "a%" * 40_000),
