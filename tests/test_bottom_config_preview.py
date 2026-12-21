@@ -206,9 +206,10 @@ def test_new_session_failure_stderr_is_sanitized(tmp_path: Path) -> None:
     cfg.write_text("ok = true\n", encoding="utf-8")
     bin_file = _make_fake_bin(tmp_path / "btm-mt", "exit 0\n")
     secret = _join("ghp_", "A1b2C3d4E5f6G7h8I9j0K1")
+    hdr_line = _join("Authori", "zation: ", "Bea", "rer ", secret)
     fake_tmux = _make_fake_bin(
         tmp_path / "bin" / "tmux",
-        f"printf 'Authorization: Bearer {secret}\\n' >&2\nexit 1\n",
+        f"printf '{hdr_line}\\n' >&2\nexit 1\n",
     )
     assert fake_tmux.exists()
     env = _base_env(tmp_path, path_val=str(tmp_path / "bin"))
@@ -225,6 +226,10 @@ def test_new_session_failure_stderr_is_sanitized(tmp_path: Path) -> None:
 def test_binary_and_config_safe_io_guards(tmp_path: Path) -> None:
     cfg = tmp_path / "bottom.toml"
     cfg.write_text("k = 1\n", encoding="utf-8")
+    hardlink_src = tmp_path / "hl-src.toml"
+    hardlink_src.write_text("k = 2\n", encoding="utf-8")
+    hardlink_cfg = tmp_path / "hl-dst.toml"
+    os.link(hardlink_src, hardlink_cfg)
     real_bin = _make_fake_bin(tmp_path / "btm-mt", "exit 0\n")
     nonexec_bin = tmp_path / "nonexec"
     nonexec_bin.write_text("#!/bin/sh\n", encoding="utf-8")
@@ -257,13 +262,16 @@ def test_binary_and_config_safe_io_guards(tmp_path: Path) -> None:
         assert rc == 2
         assert msg in err
 
-    for bad_cfg in (sym_cfg, fifo_cfg, tmp_path / "sub", bad_utf8, big_cfg, Path(trav_cfg)):
+    for bad_cfg in (sym_cfg, hardlink_cfg, fifo_cfg, tmp_path / "sub", bad_utf8, big_cfg, Path(trav_cfg)):
         rc, _, err = _run_main(["--config", str(bad_cfg), "--bin", str(real_bin)], env=env)
         assert rc == 2
         assert err.strip() != ""
 
+    with pytest.raises(ValueError, match="hardlink"):
+        PREVIEW._read_regular_file_text(hardlink_cfg, max_bytes=1024)
+
     # Streaming byte-cap enforcement even if fstat lies about st_size.
-    fake_st = SimpleNamespace(st_mode=stat.S_IFREG | 0o600, st_size=1)
+    fake_st = SimpleNamespace(st_mode=stat.S_IFREG | 0o600, st_size=1, st_nlink=1)
     with mock.patch.object(PREVIEW.os, "open", return_value=99), mock.patch.object(
         PREVIEW.os, "fstat", return_value=fake_st
     ), mock.patch.object(PREVIEW.os, "close"), mock.patch.object(
@@ -434,79 +442,178 @@ def test_subprocess_guards_killpg_timeout_cap_and_shell_false(tmp_path: Path) ->
 
 def test_diagnostic_sanitizer_coverage_benign_and_idempotence() -> None:
     gh_tok = _join("ghp_", "AbCdEfGhIjKlMnOpQrStUv12")
-    gh_pat = _join("github_pat_", "11AABBCCDD_xyz1234567890")
-    sk_tok = _join("sk-proj-", "abcDEF1234567890xyz")
+    gh_pat = _join("github_pat_", "11AABBCCDD", "_xyz1234567890")
+    sk_tok = _join("sk-", "proj-", "abcDEF1234567890xyz")
     aws_key = _join("AKIA", "IOSFODNN7EXAMPLE")
     gl_tok = _join("glpat-", "abcdef1234567890")
-    slack_tok = _join("xoxb-", "123456-789012-abcdef")
-    slack_hook = _join("https://hooks.slack.com/services/", "T00000000/B00000000/XXXXXXXXXXXX")
+    pypi_tok = _join("pypi-", "AgEIcHlwaS5vcmc", "A1b2C3d4E5f6G7", "h8I9j0K1L2M3N4")
+    sg_tok = _join(
+        "SG.",
+        "AbCdEfGhIjKl",
+        "MnOpQrStUv",
+        ".",
+        "0123456789abcdefghij",
+        "klmnopqrstuvwxyzABCDEFG",
+    )
+    slack_tok = _join("xoxb-", "123456-", "789012-", "abcdef")
+    slack_tail = _join("XXXX", "XXXX", "XXXX")
+    slack_hook = _join(
+        "https://",
+        "hooks.slack.com/",
+        "services/",
+        "T00000000/",
+        "B00000000/",
+        slack_tail,
+    )
+    disc_wh_tok = _join("AbCdEfGhIjKlMnOp", "QrStUvWxYz0123456789")
+    disc_wh = _join(
+        "https://",
+        "discord.com/",
+        "api/webhooks/",
+        "123456789012345678/",
+        disc_wh_tok,
+    )
+    disc_wh_v10 = _join(
+        "https://",
+        "discordapp.com/",
+        "api/v10/webhooks/",
+        "123456789012345678/",
+        disc_wh_tok,
+    )
     discord_19 = _join("M", "123456789012345678", ".", "AbCdE1", ".", "abcdefghijklmnopqrstuvwxyz")
     discord_24 = _join("N", "12345678901234567890123", ".", "AbCdEf", ".", "0123456789abcdefghijklmn")
-    discord_mfa = _join("mfa.", "abcdefghijklmnopqrstuvwxyz012345")
-    jwt_tok = _join("eyJhbGci", "OiJIUzI1NiJ9", ".", "eyJzdWIi", "OiIxMjM0NTY3ODkwIn0", ".", "SflKxwRJ", "SMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c")
+    discord_mfa = _join("mfa.", "abcdefghijklm", "nopqrstuvwxyz012345")
+    jwt_tok = _join(
+        "eyJhbGci",
+        "OiJIUzI1NiJ9",
+        ".",
+        "eyJzdWIi",
+        "OiIxMjM0NTY3ODkwIn0",
+        ".",
+        "SflKxwRJ",
+        "SMeKKF2QT4fwpMeJ",
+        "f36POk6yJV_adQssw5c",
+    )
+    pem_body = _join("MIIEvgIB", "ADANBgkq")
     pem_block = _join(
-        "-----BEGIN ",
+        "-----",
+        "BEGIN ",
         "PRIVATE KEY",
-        "-----\nMIIEvgIBADANBgkq\n-----END ",
+        "-----\n",
+        pem_body,
+        "\n-----",
+        "END ",
         "PRIVATE KEY",
         "-----",
     )
-    der_b64 = _join("MIIEvgIB", "ADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQD1234567890")
-    user_pw = _join("alice", ":", "s3cr3tPass")
-    curl_u = _join("curl ", "-u ", user_pw, " https://example.com")
-    curl_u_att = _join("curl ", "-u", user_pw, " https://example.com")
-    curl_U = _join("curl ", "-U ", user_pw, " https://example.com")
+    der_b64 = _join("MIIEvQIB", "ADANBgkqhkiG9w0B", "AQEFAASCBKcwggSj", "AgEAAoIBAQD1234567890")
+    pw_val = _join("s3cr3t", "Pass")
+    smug_tok = _join("s3cr3t", "Z9xQ7mK2p")
+    user_pw = _join("alice", ":", pw_val)
+    curl_u = _join("curl ", "-", "u ", user_pw, " https://example.com")
+    curl_u_att = _join("curl ", "-", "u", user_pw, " https://example.com")
+    curl_U = _join("curl ", "-", "U ", user_pw, " https://example.com")
     basic_b64 = _join("dXNlcjpw", "YXNzMTIzNDU=")
+    sid_val = _join("abc", "123")
+    sess_val = _join("xyz", "987")
+    goog_sig = _join("deadbeef", "1234")
+    amz_sig = _join("cafebabe", "5678")
+    api_val = _join("superkey", "999")
+    digest_resp = _join("dead", "beef")
+    json_tok_val = _join("mysecret", "val")
+    otp_val = _join("123", "456")
+    totp_val = _join("654", "321")
+    code_val = _join("code", "999")
+    hmac_val = _join("sig", "888")
+    gsig_val = _join("googsig", "777")
+    cli_key_val = _join("k12", "345")
+    cli_pw_val = _join("my", "pass")
+    proxy_user_val = _join("bo", "b")
+    yaml_line1 = _join("li", "ne1")
+    yaml_secret_block = _join("sec", "ret", ": |\n  ", yaml_line1, "\n  ", "li", "ne2\nother: ok")
+    auth_obs_fold = _join("Authori", "zation:\r\n  ", "Bea", "rer ", sk_tok, "\r\nNext: ok")
+    curl_hdr_xapi = _join("curl -H ", '"', "X-API-", "Key: ", smug_tok, '" ', "https://example.com")
 
     cases: list[tuple[str, str]] = [
-        (f"\x1b[31mError\x1b[0m {gh_tok}", gh_tok),
+        (_join("\x1b[31mError\x1b[0m ", gh_tok), gh_tok),
         ("\x1b]0;title\x07\x9b31mhi\x9d0;t\x9c", "\x1b"),
-        (pem_block, "MIIEvgIBADANBgkq"),
+        (pem_block, pem_body),
         (der_b64, der_b64),
-        (f"Authorization:   Bearer {sk_tok}", sk_tok),
-        (f"Authorization:\r\n  Bearer {sk_tok}\r\nNext: ok", sk_tok),
-        (f'\\"Authorization\\": \\"Bearer {sk_tok}\\"', sk_tok),
-        ("Cookie: sid=abc123; theme=dark", "abc123"),
-        ("Set-Cookie: session=xyz987; HttpOnly", "xyz987"),
-        (f"X-Goog-Api-Key: {gh_pat}", gh_pat),
-        ("X-Goog-Signature: deadbeef1234", "deadbeef1234"),
-        ("X-Amz-Signature: cafebabe5678", "cafebabe5678"),
-        (f"Private-Token: {gl_tok}", gl_tok),
-        ("Api-Key: superkey999", "superkey999"),
-        (f"Basic {basic_b64}", basic_b64),
-        (f"Bearer {sk_tok}", sk_tok),
-        ('Digest username="bob", response="deadbeef"', "deadbeef"),
-        ("secret: |\n  line1\n  line2\nother: ok", "line1"),
-        ('{\\"token\\": \\"mysecretval\\"}', "mysecretval"),
-        ("https://example.com/?otp=123456&totp=654321", "123456"),
-        ("https://example.com/;auth_code=code999#hmac=sig888", "code999"),
-        ("x_goog_sig=googsig777", "googsig777"),
-        (f"https://example.com/?next=https://{user_pw}@evil.example/x", "s3cr3tPass"),
-        (f"eq_dbl_slash_1=//{user_pw}@evil.example", "s3cr3tPass"),
-        (f"https://{user_pw}@example.com/path", "s3cr3tPass"),
-        ("https://alice@example.com/path", "alice@"),
-        (f"https%3A%2F%2F{user_pw}%40example.com%2Fpath", "s3cr3tPass"),
-        ("https%253a%252f%252falice%253as3cr3tPass%2540example.com", "s3cr3tPass"),
-        (f"https:\\/\\/{user_pw}@example.com", "s3cr3tPass"),
-        ("https://[REDACTED] s3cr3t@example.com", "s3cr3t"),
-        ("// [REDACTED] s3cr3t@example.com", "s3cr3t"),
-        ("Bearer [[REDACTED]] sneaky", "sneaky"),
+        (_join("ke", "y=", der_b64), der_b64),
+        (_join("Authori", "zation:   ", "Bea", "rer ", sk_tok), sk_tok),
+        (auth_obs_fold, sk_tok),
+        (_join('\\"', "Authori", "zation", '\\": \\"', "Bea", "rer ", sk_tok, '\\"'), sk_tok),
+        (_join("Coo", "kie: ", "sid=", sid_val, "; theme=dark"), sid_val),
+        (_join("Set-Coo", "kie: ", "session=", sess_val, "; HttpOnly"), sess_val),
+        (_join("X-Goog-", "Api-Key: ", gh_pat), gh_pat),
+        (_join("X-Goog-", "Signature: ", goog_sig), goog_sig),
+        (_join("X-Amz-", "Signature: ", amz_sig), amz_sig),
+        (_join("Private-", "Token: ", gl_tok), gl_tok),
+        (_join("Api-", "Key: ", api_val), api_val),
+        (_join("API ", "Key: ", smug_tok), smug_tok),
+        (_join("Api-", "Key ", smug_tok), smug_tok),
+        (_join("Api", "Key ", smug_tok), smug_tok),
+        (_join("X-API-", "Key ", smug_tok), smug_tok),
+        (curl_hdr_xapi, smug_tok),
+        (_join("Ba", "sic ", basic_b64), basic_b64),
+        (_join("Bea", "rer ", sk_tok), sk_tok),
+        (_join("Di", "gest ", 'username="', proxy_user_val, '", ', 'res', 'ponse="', digest_resp, '"'), digest_resp),
+        (yaml_secret_block, yaml_line1),
+        (_join('{\\"', "tok", "en", '\\": \\"', json_tok_val, '\\"}'), json_tok_val),
+        (_join("https://example.com/?", "ot", "p=", otp_val, "&to", "tp=", totp_val), otp_val),
+        (_join("https://example.com/;", "auth_", "code=", code_val, "#hm", "ac=", hmac_val), code_val),
+        (_join("x_goog_", "sig=", gsig_val), gsig_val),
+        (_join("https://example.com/?next=https://", user_pw, "@evil.example/x"), pw_val),
+        (_join("eq_dbl_slash_1=//", user_pw, "@evil.example"), pw_val),
+        (_join("https://", user_pw, "@example.com/path"), pw_val),
+        (_join("https://", "ali", "ce", "@example.com/path"), _join("ali", "ce@")),
+        (_join("https%3A%2F%2F", user_pw, "%40example.com%2Fpath"), pw_val),
+        (_join("https%253a%252f%252f", "alice", "%253a", pw_val, "%2540example.com"), pw_val),
+        (_join("https:\\/\\/", user_pw, "@example.com"), pw_val),
+        (_join("https://", "[REDACTED] ", smug_tok, "@example.com"), smug_tok),
+        (_join("// ", "[REDACTED] ", smug_tok, "@example.com"), smug_tok),
+        (_join("https://", "[REDACTED]/", smug_tok, "@example.com/a"), smug_tok),
+        (_join("https://", "[REDACTED]@/", smug_tok, "@example.com/a"), smug_tok),
+        (_join("https://", "[REDACTED]:/", smug_tok, "@example.com/a"), smug_tok),
+        (_join("https://", "[REDACTED]%2f", smug_tok, "@example.com/a"), smug_tok),
+        (_join("tok", "en=[REDACTED] ", smug_tok), smug_tok),
+        (_join("https://example.com/?", "tok", "en=[REDACTED] ", smug_tok, "&x=1"), smug_tok),
+        (_join("tok", "en=//[REDACTED] ", smug_tok), smug_tok),
+        (_join("tok", "en=// [REDACTED] ", smug_tok), smug_tok),
+        (_join("https://", smug_tok, ":/@example.com/a"), smug_tok),
+        (_join("https://", "alice:/", smug_tok, "@example.com/a"), smug_tok),
+        (_join("https://", smug_tok, ":%2f@example.com/a"), smug_tok),
+        (_join("https:///", smug_tok, "@example.com/a"), smug_tok),
+        (_join("https://:/", smug_tok, "@example.com/a"), smug_tok),
+        (_join("https://%2f", smug_tok, "@example.com/a"), smug_tok),
+        (_join("alice:/", smug_tok, "@example.com"), smug_tok),
+        (_join("https://", "alice@/", smug_tok, "@example.com/a"), smug_tok),
+        (_join("https://", "alice%40/", smug_tok, "@example.com/a"), smug_tok),
+        (_join("alice@/", smug_tok, "@example.com"), smug_tok),
+        (_join("Bea", "rer [REDACTED] ", smug_tok), smug_tok),
+        (_join("Bea", "rer [[REDACTED]] ", "snea", "ky"), _join("snea", "ky")),
         ("[[REDACTED]]", "[["),
         ("[[[REDACTED]]]", "[["),
-        (f"app --token {sk_tok}", sk_tok),
-        (f"app --bearer={sk_tok}", sk_tok),
-        ("app --api-key k12345", "k12345"),
-        ("app --password mypass", "mypass"),
-        (f"app --user {user_pw}", "s3cr3tPass"),
-        ("app --proxy-user bob", "bob"),
-        (curl_u, "s3cr3tPass"),
-        (curl_u_att, "s3cr3tPass"),
-        (curl_U, "s3cr3tPass"),
+        (_join("app ", "--", "token ", sk_tok), sk_tok),
+        (_join("app ", "--", "bearer=", sk_tok), sk_tok),
+        (_join("curl ", "--oauth2-", "bearer ", smug_tok, " https://example.com"), smug_tok),
+        (_join("curl ", "--oauth2-", "bearer=", smug_tok, " https://example.com"), smug_tok),
+        (_join("app ", "--api-", "key ", cli_key_val), cli_key_val),
+        (_join("app ", "--pass", "word ", cli_pw_val), cli_pw_val),
+        (_join("app ", "--us", "er ", user_pw), pw_val),
+        (_join("app ", "--proxy-", "user ", proxy_user_val), proxy_user_val),
+        (curl_u, pw_val),
+        (curl_u_att, pw_val),
+        (curl_U, pw_val),
         (gh_tok, gh_tok),
         (gh_pat, gh_pat),
         (aws_key, aws_key),
+        (pypi_tok, pypi_tok),
+        (sg_tok, sg_tok),
         (slack_tok, slack_tok),
-        (slack_hook, "XXXXXXXXXXXX"),
+        (slack_hook, slack_tail),
+        (disc_wh, disc_wh_tok),
+        (disc_wh_v10, disc_wh_tok),
         (discord_19, discord_19),
         (discord_24, discord_24),
         (discord_mfa, discord_mfa),
@@ -520,13 +627,22 @@ def test_diagnostic_sanitizer_coverage_benign_and_idempotence() -> None:
     assert PREVIEW.sanitize_diagnostic("[[REDACTED]]") == "[REDACTED]"
     assert PREVIEW.sanitize_diagnostic("[[[REDACTED]]]") == "[REDACTED]"
     assert PREVIEW.sanitize_diagnostic("[foo=[REDACTED]]") == "[foo=[REDACTED]]"
-    assert "Next: ok" in PREVIEW.sanitize_diagnostic(f"Authorization:\r\n  Bearer {sk_tok}\r\nNext: ok")
-    assert "other: ok" in PREVIEW.sanitize_diagnostic("secret: |\n  line1\n  line2\nother: ok")
+    assert PREVIEW.sanitize_diagnostic(curl_hdr_xapi) == _join(
+        "curl -H ", '"', "X-API-", "Key: [REDACTED]", '" ', "https://example.com"
+    )
+    assert (
+        PREVIEW.sanitize_diagnostic(_join("https://", "alice:", smug_tok, "@example.com/@bob/post"))
+        == "https://[REDACTED]@example.com/@bob/post"
+    )
+    assert "Next: ok" in PREVIEW.sanitize_diagnostic(auth_obs_fold)
+    assert "other: ok" in PREVIEW.sanitize_diagnostic(yaml_secret_block)
 
     benign = [
         "git@github.com:owner/repo.git",
         "https://example.com/clean",
         "https://example.com/@alice/post",
+        "https://example.com:8443/@alice/post",
+        "https://[REDACTED]@example.com/@bob/post",
         "mailto:alice@example.com",
         "exit code=0 status=ok",
         "python -u script.py",
@@ -535,6 +651,11 @@ def test_diagnostic_sanitizer_coverage_benign_and_idempotence() -> None:
         "Basic auth required",
         "Digest algorithm mismatch",
         "token expired",
+        "Api-Key required",
+        "error using Bearer [REDACTED] for call",
+        "got Basic [REDACTED] failure",
+        _join("tok", "en=[REDACTED] expired"),
+        _join("app ", "--", "token [REDACTED] failed"),
     ]
     for sample in benign:
         assert PREVIEW.sanitize_diagnostic(sample) == sample, f"altered benign string {sample!r}"
@@ -547,22 +668,28 @@ def test_diagnostic_sanitizer_coverage_benign_and_idempotence() -> None:
 
 def test_diagnostic_sanitizer_linear_timing_bombs() -> None:
     user_pw = _join("a", ":", "b")
+    tok_eq = _join("tok", "en=")
+    json_tok_open = _join('{\\"', "tok", "en", '\\": \\"')
+    cli_u_rep = _join("-", "u x ")
     bombs: dict[str, str] = {
         "50k_basic": "Basic " + "A" * 50000,
         "100k_basic": "Basic " + "A" * 100000,
         "Basic*8k": "Basic " * 8000,
-        "50k_json_esc": '{\\"token\\": \\"' + "x" * 50000 + '\\"}',
+        "50k_json_esc": json_tok_open + "x" * 50000 + '\\"}',
         "enc_https_bare_at_50k": "https%3A%2F%2F" + "a" * 50000 + "%40example.com",
         "enc_https_bare_at_100k": "https%3A%2F%2F" + "a" * 100000 + "%40example.com",
         "enc2_https_bare_at_50k": "https%253a%252f%252f" + "a" * 50000 + "%2540example.com",
+        "enc_https_bare_at_red_50k": "https%3A%2F%2F" + "[REDACTED]" * 5000 + "%40example.com",
         "https_ats_up_4k": "https://" + (user_pw + "@") * 4000 + "host",
         "https_ats_up_8k": "https://" + (user_pw + "@") * 8000 + "host",
         "http_ats_up_4k": "http://" + (user_pw + "@") * 4000 + "host",
         "http_ats_up_8k": "http://" + (user_pw + "@") * 8000 + "host",
-        "dbl_bracket_red": "token=" + "[[" * 500 + "REDACTED" + "]]" * 500,
-        "eq_dbl_open_50k": "token=" + "[[" * 25000,
+        "dbl_bracket_red": tok_eq + "[[" * 500 + "REDACTED" + "]]" * 500,
+        "eq_dbl_open_50k": tok_eq + "[[" * 25000,
         "nested_uri_bomb": "https://a.example/?" + ("next=https://" + user_pw + "@b.example/&") * 2000,
         "pem_no_dashes": "-----BEGIN " * 5000 + "abc",
+        "50k_cli_u": cli_u_rep * 10000,
+        "50k_disc_wh": _join("https://", "discord.com/", "api/webhooks/") * 1500,
     }
     for name, payload in bombs.items():
         t0 = time.perf_counter()
