@@ -153,9 +153,8 @@ class RenderFunctionTests(unittest.TestCase):
 
     def test_rejects_non_mapping_root(self) -> None:
         for bad in (None, [], "str", 123, True, 1.5, ("a",)):
-            with self.subTest(bad=bad):
-                with self.assertRaises(ValueError):
-                    MOD.render(bad)
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                MOD.render(bad)
 
     def test_rejects_bad_suffix(self) -> None:
         cases = [
@@ -191,9 +190,8 @@ class RenderFunctionTests(unittest.TestCase):
             "ex\u00e1mple.ts.net",
         ]
         for bad in cases:
-            with self.subTest(bad=repr(bad)):
-                with self.assertRaises(ValueError):
-                    MOD.render(_valid_vars(tailnet_magicdns_suffix=bad))
+            with self.subTest(bad=repr(bad)), self.assertRaises(ValueError):
+                MOD.render(_valid_vars(tailnet_magicdns_suffix=bad))
 
     def test_rejects_missing_suffix(self) -> None:
         gv = _valid_vars()
@@ -208,9 +206,8 @@ class RenderFunctionTests(unittest.TestCase):
             MOD.render(gv)
 
         for bad in (None, [], "100.100.100.100", b"100.100.100.100", {}, ("100.100.100.100",), True, 123):
-            with self.subTest(bad=repr(bad)):
-                with self.assertRaises(ValueError):
-                    MOD.render(_valid_vars(tailnet_magicdns_nameservers=bad))
+            with self.subTest(bad=repr(bad)), self.assertRaises(ValueError):
+                MOD.render(_valid_vars(tailnet_magicdns_nameservers=bad))
 
     def test_rejects_invalid_nameserver_entries(self) -> None:
         cases = [
@@ -242,15 +239,13 @@ class RenderFunctionTests(unittest.TestCase):
             "0" * 65,
         ]
         for bad in cases:
-            with self.subTest(bad=repr(bad)):
-                with self.assertRaises(ValueError):
-                    MOD.render(_valid_vars(tailnet_magicdns_nameservers=[bad]))
+            with self.subTest(bad=repr(bad)), self.assertRaises(ValueError):
+                MOD.render(_valid_vars(tailnet_magicdns_nameservers=[bad]))
 
     def test_rejects_invalid_search_domains_container_and_entries(self) -> None:
         for bad_container in (None, "example.ts.net", b"example.ts.net", {}, ("example.ts.net",), True, 99):
-            with self.subTest(bad_container=repr(bad_container)):
-                with self.assertRaises(ValueError):
-                    MOD.render(_valid_vars(tailnet_search_domains=bad_container))
+            with self.subTest(bad_container=repr(bad_container)), self.assertRaises(ValueError):
+                MOD.render(_valid_vars(tailnet_search_domains=bad_container))
 
         for bad_entry in (
             None,
@@ -267,9 +262,8 @@ class RenderFunctionTests(unittest.TestCase):
             "bad.example.",
             "-bad.example",
         ):
-            with self.subTest(bad_entry=repr(bad_entry)):
-                with self.assertRaises(ValueError):
-                    MOD.render(_valid_vars(tailnet_search_domains=[bad_entry]))
+            with self.subTest(bad_entry=repr(bad_entry)), self.assertRaises(ValueError):
+                MOD.render(_valid_vars(tailnet_search_domains=[bad_entry]))
 
     def test_rejects_excessive_list_lengths(self) -> None:
         too_many_ns = ["192.0.2.1"] * (MOD._MAX_LIST_ITEMS + 1)
@@ -467,9 +461,8 @@ class FileAndYamlGuardsTests(unittest.TestCase):
             ):
                 with self.subTest(exc_cls=exc_cls.__name__):
                     err = io.StringIO()
-                    with mock.patch.object(yaml, "load", side_effect=exc_cls("boom")):
-                        with mock.patch.object(sys, "stderr", err):
-                            rc = MOD.main(["render-allow-list.py", str(path)])
+                    with mock.patch.object(yaml, "load", side_effect=exc_cls("boom")), mock.patch.object(sys, "stderr", err):
+                        rc = MOD.main(["render-allow-list.py", str(path)])
                     self.assertEqual(rc, 1)
                     self.assertIn(expected, err.getvalue())
 
@@ -506,9 +499,8 @@ class CliAndPipeTests(unittest.TestCase):
 
     def test_keyboard_interrupt_exits_130(self) -> None:
         err = io.StringIO()
-        with mock.patch.object(MOD, "_read_yaml_file", side_effect=KeyboardInterrupt):
-            with mock.patch.object(sys, "stderr", err):
-                rc = MOD.main(["render-allow-list.py", "dummy.yml"])
+        with mock.patch.object(MOD, "_read_yaml_file", side_effect=KeyboardInterrupt), mock.patch.object(sys, "stderr", err):
+            rc = MOD.main(["render-allow-list.py", "dummy.yml"])
         self.assertEqual(rc, 130)
         self.assertEqual(err.getvalue(), "")
 
@@ -691,6 +683,116 @@ class SanitizerTests(unittest.TestCase):
             self.assertNotIn("\u202e", stderr)
             self.assertNotIn(marker_val, stderr)
             self.assertEqual(len(stderr.splitlines()), 1)
+
+    def test_scrubs_expanded_vectors_preserves_prose_and_scales_linearly(self) -> None:
+        s1 = _join("Zx9", "Q7m", "K2v", "P8n", "R4w")
+        hex32 = _join("0123", "4567", "89ab", "cdef", "fedc", "ba98", "7654", "3210")
+        der_body = _join("MI", "IE", "owIB", "AAKCAQEA", "0123456789abcdef" * 8)
+
+        cases = [
+            ("ppk_v2_n", _join("Pu", "TTY-User-", "Key-File-2: ssh-rsa\\nEncryption: none\\nPri", "vate-Lines: 1\\nAAAA", s1, "\\nPri", "vate-MAC: deadbeef"), [s1, "deadbeef"]),
+            ("ppk_v2_rn", _join("Pu", "TTY-User-", "Key-File-2: ssh-rsa\\r\\nEncryption: none\\r\\nPri", "vate-Lines: 1\\r\\nAAAA", s1, "\\r\\nPri", "vate-MAC: deadbeef"), [s1, "deadbeef"]),
+            ("ppk_v2_r", _join("Pu", "TTY-User-", "Key-File-2: ssh-rsa\\rEncryption: none\\rPri", "vate-Lines: 1\\rAAAA", s1, "\\rPri", "vate-MAC: deadbeef"), [s1, "deadbeef"]),
+            ("ppk_v3_r_only", _join("Pri", "vate-Lines: 1\\rAAAA", s1), [s1]),
+            ("ppk_partial", _join("Pu", "TTY-User-", "Key-File-3: ssh-ed25519\\nKey-Derivation: Argon2id\\nArgon2-Salt: ", hex32), [hex32]),
+            ("ppk_bad_tail_hdr", _join("Pu", "TTY-User-", "Key-File-2: ssh-rsa\\nPri", "vate-Lines: 1\\nAAAA", s1, "\\nnot-a-mac-tail"), [s1, "not-a-mac-tail"]),
+            ("ppk_bad_tail_hdrless", _join("Pri", "vate-Lines: 1\\nAAAA", s1, "\\nnot-a-mac-tail"), [s1, "not-a-mac-tail"]),
+            ("ppk_mac_only", _join("AAAA", s1, "\\rPri", "vate-MAC: deadbeef01234567"), [s1, "deadbeef01234567"]),
+            ("der_79", _join("k", "ey=", der_body[:79]), [der_body[:30]]),
+            ("der_80", _join("k", "ey=", der_body[:80]), [der_body[:30]]),
+            ("der_100", _join("k", "ey=", der_body[:100]), [der_body[:30]]),
+            ("age_41", _join("AGE-", "SEC", "RET-", "KEY-", "1", "Q" * 25), ["Q" * 15]),
+            ("age_59", _join("AGE-", "SEC", "RET-", "KEY-", "1", "Z" * 43), ["Z" * 20]),
+            ("enc1_uri", _join("https", "%3A%2F%2F", "alice", "%3A", s1, "%40example.com%2Fpath"), [s1, "alice"]),
+            ("enc2_pw", _join("https", "://", "alice", "%253a", s1, "%2540example.com/p"), [s1, "alice"]),
+            ("enc2_pw_upper", _join("https", "://", "alice", "%253A", s1, "%2540example.com/p"), [s1, "alice"]),
+            ("digest_hdr", _join("Author", "ization: Dig", "est ", 'username="a", response="', s1, '"'), [s1]),
+            ("digest_solo", _join("Dig", "est ", 'username="a", nonce="', s1, '", response="', hex32, '"'), [s1, hex32]),
+            ("digest_dbl_brk", _join("Dig", "est [[REDACTED]] ", 'username="a", response="', hex32, '"'), [hex32]),
+            ("env_export_pw_sq", _join("export DB_PASS", "WORD='", s1, "'"), [s1]),
+            ("env_export_pw_dq", _join("export DB_PASS", 'WORD="', s1, '"'), [s1]),
+            ("env_export_tok", _join("export API_", "TOK", "EN=", s1), [s1]),
+            ("query_tok", _join("https", "://example.com/a?access_", "tok", "en=", s1, "&page=2"), [s1]),
+            ("query_pct1", _join("https", "://example.com/a%3Fapi_", "key%3D", s1, "%26page%3D2"), [s1]),
+            ("query_pct2", _join("https", "://example.com/a%253Fapi_", "key%253D", s1, "%2526page%253D2"), [s1]),
+            ("cli_u", _join("cu", "rl", " -sS ", "-u ", "alice", ":", s1, " https://example.com"), [s1, "alice"]),
+            ("cli_user_eq", _join("cu", "rl", " --us", "er=", "alice", ":", s1, " https://example.com"), [s1, "alice"]),
+            ("cli_user_sp", _join("cu", "rl", " --us", "er ", "alice", ":", s1, " https://example.com"), [s1, "alice"]),
+            ("cli_u_glued", _join("cu", "rl", " -u", "alice", ":", s1, " https://example.com"), [s1, "alice"]),
+            ("cli_u_spaced", _join("cu", "rl", " -u ", "[REDACTED] ", s1, " https://example.com"), [s1]),
+            ("cli_u_quoted", _join("cu", "rl", ' -u "', "alice", ":", s1, '" https://example.com'), [s1, "alice"]),
+            ("cli_u_paren", _join("cu", "rl", " -u ", "alice", ":", s1, ")"), [s1, "alice"]),
+            ("cli_u_brack", _join("cu", "rl", " -u ", "alice", ":", s1, "]"), [s1, "alice"]),
+            ("cli_u_tab", _join("cu", "rl", " -u ", "alice", ":", s1, "\tnext"), [s1, "alice"]),
+            ("wh_discord_rel", _join("/api/v9/web", "hooks/123456789012345678/", s1), [s1, "123456789012345678"]),
+            ("wh_discord_short", _join("https", "://dis", "cord.com/api/v10/web", "hooks/1234567890/", s1), [s1, "1234567890"]),
+            ("wh_slack_gov", _join("https", "://hooks.sl", "ack-gov.com/services/T123456789/B123456789/", s1), [s1]),
+            ("wh_slack_short6", _join("https", "://hooks.sl", "ack.com/services/T12345/B12345/", s1), [s1, "T12345"]),
+            ("ovh_app_key", _join("OVH_APPLI", "CATION_KEY=", s1), [s1]),
+            ("ovh_app_sec", _join("OVH_APPLI", "CATION_SEC", "RET=", s1), [s1]),
+            ("ovh_sig", _join("X-Ovh-Sig", "nature: ", s1), [s1]),
+            ("red_smug_at_slash", _join("https", "://[REDACTED]@/", s1, "@example.com/a"), [s1]),
+            ("red_smug_slash", _join("https", "://[REDACTED]/", s1, "@example.com/a"), [s1]),
+            ("red_smug_pct_slash", _join("https", "://[REDACTED]%2F", s1, "@example.com/a"), [s1]),
+            ("red_smug_tok_sp", _join("tok", "en= [REDACTED] ", s1), [s1]),
+            ("red_smug_tok_sp_uri", _join("https", "://example.com/a?tok", "en=[REDACTED] ", s1, "&b=2"), [s1]),
+            ("dbl_slash_eq_red_sp", _join("tok", "en=// [REDACTED] ", s1), [s1]),
+            ("eq_dbl_slash_red_red_sp", _join("tok", "en=//[REDACTED] [REDACTED] ", s1), [s1]),
+            ("slash_only_pw_colon", _join("us", "er:/", s1, "@example.com/p"), [s1]),
+            ("slash_only_pw_user", _join("us", "er/", s1, "@example.com/p"), [s1]),
+            ("at_slash_bare_uri", _join("https", "://@/", s1, "@example.com/a"), [s1]),
+            ("at_slash_bare_pct", _join("https", "://%2540%252F", s1, "@example.com/a"), [s1]),
+            ("at_slash_bare_raw", _join("@/", s1, "@example.com/a"), [s1]),
+            ("cli_bearer_dbl_slash", _join('--header "Author', "ization: Bea", "rer //[REDACTED] ", s1, '"'), [s1]),
+            ("cli_bearer_dbl_slash_red", _join('--header "Author', "ization: Bea", "rer //[REDACTED] [REDACTED] ", s1, '"'), [s1]),
+            ("json_esc_kv", _join(r'{\"api_', r'key\": \"', s1, r'\"}'), [s1]),
+            ("json_esc_pw", _join(r'{\"pass', r'word\": \"', s1, r'\"}'), [s1]),
+            ("red_at_bare_tok", _join("[REDACTED]@", s1), [s1]),
+            ("https_sp_at", _join("https", ":// ", s1, "@example.com"), [s1]),
+            ("hdr_nocolon", _join("X-Auth-Tok", "en ", s1), [s1]),
+            ("auth_eq_bearer", _join("author", "ization=Bea", "rer ", s1), [s1]),
+            ("colon_dbl_open", _join("tok", "en:[[", s1, "]]"), [s1]),
+            ("eq_dbl_open", _join("tok", "en=[[", s1, "]]"), [s1]),
+            ("tok_basic_lit", _join("tok", "en=bas", "ic"), ["basic"]),
+        ]
+        for name, raw, forbids in cases:
+            with self.subTest(case=name):
+                p1 = MOD._sanitize_text(raw, max_len=200000)
+                p2 = MOD._sanitize_text(p1, max_len=200000)
+                for forbidden in forbids:
+                    self.assertNotIn(forbidden, p1)
+                self.assertEqual(p1, p2)
+
+        preserved = [
+            _join("the bea", "rer tok", "en arrived safely"),
+            _join("rate limit tok", "en reset"),
+            _join("git push ", "-u ", "origin main"),
+            _join("TOK", "EN_TTL=3600 max_tok", "ens=4096"),
+            "contact alice@example.com for help",
+            "git@github.com:org/repo.git",
+            "https://example.com/docs?page=2",
+            "https://example.com/@bob/posts",
+            _join("X-Auth-Tok", "en header is missing"),
+        ]
+        for raw in preserved:
+            with self.subTest(preserve=raw):
+                self.assertEqual(MOD._sanitize_text(raw, max_len=200000), raw)
+
+        # Ensure adversarial inputs remain strictly linear under generous CI headroom.
+        scaling_samples = [
+            "https://%253a%2540" * 2630,
+            "https://" + "%252f%2540" * 5000 + "example.com",
+            "https://" + "@ " * 25000,
+            "[" * 8000 + "@example.com",
+            _join("tok", "en:") + "[" * 50000,
+            _join("tok", "en=") + "[" * 50000,
+            _join(r'{\"pass', r'word\":\"v\"}') * 2500,
+        ]
+        t0 = time.monotonic()
+        for sample in scaling_samples:
+            out = MOD._sanitize_text(sample, max_len=200000)
+            self.assertEqual(MOD._sanitize_text(out, max_len=200000), out)
+        self.assertLess(time.monotonic() - t0, 2.0)
 
 
 if __name__ == "__main__":
