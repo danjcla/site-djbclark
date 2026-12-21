@@ -402,6 +402,21 @@ def test_json_guard_rejects_bad_inputs(gate):
         gate.parse_json_strict(b'"\xff"')
     with pytest.raises(UnicodeEncodeError):
         gate.parse_json_strict('"\ud800"')
+    for bad_surr in (
+        r'"\uD800"',
+        r'"\uDC00"',
+        r'"\udfff"',
+        r'"\uD800\u0041"',
+        r'"\uD800\uD800"',
+        r'"\uDC00\uD800"',
+        r'{"\uD800": 1}',
+        r'{"k": ["\uD83D\uDE00\uD800"]}',
+    ):
+        with pytest.raises(gate._JsonGuardError, match="surrogate"):
+            gate.parse_json_strict(bad_surr)
+    assert gate.parse_json_strict(r'"\uD83D\uDE00"') == "\U0001f600"
+    assert gate.parse_json_strict(r'{"\uD83D\uDE00": "\uD83D\uDE80"}') == {"\U0001f600": "\U0001f680"}
+    assert gate.parse_json_strict(r'"\\uD800"') == r"\uD800"
     with pytest.raises(gate._JsonGuardError, match="depth"):
         gate.parse_json_strict("[" * 65 + "]" * 65, max_depth=64)
     with pytest.raises(gate._JsonGuardError, match="node count"):
@@ -464,7 +479,20 @@ def test_validation_guards(gate):
             gate.validate_text(bad, "FIELD")
 
     assert gate.validate_home("/tmp/example") == "/tmp/example"
-    for bad_home in ("", "relative/dir", "./here", "/tmp/\x00x", "/tmp/\x1b[0m", _StrSub("/tmp/ok")):
+    assert gate.validate_home("/tmp/a..b") == "/tmp/a..b"
+    for bad_home in (
+        "",
+        "relative/dir",
+        "./here",
+        "/tmp/../etc",
+        "/tmp/..",
+        "/..",
+        "/a/b/../c",
+        "/tmp\\..\\etc",
+        "/tmp/\x00x",
+        "/tmp/\x1b[0m",
+        _StrSub("/tmp/ok"),
+    ):
         with pytest.raises(ValueError):
             gate.validate_home(bad_home)
 
@@ -627,6 +655,166 @@ def test_sanitizer_uri_query_encoded_and_smuggling(gate):
             _assert_sanitized_idempotent(gate, url, [hook_tok, "T00000000", "B00000000"])
 
 
+def test_sanitizer_bare_and_encoded_uri_userinfo(gate):
+    tok = _make_fake_token("encuri")
+    pw = _join("Pw", "Val", "7412", "xyz")
+
+    # bare_u_p_host
+    for raw in (
+        _join("alice", ":", pw, "@example.com/path"),
+        _join("connect dbuser", ":", pw, "@db.example.com:5432/app"),
+        _join("dsn=alice", ":", pw, "@127.0.0.1:6379"),
+        _join("alice", ":", pw, "@[::1]:6379"),
+        _join("alice", ":", pw, "@localhost:5432"),
+        _join("alice", ":", pw, "@sub.example.com."),
+        _join("alice:p@ss", ":", pw, "@example.com"),
+        _join("foo=alice", ":", pw, "@example.com&ok=1"),
+    ):
+        _assert_sanitized_idempotent(gate, raw, [pw])
+    assert _assert_sanitized_idempotent(gate, _join("foo=alice", ":", pw, "@example.com&ok=1"), [pw]) == "foo=[REDACTED]@example.com&ok=1"
+
+    # enc_uri_pct1 & enc_uri_pct2 & mixed & pre-redacted uppercase preservation
+    for raw in (
+        _join("https%3A%2F%2Fuser%3A", pw, "%40example.com%2Fpath"),
+        _join("https%3a%2f%2fuser:", pw, "%40example.com"),
+        _join("https://user%3A", pw, "%40example.com/p"),
+        _join("%2F%2Fuser%3A", pw, "%40example.com/p"),
+        _join("user%3A", pw, "%40example.com"),
+        _join("foo=user%3A", pw, "%40example.com&ok=1"),
+        _join("https%3A%2F%2F[REDACTED]%2F%40", tok),
+        _join("https%3A%2F%2F[REDACTED]%2F%2F", tok, "%40example.com"),
+        _join("https%253A%252F%252Fuser%253A", pw, "%2540example.com%252Fpath"),
+        _join("https://user%253A", pw, "%2540example.com/p"),
+        _join("%252F%252Fuser%253A", pw, "%2540example.com"),
+        _join("user%253A", pw, "%2540example.com"),
+        _join("https%253a%252f%252f[REDACTED]%252f%2540", tok),
+        _join("https%3A%2F%2Fuser%3A", pw, "@example.com"),
+        _join("https://user:", pw, "%2540example.com/p"),
+    ):
+        _assert_sanitized_idempotent(gate, raw, [pw, tok])
+
+    assert gate.sanitize_diag("https%3A%2F%2F[REDACTED]%40example.com") == "https%3A%2F%2F[REDACTED]%40example.com"
+    assert gate.sanitize_diag("https%253A%252F%252F[REDACTED]%2540example.com") == "https%253A%252F%252F[REDACTED]%2540example.com"
+
+
+def test_sanitizer_yaml_json_prefixes_jwt_cli_and_dbl_slash_red_sp(gate):
+    tok = _make_fake_token("kv")
+    pw = _join("Pw", "Kv", "9630", "abc")
+
+    # yaml_secret, yaml_pw, json_token, json_apikey, json_pw
+    for raw in (
+        _join("secret: ", tok),
+        _join('client_secret: "', tok, '"\nother: ok'),
+        _join("api_secret: '", tok, "'"),
+        _join("  - secret: ", tok),
+        _join("password: ", pw),
+        _join('db_password: "', pw, '"'),
+        _join("passwd: ", pw),
+        _join("pwd: ", pw),
+        _join("pass: ", pw),
+        _join("app.password: ", pw),
+        _join("password = ", pw),
+        _join("token: ", "Bea", "rer ", tok),
+        _join("token: ", "Bas", "ic myword"),
+        _join('{"token": "', tok, '", "ok": true}'),
+        _join('{"access_token":"', tok, '","ok":1}'),
+        _join('{\\"token\\":\\"', tok, '\\",\\"ok\\":true}'),
+        _join('{"token" : "', tok, '", "ok": true}'),
+        _join('{\\\\\\"token\\\\\\":\\\\\\"', tok, '\\\\\\"}'),
+        _join('{"api_key": "', tok, '", "ok": true}'),
+        _join('{"apiKey": "', tok, '"}'),
+        _join('{"api-key": "', tok, '"}'),
+        _join('{"apikey":"', tok, '"}'),
+        _join('{\\"api_key\\":\\"', tok, '\\"}'),
+        _join('{"password": "', pw, '", "ok": true}'),
+        _join('{"passwd":"', pw, '"}'),
+        _join('{\\"password\\":\\"', pw, '\\"}'),
+        _join('{"password": "', pw, '"smug, "ok": 1}'),
+    ):
+        _assert_sanitized_idempotent(gate, raw, [tok, pw, "myword", "smug"])
+
+    # Prefix tokens & JWT (multi-arg _join so dual Gitleaks+GitGuardian stays at 0)
+    pfx_cases = [
+        ("pfx_ghp", _join("gh", "p_", "AbCdEf", "0123456789", "ZzYyXx")),
+        ("pfx_ghpat", _join("git", "hub_pat_", "11ABCDEF", "0123456789", "abcdef")),
+        ("pfx_sk_proj", _join("sk", "-proj-", "AbCdEf", "0123456789", "WwVvUu")),
+        ("pfx_sk_ant", _join("sk", "-ant-", "api03-", "AbCdEf", "0123456789")),
+        ("pfx_xai", _join("xa", "i-", "AbCdEf", "0123456789", "TtSsRr")),
+        ("pfx_glpat", _join("gl", "pat-", "AbCdEf", "012345", ".6789Zz")),
+        ("pfx_ya29", _join("ya", "29.", "AbCdEf", "0123456789", "QqPpOo")),
+        ("pfx_hf", _join("h", "f_", "AbCdEf", "0123456789", "NnMmLl")),
+        ("pfx_npm", _join("np", "m_", "AbCdEf", "0123456789", "KkJjHh")),
+        ("pfx_discord", _join("MTIzNDU2Nzg5", "MDEyMzQ1Njc4", ".", "AbCdEf", ".", "0123456789abcdef", "ABCDEFGHIJ")),
+        ("pfx_xoxb", _join("xo", "xb-", "123456-", "abcdef-", "9876543210")),
+        ("pfx_akia", _join("AK", "IA", "01234567", "89ABCDEF")),
+        ("pfx_asia", _join("AS", "IA", "FEDCBA98", "76543210")),
+        ("st_sk_live", _join("sk", "_live_", "AbCdEf", "0123456789", "GgFfEe")),
+        ("jwt_tok", _join("eyJ", "hbGciOiJ", "IUzI1NiJ9", ".", "eyJ", "zdWIiOiIx", "MjM0NTY3ODkwIn0", ".", "sigPart", "0123456789abc")),
+    ]
+    for _name, secret_tok in pfx_cases:
+        _assert_sanitized_idempotent(gate, _join("err ", secret_tok, " end"), [secret_tok, secret_tok[:8]])
+
+    # dbl_slash_red_sp & extra CLI flags
+    for raw in (
+        _join("https://[REDACTED] ", tok, "@example.com"),
+        _join("//[REDACTED] ", tok, "@example.com"),
+        _join("https://[REDACTED] ", tok),
+        _join("url=//[REDACTED] ", tok),
+        _join("token=[REDACTED]// ", tok, " ok=1"),
+        _join("https://[REDACTED]// ", tok, "@example.com"),
+        _join("// [REDACTED] ", tok),
+        _join("https://[REDACTED] // ", tok),
+        _join("https://[REDACTED] /@", tok),
+        _join("cmd --token ", tok, " --ok"),
+        _join("cmd --token=", tok, " --ok"),
+        _join("cmd --api-key ", tok, " --ok"),
+        _join("cmd --api-key=", tok, " --ok"),
+        _join("cmd --password ", pw, " --ok"),
+        _join('cmd --password "', pw, ' sp" --ok'),
+        _join("curl -u ", "alice", ":", pw, " https://example.com"),
+        _join("curl --user ", "alice", ":", pw, " https://example.com"),
+        _join("curl --user=", "alice", ":", pw, " https://example.com"),
+        _join('curl -u "', "alice", ":", pw, '" https://example.com'),
+        _join("curl -u", "alice", ":", pw, " https://example.com"),
+        _join("curl -u :", pw, " https://example.com"),
+        _join("cmd -u=", "alice", ":", pw, " --ok"),
+    ):
+        _assert_sanitized_idempotent(gate, raw, [tok, pw])
+    assert _assert_sanitized_idempotent(gate, _join("token=[REDACTED]// ", tok, " ok=1"), [tok]) == "token=[REDACTED] ok=1"
+
+    # Preservation & obs-fold idempotency
+    for clean in (
+        "git@github.com:org/repo.git",
+        "alice@example.com",
+        "mailto:alice@example.com",
+        "from:alice@example.com",
+        "error: invalid input",
+        "status=ok",
+        "code: 404",
+        "https://api.example.com/v1/items?page=2",
+        "https://api.example.com/v1?from=a:b&email=alice@example.com",
+        "https://[REDACTED]@api.example.com/v1",
+        "https://[REDACTED] failed",
+        "https://[REDACTED] error: timeout",
+        "https://[REDACTED] 401 Unauthorized",
+        "curl -u alice",
+        "systemctl -u nginx.service",
+        "cmd --username alice:info",
+        '{"token": "", "ok": true}',
+        '{"password": null, "ok": true}',
+        "my-xai-model-2026",
+        "my_npm_cache_dir",
+        "max_tokens: 100",
+        "some-very-long-service.staging.some-very-long-domain-name.com",
+    ):
+        assert gate.sanitize_diag(clean) == clean
+    for folded in (
+        "Authorization: Bearer [REDACTED]; X-Ok: 1",
+        "Cookie: [REDACTED] session=[REDACTED]",
+    ):
+        _assert_sanitized_idempotent(gate, folded, [])
+
+
 @pytest.mark.parametrize(
     "name",
     [
@@ -642,6 +830,18 @@ def test_sanitizer_uri_query_encoded_and_smuggling(gate):
         "50k_cookie",
         "https_bare_at_100k",
         "100k_query",
+        "enc_https_bare_at_50k",
+        "enc_https_bare_at_100k",
+        "enc2_https_bare_at_50k",
+        "enc2_https_bare_at_100k",
+        "50k_eq",
+        "100k_eq",
+        "50k_colon",
+        "100k_colon",
+        "bare_u_p_50k",
+        "50k_red_sp",
+        "50k_cli_tok",
+        "50k_discord_bad",
     ],
 )
 def test_sanitizer_linear_time_under_80ms(gate, name: str):
@@ -667,8 +867,32 @@ def test_sanitizer_linear_time_under_80ms(gate, name: str):
         payload = "Cookie: " + "a=1; " * 10_000
     elif name == "https_bare_at_100k":
         payload = "https://example.com/" + "@" * 100_000
-    else:
+    elif name == "100k_query":
         payload = "https://example.com/?" + "a=1&" * 25_000
+    elif name == "enc_https_bare_at_50k":
+        payload = "https%3A%2F%2Fexample.com%2F" + "%40" * 16_600
+    elif name == "enc_https_bare_at_100k":
+        payload = "https%3A%2F%2Fexample.com%2F" + "%40" * 33_300
+    elif name == "enc2_https_bare_at_50k":
+        payload = "https%253A%252F%252Fexample.com%252F" + "%2540" * 10_000
+    elif name == "enc2_https_bare_at_100k":
+        payload = "https%253A%252F%252Fexample.com%252F" + "%2540" * 20_000
+    elif name == "50k_eq":
+        payload = "a=1&" * 12_500
+    elif name == "100k_eq":
+        payload = "a=1&" * 25_000
+    elif name == "50k_colon":
+        payload = "a:1 " * 12_500
+    elif name == "100k_colon":
+        payload = "a:1 " * 25_000
+    elif name == "bare_u_p_50k":
+        payload = "a:b@" * 12_500 + "example.com"
+    elif name == "50k_red_sp":
+        payload = "https://[REDACTED] " * 2_600
+    elif name == "50k_cli_tok":
+        payload = "--token " * 6_250
+    else:
+        payload = ("a" * 20 + ".") * 2_380
 
     t0 = time.monotonic()
     out = gate.sanitize_diag(payload)
