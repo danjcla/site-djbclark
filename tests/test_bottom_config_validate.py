@@ -688,6 +688,13 @@ def _build_secret_probes() -> list[tuple[str, str, list[str]]]:
         ("next_raw_uri", _j("https://ok.example/cb?next=https://", usr, ":", pw, "@e.example"), [pw]),
         ("eq_dbl_slash", _j("eq_dbl_slash_x=//", usr, ":", pw, "@e.example/p"), [pw]),
         ("eq_dbl_slash_red", _j("eq_dbl_slash_r=//[REDACTED] ", pw, "@e.example"), [pw]),
+        ("eq_dbl_slash_red_sp2", _j("token=", "//[REDACTED] ", pw), [pw]),
+        ("eq_tri_slash_red_sp2", _j("token=", "///[REDACTED] ", pw), [pw]),
+        ("eq_pct_dbl_slash_red_pct20", _j("token=", "%2F%2F[REDACTED]%20", pw), [pw]),
+        ("eq_pct_dbl_slash_red_sp2", _j("token=", "%2F%2F[REDACTED] ", pw), [pw]),
+        ("eq_dbl_slash_sp_red_sp2", _j("token=", "// [REDACTED] ", pw), [pw]),
+        ("eq_https_red_sp2", _j("token=", "https://[REDACTED] ", pw), [pw]),
+        ("url_tri_slash_red_uri", _j("url=", "///[REDACTED] ", pw, "@e.example/a"), [pw]),
         ("bare_user_pass", _j(usr, ":", pw, "@e.example"), [pw]),
         ("smug_uri_space", _j("https://[REDACTED] ", pw, "@e.example"), [pw]),
         ("red_smug_at_slash", _j("https://[REDACTED]@/", pw, "@e.example/a"), [pw]),
@@ -701,8 +708,10 @@ def _build_secret_probes() -> list[tuple[str, str, list[str]]]:
         ("red_smug_tok_sp_eq_q", _j("https://e.example/p?token=[REDACTED] ", pw, "&ok=1"), [pw]),
         ("red_smug_tok_sp_scheme", _j("Token [REDACTED] ", pw), [pw]),
         ("smug_bearer_space", _j("Bearer [REDACTED] ", pw), [pw]),
+        ("smug_bearer_dbl_slash", _j("Bearer ", "//[REDACTED] ", pw), [pw]),
         ("smug_basic_space", _j("Basic [REDACTED] ", pw), [pw]),
         ("smug_flag_space", _j("--token [REDACTED] ", pw), [pw]),
+        ("smug_flag_dbl_slash", _j("--token ", "//[REDACTED] ", pw), [pw]),
         ("smug_user_space_colon", _j("cu", "rl -u [REDACTED] ", usr, ":", pw), [pw]),
         ("smug_header_fold", _j("Authorization: [REDACTED]\n  ", pw), [pw]),
         ("cli_token", _j("tool --token ", val), [val]),
@@ -785,6 +794,30 @@ def test_sanitizer_standalone_scheme_exact_idempotency() -> None:
     )
 
 
+def test_sanitizer_eq_dbl_slash_redacted_idempotency() -> None:
+    pw = _j("s3cr3t", "Z9xQ7", "mK2p")
+    for payload in (
+        _j("token=", "//[REDACTED] ", pw),
+        _j("token=", "%2F%2F[REDACTED]%20", pw),
+        _j("token=", "%2F%2F[REDACTED] ", pw),
+        _j("token=", "///[REDACTED] ", pw),
+        _j("token=", "// [REDACTED] ", pw),
+        _j("token=", "https://[REDACTED] ", pw),
+    ):
+        once = MOD.sanitize_diagnostic(payload)
+        assert once == "token=[REDACTED]", f"unexpected pass-1 output for {payload!r}: {once!r}"
+        assert MOD.sanitize_diagnostic(once) == once
+
+    # Preserve benign trailing words and non-secret url=//[REDACTED].
+    benign_tok = MOD.sanitize_diagnostic(_j("token=", "//[REDACTED] ", "ok"))
+    assert benign_tok == "token=[REDACTED] ok"
+    assert MOD.sanitize_diagnostic(benign_tok) == benign_tok
+
+    benign_url = _j("url=", "//[REDACTED]")
+    assert MOD.sanitize_diagnostic(benign_url) == benign_url
+    assert MOD.sanitize_diagnostic(benign_url + " ok") == benign_url + " ok"
+
+
 def test_sanitizer_ansi_and_controls() -> None:
     raw = "a\x1b[31mred\x1b[0m\x1b]52;c;QUJD\x07 \x9b32m \x9d0;t\x9c \u202e \u200b \ufeff \ud800 \x00 \x7f\nb\tc\r\nd\u2028e\u2029f"
     cleaned = MOD.sanitize_diagnostic(raw)
@@ -821,6 +854,7 @@ def test_sanitizer_preserves_benign_strings() -> None:
         "curl -u [REDACTED] https://example.com",
         "curl --oauth2-bearer [REDACTED] https://example.com",
         "token=[REDACTED] status=ok",
+        "url=//[REDACTED]",
         'Authorization: ""',
         "API Key: ",
         "password: null",
@@ -851,6 +885,7 @@ def test_sanitizer_linear_time_probes() -> None:
         ("dbl_bracket_red_50k", "token=[[REDACTED]] " * 2631),
         ("50k_cli_u", "-u " * 16666),
         ("red_tok_sp_50k", "token=[REDACTED] ok " * 2500),
+        ("eq_dbl_slash_red_50k", "token=//[REDACTED] ok " * 2272),
     ]
     for name, payload in probes:
         t0 = time.monotonic()

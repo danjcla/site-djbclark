@@ -181,7 +181,8 @@ _DBL_SLASH_RE = re.compile(
     re.IGNORECASE,
 )
 _ENC_SLASH_RE = re.compile(r"%(?:25)?2f", re.IGNORECASE)
-_ENC_RED_PREFIX_RE = re.compile(r"\A\[*\[REDACTED\]\]*", re.IGNORECASE)
+_SLASH_PREFIX_RE = re.compile(r"(?:\\{0,2}/|%(?:25)?2f)+", re.IGNORECASE)
+_ENC_RED_PREFIX_RE = re.compile(r"\[*\[REDACTED\]\]*", re.IGNORECASE)
 _ENC_RED_EXACT_RE = re.compile(r"\A\[REDACTED\]\Z")
 
 _ALL_KV_KEYS: frozenset[str] = frozenset(
@@ -748,6 +749,43 @@ def _looks_like_smuggled_token(tok: str, *, allow_colon: bool = False) -> bool:
     return core.isupper() and len(core) >= 16
 
 
+def _has_redacted_smug_prefix(val: str, text: str = "", end: int = 0) -> bool:
+    """Return True if val starts with '[REDACTED]' (optionally after slash/scheme prefixes)."""
+    if not val:
+        return False
+    ch = val[0]
+    if ch == "[":
+        return _ENC_RED_PREFIX_RE.match(val) is not None
+    pos = -1
+    if ch in ("/", "\\", "%"):
+        m = _SLASH_PREFIX_RE.match(val)
+        if m is not None:
+            pos = m.end()
+    elif ("/" in val or "%" in val) and ("[" in val or (text and val[-1] in ("/", "f", "F"))):
+        dbl = _DBL_SLASH_RE.search(val)
+        if dbl is not None:
+            pos = dbl.end()
+            m = _SLASH_PREFIX_RE.match(val, pos)
+            if m is not None:
+                pos = m.end()
+    if pos == -1:
+        return False
+    if pos < len(val):
+        return val[pos] == "[" and _ENC_RED_PREFIX_RE.match(val, pos) is not None
+    if text:
+        length = len(text)
+        nxt = end
+        while nxt < length and text[nxt] in (" ", "\t"):
+            nxt += 1
+        return (
+            nxt > end
+            and nxt < length
+            and text[nxt] == "["
+            and _ENC_RED_PREFIX_RE.match(text, nxt) is not None
+        )
+    return False
+
+
 def _consume_redacted_smuggled_tail(
     text: str,
     end: int,
@@ -1023,7 +1061,7 @@ def _redact_auth_schemes(text: str) -> str:
             continue
         if (
             scheme_low == "token"
-            and not _ENC_RED_PREFIX_RE.match(tok)
+            and not _has_redacted_smug_prefix(tok, text, end)
             and (
                 len(tok) < 8
                 or not (len(tok) >= 16 or _TOKEN_VALUE_HINT_RE.search(tok) is not None)
@@ -1034,7 +1072,7 @@ def _redact_auth_schemes(text: str) -> str:
             m = _AUTH_SCHEME_RE.search(text, pos)
             continue
         # Swallow "[REDACTED] <secret>" smuggling without eating ordinary prose words.
-        if tok[0] == "[" and _ENC_RED_PREFIX_RE.match(tok):
+        if _has_redacted_smug_prefix(tok, text, end):
             end = _consume_redacted_smuggled_tail(text, end, stop_finder)
         out.append(text[pos:val_start])
         out.append(REDACTED)
@@ -1239,11 +1277,11 @@ def _redact_uris_and_bare_creds(text: str) -> str:
         if dbl is not None and i + 1 < n_tok:
             after_dbl = tok[dbl.end() :]
             tok_has_at = _AT_MARKER_RE.search(tok, dbl.end()) is not None
-            starts_red = (not after_dbl) or (_ENC_RED_PREFIX_RE.match(after_dbl) is not None)
+            starts_red = (not after_dbl) or _has_redacted_smug_prefix(after_dbl)
             if not tok_has_at and starts_red:
                 # Check if next token has [REDACTED] when after_dbl is empty ("// [REDACTED] ...@host").
                 first_cand = matches[i + 1].group(0)
-                valid_smug = bool(after_dbl) or (_ENC_RED_PREFIX_RE.match(first_cand) is not None)
+                valid_smug = bool(after_dbl) or _has_redacted_smug_prefix(first_cand)
                 if valid_smug:
                     found_at_idx = -1
                     at_offset = -1
@@ -1464,7 +1502,7 @@ def _redact_kv_and_query(text: str) -> str:
             pos = end
             m = kv_re.search(scan_text, pos)
             continue
-        if val[0] == "[" and _ENC_RED_PREFIX_RE.match(val):
+        if _has_redacted_smug_prefix(val, text, end):
             end = _consume_redacted_smuggled_tail(text, end, stop_finder)
         out.append(REDACTED)
         pos = end
@@ -1548,7 +1586,7 @@ def _redact_cli_flags(text: str) -> str:
                     out.append(tok)
                     pos = end
                 else:
-                    if tok[0] == "[" and _ENC_RED_PREFIX_RE.match(tok):
+                    if _has_redacted_smug_prefix(tok, text, end):
                         end = _consume_redacted_smuggled_tail(text, end, stop_finder)
                     out.append(REDACTED)
                     pos = end
@@ -1588,7 +1626,7 @@ def _redact_cli_flags(text: str) -> str:
             should_redact = False
             if long_name == "proxy-user":
                 should_redact = bool(inner) and (bool(oq) or not _CLI_FLAG_LIKE_RE.match(inner))
-            elif ":" in inner or (inner and inner[0] == "[" and _ENC_RED_PREFIX_RE.match(inner)):
+            elif ":" in inner or _has_redacted_smug_prefix(inner, "" if oq else text, end):
                 should_redact = True
             elif long_name == "user":
                 if bool(inner) and _has_cred_prev_cmd(text, m.start()):
@@ -1614,7 +1652,7 @@ def _redact_cli_flags(text: str) -> str:
                 out.append(cq)
                 pos = end
             else:
-                if inner and inner[0] == "[" and _ENC_RED_PREFIX_RE.match(inner):
+                if _has_redacted_smug_prefix(inner, text, end):
                     end = _consume_redacted_smuggled_tail(
                         text, end, stop_finder, allow_colon=True
                     )
