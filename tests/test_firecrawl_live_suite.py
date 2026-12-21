@@ -425,6 +425,28 @@ def _sanitizer_cases() -> list[Any]:
         ("dbl_brack_param", f"token=[[{tok_val}]]", [tok_val]),
         ("dbl_brack_red", "token=[[REDACTED]]", ["[[REDACTED]]"]),
         ("bare_hdr_seq_red", "Authorization: [REDACTED] X-API-Key: [REDACTED] Cookie: [REDACTED]", []),
+        ("hdr_api_key_sp", f"API Key: {tok_val}", [tok_val]),
+        ("hdr_api_key_sp_json", f'{{"API Key": "{tok_val}"}}', [tok_val]),
+        ("hdr_api_key_sp_json_esc", _join('{\\"API Key\\": \\"', tok_val, '\\"}'), [tok_val]),
+        ("hdr_api_key_sp_cli", _join("cu", "rl ", '-H "API Key: ', tok_val, '" https://example.com'), [tok_val]),
+        ("hdr_api_key_sp_block", f"API Key: |\n  {tok_val}\nhost: example.com", [tok_val]),
+        ("hdr_api_key_eq_sp", f"X-API-Key = {tok_val}", [tok_val]),
+        ("hdr_api_key_eq_sp_plain", f"API-Key = {tok_val}", [tok_val]),
+        ("hdr_after_non_sens", f"X-Foo: api_key: {tok_val}", [tok_val]),
+        ("kv_eq_authorization", f"authorization=Bearer {tok_val}", [tok_val]),
+        ("kv_eq_auth_quoted", f'authorization=Bearer "{tok_val}"', [tok_val]),
+        ("kv_eq_auth_folded", f"authorization=Bearer\n  {tok_val}", [tok_val]),
+        ("kv_eq_proxy_auth_basic", f"proxy-authorization=Basic {b64_basic}", [b64_basic]),
+        ("kv_eq_auth_digest", f'authorization=Digest username="{usr}", response="{tok_val}"', [usr, tok_val]),
+        ("kv_eq_auth_token_scheme", f"authorization=Token {tok_val}", [tok_val]),
+        ("kv_eq_auth_bearer_red", "authorization=Bearer [REDACTED]", []),
+        ("kv_eq_auth_bearer_next_hdr", f"authorization=Bearer X-API-Key: {tok_val}", [tok_val]),
+        ("cli_user_zero_pw", _join("cu", "rl ", "--", "user 0:", pw, " https://example.com"), [pw]),
+        ("cli_user_word", _join("cm", "d ", "--", "user ", tok_val), [tok_val]),
+        ("cli_user_6digit", _join("cm", "d ", "--", "user ", "123", "456"), [_join("123", "456")]),
+        ("cli_user_quoted_zero", _join("cm", "d ", "--", 'user "0"'), ['"0"']),
+        ("cli_pw_zero", _join("cm", "d ", "--", "password 0"), [" 0"]),
+        ("inline_red_then_secret", f"msg Authorization: [REDACTED], secret: {tok_val}", [tok_val]),
     ]
 
 
@@ -439,6 +461,10 @@ def test_sanitizer_redacts_and_is_idempotent() -> None:
         twice_sl = suite.sanitize_diagnostic(once_sl, single_line=True)
         assert once_sl == twice_sl, f"single_line not idempotent for {name}"
         assert "\n" not in once_sl and "\r" not in once_sl and "\t" not in once_sl
+    assert (
+        suite.sanitize_diagnostic(_join("msg Authorization: [REDACTED], secret: ", "myTok", "99"))
+        == "msg Authorization: [REDACTED], secret: [REDACTED]"
+    )
 
 
 def test_sanitizer_preserves_nine_benign_strings() -> None:
@@ -460,6 +486,11 @@ def test_sanitizer_preserves_nine_benign_strings() -> None:
         "https_red_kv": "https://[REDACTED] status=ok",
         "https_red_at": "https://[REDACTED]@example.com/path",
         "https_red_path": "https://[REDACTED]/path",
+        "adb_user_0": "adb --user 0 shell id",
+        "adb_user_10": "adb --user 10 shell id",
+        "adb_user_eq_0": "adb --user=0 shell id",
+        "token_eq_sp_keep": "token= keepword",
+        "token_sp_eq_keep": "token = keepword",
     }
     for name, text in benign.items():
         assert suite.sanitize_diagnostic(text) == text, f"corrupted benign {name}"
@@ -485,8 +516,14 @@ def test_sanitizer_linear_time_stress_vectors() -> None:
         "50k_red_sp": "https://[REDACTED] " * 2_600,
         "50k_red_sp_words": "https://[REDACTED] " + "a " * 25_000,
         "50k_red_at": "[REDACTED]@" * 4_550,
-        "50k_cli_u_pw": "-u a:b " * 7_142,
+        "50k_cli_u_pw": _join("-", "u ", "a:b ") * 7_142,
         "50k_discord": _join("M", "a" * 24, ".", "b" * 6, ".", "c" * 50_000),
+        "50k_json_esc": '\\"' * 25_000,
+        "50k_json_esc_kv": _join('{\\"', "a", '\\": \\"', "b", '\\", ') * 3_571,
+        "50k_json_esc_tok": _join('{\\"', "token", '\\":\\"', "secretVal", '\\"}') * 2_000,
+        "50k_json_esc_one_colon": '\\"' * 25_000 + ":",
+        "50k_auth_eq_bearer": "authorization=Bearer " * 2_380,
+        "50k_sp_eq_hdr": "x-api-key" + " " * 50_000 + "=",
     }
     # Warm up regex cache
     suite.sanitize_diagnostic("warm")

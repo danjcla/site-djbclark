@@ -181,6 +181,7 @@ _YAML_KV_KEYS: tuple[str, ...] = (
     "api-secret",
     "api_key",
     "api-key",
+    "api key",
     "apikey",
     "id_token",
     "csrf_token",
@@ -216,9 +217,10 @@ _MATRIX_KEYS: tuple[str, ...] = (
 
 _KV_COLON_ALT = "|".join(re.escape(k) for k in _KV_COLON_KEYS)
 _MATRIX_ALT = "|".join(re.escape(k) for k in _MATRIX_KEYS)
-_QUOTED_KEY_ALT = "|".join(
-    re.escape(k) for k in dict.fromkeys(_SENSITIVE_HEADERS + _SENSITIVE_PARAM_KEYS + _YAML_KV_KEYS)
+_QUOTED_KEY_SET = frozenset(
+    dict.fromkeys(_SENSITIVE_HEADERS + _SENSITIVE_PARAM_KEYS + _YAML_KV_KEYS)
 )
+_KEY_TOKEN_PAT = r"[A-Za-z][A-Za-z0-9_-]{2,31}(?:[ ]key)?"
 
 _ASCII_CTRL_RE = re.compile(r"[\x00-\x1f\x7f]")
 _SANITIZE_ASCII_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
@@ -242,19 +244,20 @@ _HDR_LINE_RE = re.compile(
 )
 _ANY_HDR_NAME_RE = re.compile(r"^[ \t]*[A-Za-z][A-Za-z0-9_-]*[ \t]*:")
 _INLINE_QUOTED_KV_RE = re.compile(
-    rf"(?P<q>\\\"|[\"'])(?P<key>{_QUOTED_KEY_ALT})(?P=q)[ \t]*:[ \t]*(?P<vq>\\\"|[\"'])",
+    rf"(?P<q>\\\"|[\"'])(?P<key>{_KEY_TOKEN_PAT})(?P=q)[ \t]*:[ \t]*(?P<vq>\\\"|[\"'])",
     re.IGNORECASE,
 )
 _INLINE_HDR_QUOTED_RE = re.compile(
-    rf"(?:^|(?<=[\s;,({{\[]))(?P<hdr>{_KV_COLON_ALT})[ \t]*:[ \t]*(?P<vq>\\\"|[\"'])",
+    rf"(?:^|(?<=[\s;,({{\[]))(?P<key>{_KEY_TOKEN_PAT})[ \t]*:[ \t]*(?P<vq>\\\"|[\"'])",
     re.IGNORECASE,
 )
 _INLINE_HDR_UNQUOTED_RE = re.compile(
-    rf"(?P<pre>^|[\s;,({{\[])(?P<hdr>{_KV_COLON_ALT})[ \t]*:[ \t]*(?P<val>[^\r\n,}})]+)",
+    rf"(?:^|(?<=[\s;,({{\[]))(?P<key>{_KEY_TOKEN_PAT})[ \t]*:[ \t]*",
     re.IGNORECASE,
 )
+_INLINE_HDR_VAL_RE = re.compile(r"[^\r\n,})]+")
 _INLINE_WHOLE_HDR_QUOTED_RE = re.compile(
-    rf"(?P<vq>\\\"|[\"'])(?P<hdr>{_KV_COLON_ALT})[ \t]*:[ \t]*",
+    rf"(?P<vq>\\\"|[\"'])(?P<key>{_KEY_TOKEN_PAT})[ \t]*:[ \t]*",
     re.IGNORECASE,
 )
 _AUTH_HEADER_EQ_RE = re.compile(
@@ -351,7 +354,7 @@ _PROTO_REL_PREV = frozenset(" \t\r\n=\"'`([<,;")
 _HOST_FIRST_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789[")
 
 _PARAM_KV_RE = re.compile(
-    r"(?:^|(?<=[\s?&;#,'\"(\[{=/]))(?P<key>[A-Za-z][A-Za-z0-9_-]{2,24})=",
+    r"(?:^|(?<=[\s?&;#,'\"(\[{=/]))(?P<key>[A-Za-z][A-Za-z0-9_-]{2,24})(?P<eqws>[ \t]*)=(?P<vws>[ \t]*)",
     re.IGNORECASE,
 )
 _MATRIX_KV_RE = re.compile(
@@ -1004,6 +1007,8 @@ def _consume_yaml_block(lines: list[str], start: int, key_indent: int, *, is_lis
 
 
 def _redact_hdr_lines(text: str) -> str:
+    if ":" not in text:
+        return text
     lines = text.split("\n")
     out: list[str] = []
     i = 0
@@ -1066,15 +1071,21 @@ def _redact_hdr_lines(text: str) -> str:
 
 
 def _redact_inline_quoted(text: str) -> str:
-    if '"' not in text and "'" not in text:
+    if ":" not in text or ('"' not in text and "'" not in text):
         return text
     out: list[str] = []
     pos = 0
-    for pattern in (_INLINE_QUOTED_KV_RE, _INLINE_HDR_QUOTED_RE, _INLINE_WHOLE_HDR_QUOTED_RE):
+    for pattern, key_set in (
+        (_INLINE_QUOTED_KV_RE, _QUOTED_KEY_SET),
+        (_INLINE_HDR_QUOTED_RE, _KV_COLON_KEYS_SET),
+        (_INLINE_WHOLE_HDR_QUOTED_RE, _KV_COLON_KEYS_SET),
+    ):
         out = []
         pos = 0
         for m in pattern.finditer(text):
             if m.start() < pos:
+                continue
+            if m.group("key").lower() not in key_set:
                 continue
             vq = m.group("vq")
             val_start = m.end()
@@ -1115,61 +1126,121 @@ def _find_closing_quote(text: str, vq: str, start: int, end: int) -> int:
     return -1
 
 
-def _redact_inline_headers_and_eq(text: str) -> str:
-    out: list[str] = []
-    pos = 0
-    for m in _INLINE_HDR_UNQUOTED_RE.finditer(text):
-        if m.start() < pos:
-            continue
-        val_raw = m.group("val")
-        val_start = m.start("val")
-        val_end = m.end("val")
-        if val_raw.startswith(('\\"', '"', "'")):
-            continue
-        val_stripped = val_raw.strip()
-        if not val_stripped or _is_already_redacted_val(val_stripped) or _ALL_REDACTED_HDR_REST_RE.fullmatch(val_stripped):
-            continue
-        out.append(text[pos:val_start])
-        out.append(_REDACTED)
-        pos = val_end
-    if out:
-        out.append(text[pos:])
-        text = "".join(out)
-
-    out = []
-    pos = 0
-    for m in _AUTH_HEADER_EQ_RE.finditer(text):
-        if m.start() < pos:
-            continue
-        q = m.group("q")
-        val_start = m.end()
-        line_end = text.find("\n", val_start)
-        if line_end == -1:
-            line_end = len(text)
-        if q:
-            close_idx = _find_closing_quote(text, q, val_start, line_end)
-            if close_idx == -1:
-                continue
-            inner = text[val_start:close_idx]
-            if _is_already_redacted_val(inner):
-                continue
-            out.append(text[pos:val_start])
-            out.append(_REDACTED)
-            pos = close_idx
+def _extend_auth_eq_scheme_end(text: str, scheme_low: str, scheme_end: int, line_end: int) -> int:
+    n = len(text)
+    ws_end = scheme_end
+    while ws_end < line_end and text[ws_end] in " \t":
+        ws_end += 1
+    cur_line_end = line_end
+    if ws_end == line_end:
+        if line_end < n and text[line_end] == "\n":
+            nxt_start = line_end + 1
+            nxt_end = text.find("\n", nxt_start)
+            if nxt_end == -1:
+                nxt_end = n
+            nxt_line = text[nxt_start:nxt_end]
+            if nxt_line.strip() and not _ANY_HDR_NAME_RE.match(nxt_line):
+                ws_end = nxt_start
+                while ws_end < nxt_end and text[ws_end] in " \t":
+                    ws_end += 1
+                cur_line_end = nxt_end
+            else:
+                return scheme_end
         else:
-            j = val_start
-            while j < line_end and text[j] not in " \t&;,)}":
-                j += 1
-            raw_v = text[val_start:j]
-            trimmed, _ = _trim_unmatched_brackets(raw_v)
-            if not trimmed or _is_already_redacted_val(trimmed):
+            return scheme_end
+    elif ws_end == scheme_end:
+        return scheme_end
+    if scheme_low in ("digest", "hawk") and _DIGEST_HAWK_PARAM_RE.match(text[ws_end:cur_line_end]):
+        k = ws_end
+        while k < cur_line_end and text[k] not in ";})]\n":
+            if text[k] == "\\" and k + 1 < cur_line_end and text[k + 1] == '"':
+                break
+            k += 1
+        return k if k > ws_end else scheme_end
+    for q2 in ('\\"', '"', "'"):
+        if text.startswith(q2, ws_end):
+            close_idx = _find_closing_quote(text, q2, ws_end + len(q2), cur_line_end)
+            if close_idx != -1:
+                return close_idx + len(q2)
+            return scheme_end
+    k = ws_end
+    while k < cur_line_end and text[k] not in " \t&;,)}":
+        k += 1
+    arg_trimmed, _ = _trim_unmatched_brackets(text[ws_end:k])
+    if not arg_trimmed or (arg_trimmed.endswith(":") and arg_trimmed[:-1].lower() in _KV_COLON_KEYS_SET):
+        return scheme_end
+    return ws_end + len(arg_trimmed)
+
+
+def _redact_inline_headers_and_eq(text: str) -> str:
+    if ":" in text:
+        out: list[str] = []
+        pos = 0
+        scan_pos = 0
+        for m in _INLINE_HDR_UNQUOTED_RE.finditer(text):
+            if m.start() < scan_pos:
+                continue
+            if m.group("key").lower() not in _KV_COLON_KEYS_SET:
+                continue
+            val_start = m.end()
+            if text.startswith(('\\"', '"', "'"), val_start):
+                continue
+            vm = _INLINE_HDR_VAL_RE.match(text, val_start)
+            if vm is None:
+                continue
+            val_raw = vm.group(0)
+            val_end = vm.end()
+            val_stripped = val_raw.strip()
+            if not val_stripped or _is_already_redacted_val(val_stripped) or _ALL_REDACTED_HDR_REST_RE.fullmatch(val_stripped):
+                scan_pos = val_end
                 continue
             out.append(text[pos:val_start])
             out.append(_REDACTED)
-            pos = val_start + len(trimmed)
-    if out:
-        out.append(text[pos:])
-        text = "".join(out)
+            pos = val_end
+            scan_pos = val_end
+        if out:
+            out.append(text[pos:])
+            text = "".join(out)
+
+    if "=" in text:
+        out = []
+        pos = 0
+        for m in _AUTH_HEADER_EQ_RE.finditer(text):
+            if m.start() < pos:
+                continue
+            q = m.group("q")
+            val_start = m.end()
+            line_end = text.find("\n", val_start)
+            if line_end == -1:
+                line_end = len(text)
+            if q:
+                close_idx = _find_closing_quote(text, q, val_start, line_end)
+                if close_idx == -1:
+                    continue
+                inner = text[val_start:close_idx]
+                if _is_already_redacted_val(inner):
+                    continue
+                out.append(text[pos:val_start])
+                out.append(_REDACTED)
+                pos = close_idx
+            else:
+                j = val_start
+                while j < line_end and text[j] not in " \t&;,)}":
+                    j += 1
+                raw_v = text[val_start:j]
+                trimmed, _ = _trim_unmatched_brackets(raw_v)
+                if not trimmed or _is_already_redacted_val(trimmed):
+                    continue
+                end = val_start + len(trimmed)
+                trimmed_low = trimmed.lower()
+                if trimmed_low in _FOLD_SCHEMES:
+                    end = _extend_auth_eq_scheme_end(text, trimmed_low, end, line_end)
+                out.append(text[pos:val_start])
+                out.append(_REDACTED)
+                pos = end
+        if out:
+            out.append(text[pos:])
+            text = "".join(out)
     return text
 
 
@@ -1337,6 +1408,8 @@ def _redact_cli_flags(text: str) -> str:
             raw_v = text[val_start:j]
             trimmed, _ = _trim_unmatched_brackets(raw_v)
             if not trimmed or _is_already_redacted_val(trimmed):
+                continue
+            if m.group("flag").lower() == "--user" and trimmed.isascii() and trimmed.isdigit() and len(trimmed) <= 5:
                 continue
             out.append(text[pos:val_start])
             out.append(_REDACTED)
@@ -1777,6 +1850,8 @@ def _collect_uri_and_param_spans(norm: str) -> list[tuple[int, int, str]]:
                 continue
             key_l = m.group("key").lower()
             if key_l not in _SENSITIVE_PARAM_KEYS_SET:
+                continue
+            if (m.group("eqws") or m.group("vws")) and key_l not in _SENSITIVE_HEADERS_SET:
                 continue
             if key_l in _QUERY_ONLY_PARAM_KEYS and not (ks > 0 and norm[ks - 1] in "?&;#"):
                 continue
