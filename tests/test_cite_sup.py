@@ -389,6 +389,27 @@ class CiteSupIOAndCLIGuardTests(unittest.TestCase):
         self.assertNotIn("\x9b", err)
         self.assertIn("[REDACTED]", err)
 
+    def test_read_and_dir_open_use_cloexec(self) -> None:
+        cloexec = getattr(os, "O_CLOEXEC", 0)
+        if cloexec == 0:
+            self.skipTest("O_CLOEXEC unavailable on this platform")
+        report = self.dir / "cloexec.md"
+        report.write_text(_sample_report(), encoding="utf-8")
+        seen_opens: list[tuple[str, int]] = []
+        real_open = os.open
+
+        def _spy_open(path: str, flags: int, *args: int, **kwargs: int) -> int:
+            if path in (str(report), str(self.dir)):
+                seen_opens.append((path, flags))
+            return real_open(path, flags, *args, **kwargs)
+
+        with mock.patch.object(os, "open", side_effect=_spy_open):
+            rc, _out, err = _run_main([str(report)])
+        self.assertEqual(rc, 0, err)
+        self.assertEqual({p for p, _f in seen_opens}, {str(report), str(self.dir)})
+        for path, flags in seen_opens:
+            self.assertTrue(flags & cloexec, f"missing O_CLOEXEC for {path} flags={flags:#x}")
+
 
 class SanitizerTests(unittest.TestCase):
     def _check_redacted(self, sample: str, secrets: list[str]) -> str:
@@ -644,6 +665,107 @@ class SanitizerTests(unittest.TestCase):
         for item in benign:
             self.assertEqual(CITE.sanitize_diagnostic(item), item, f"mutated benign: {item!r}")
 
+    def test_wave2_smuggling_env_ovh_json_escaped_and_brackets(self) -> None:
+        sec = _join("W2x", "9kP", "4mR", "7qT")
+        cases = [
+            _join("API_", "TOK", "EN=", sec),
+            _join("export PASS", "WORD=", sec),
+            _join("export DB_PASS", "WORD=", sec),
+            _join("export TOK", "EN=", sec),
+            _join("export API_TOK", "EN=", sec),
+            _join("X-Ovh-Appli", "cation: ", sec),
+            _join("X-Ovh-Con", "sumer: ", sec),
+            _join("X-Ovh-Sig", "nature: ", sec),
+            _join("OVH_APPLI", "CATION_KEY=", sec),
+            _join("OVH_APPLI", "CATION_SECRET=", sec),
+            _join("OVH_CON", "SUMER_KEY=", sec),
+            _join("ht", "tps://[REDACTED]@/", sec, "@example.com/a"),
+            _join("ht", "tps://user:[REDACTED]/", sec, "@example.com/a"),
+            _join("ht", "tps://[REDACTED]/", sec, "@example.com/a"),
+            _join("ht", "tps://[REDACTED]%2F", sec, "@example.com/a"),
+            _join("ht", "tps://[REDACTED]%252F", sec, "@example.com/a"),
+            _join("to", "ken=[REDACTED] ", sec),
+            _join("ht", "tps://example.com/?to", "ken=[REDACTED] ", sec),
+            _join("to", "ken=//[REDACTED] ", sec),
+            _join("//to", "ken=[REDACTED] ", sec),
+            _join("//=[REDACTED] ", sec),
+            _join("to", "ken=[REDACTED] // ", sec),
+            _join("to", "ken=//[REDACTED] [REDACTED] ", sec),
+            _join("ht", "tps:///", sec, "@example.com/a"),
+            _join("ht", "tps://@/", sec, "@example.com/a"),
+            _join("ht", "tps://@%2F", sec, "@example.com/a"),
+            _join("ht", "tps://%40%2F", sec, "@example.com/a"),
+            _join("ht", "tps://%2540%252F", sec, "@example.com/a"),
+            _join("@/", sec, "@example.com/a"),
+            _join("%40%2F", sec, "@example.com/a"),
+            _join("%2540%252F", sec, "@example.com/a"),
+            _join("--hea", 'der "Authori', "zation: Bea", "rer //[REDACTED] ", sec, '"'),
+            _join("--bea", "rer //[REDACTED] ", sec),
+            _join("--hea", 'der "Authori', "zation: Bea", "rer //[REDACTED] [REDACTED] ", sec, '"'),
+            _join("--bea", "rer //[REDACTED] [REDACTED] ", sec),
+            _join("Authori", "zation: Dig", 'est [[REDACTED]] response="', sec, '"'),
+            _join("Authori", "zation: [[REDACTED]] Dig", 'est response="', sec, '"'),
+            _join("Authori", "zation: [[REDACTED]]Dig", 'est response="', sec, '"'),
+            _join("Dig", 'est [[REDACTED]] response="', sec, '"'),
+            _join("{\\", '"to', "ken\\", '": \\"', sec, '\\"}'),
+            _join("{\\", '"pass', "word\\", '": \\"', sec, '\\"}'),
+            _join("{\\", '"authori', "zation\\", '":\\"', "Bea", "rer ", sec, '\\"}'),
+            _join("cu", "rl", " -", "u [REDACTED] ", sec, " ht", "tps://example.com"),
+            _join("cu", "rl", " -", "u user: ", sec, " ht", "tps://example.com"),
+            _join("cu", "rl", " -", "u user ", sec, " ht", "tps://example.com"),
+            _join("to", "ken: ", sec),
+            _join("to", "ken : ", sec),
+            _join("to", "ken=[", sec),
+            _join("to", "ken=[", sec, "]"),
+            _join("to", "ken=[REDACTED][", sec),
+            _join("to", "ken=[[", sec, "]]"),
+            _join("to", "ken=[[REDACTED]]", sec),
+            _join("to", "ken=[[REDACTED] ", sec),
+            _join("to", "ken:[[", sec, "]]"),
+            _join("to", "ken:[[REDACTED]]", sec),
+            _join("to", "ken:[[REDACTED] ", sec),
+            _join("[REDACTED]@", sec),
+            _join("[REDACTED]@", sec, "/"),
+            _join("ht", "tps://[REDACTED]@", sec),
+            _join("[REDACTED]@", sec, "@example.com"),
+            _join("[REDACTED]:", sec, "@example.com"),
+            _join("ht", "tps:// ", sec, "@example.com"),
+            _join("ht", "tps://user: ", sec, "@example.com"),
+        ]
+        for sample in cases:
+            self._check_redacted(sample, [sec])
+
+        idem_only = [
+            _join("to", "ken=//[REDACTED] [REDACTED]"),
+            _join("to", "ken=[REDACTED]]]"),
+            _join("to", "ken:[REDACTED]]]"),
+        ]
+        for sample in idem_only:
+            p1 = CITE.sanitize_diagnostic(sample)
+            p2 = CITE.sanitize_diagnostic(p1)
+            self.assertEqual(p1, p2, f"not idempotent: {sample!r} -> {p1!r} -> {p2!r}")
+            self.assertNotIn("[[", p1)
+            self.assertNotIn("]]", p1)
+
+        escaped_auth = _join("{\\", '"authori', "zation\\", '":\\"', "Bea", "rer ", sec, '\\"}')
+        esc_out = CITE.sanitize_diagnostic(escaped_auth)
+        self.assertTrue(esc_out.endswith('\\"}'), f"lost escaped closing quote: {esc_out!r}")
+
+        spaced_url = _join("cu", "rl", " -", "u [REDACTED] ", sec, " ht", "tps://example.com")
+        self.assertEqual(
+            CITE.sanitize_diagnostic(spaced_url),
+            _join("cu", "rl", " -", "u [REDACTED] ht", "tps://example.com"),
+        )
+        dot_tok = _join("to", "ken=", sec, ". ok")
+        self.assertEqual(
+            CITE.sanitize_diagnostic(dot_tok),
+            _join("to", "ken=[REDACTED]. ok"),
+        )
+        self.assertEqual(
+            CITE.sanitize_diagnostic(_join("[to", "ken=[REDACTED]]")),
+            _join("[to", "ken=[REDACTED]]"),
+        )
+
     def test_linear_time_pathological_inputs(self) -> None:
         pathological = [
             "a:" * 25000 + "@x",
@@ -654,7 +776,9 @@ class SanitizerTests(unittest.TestCase):
             "[" * 25000,
             "[" * 25000 + "REDACTED",
             "[" * 25000 + " REDACTED]",
-            _join("to", "ken=") + "[" * 25000,
+            _join("to", "ken=") + "[" * 50000,
+            _join("to", "ken=") + "[a" * 25000,
+            _join("to", "ken:") + "[" * 50000,
             _join("Bea", "rer ") + "[" * 25000,
             (_join("-----BEG", "IN PRI", "VATE KEY-----\n")) * 1000,
             (_join("Authori", "zation: Bea", "rer a\n")) * 5000,
