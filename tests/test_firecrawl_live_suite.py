@@ -187,7 +187,28 @@ def test_safe_io_reads_writes_and_fsync(tmp_path: Path, monkeypatch: pytest.Monk
 
 def test_validation_guards(tmp_path: Path) -> None:
     assert suite._validate_home("/tmp/test-home") == "/tmp/test-home"
-    for bad_home in (None, "", "relative/path", _SubStr("/tmp/x"), "/tmp/a\x00b", "/tmp/a\x1b[31m", "/tmp/a\u202eb", "/tmp/a\u2028b", "/tmp/a\u2029b", "/tmp/a\ud800b"):
+    assert suite._validate_home("/tmp/a..b") == "/tmp/a..b"
+    for bad_home in (
+        None,
+        "",
+        "relative/path",
+        "~",
+        "~/sub",
+        _SubStr("/tmp/x"),
+        "/tmp/../etc",
+        "/tmp/..",
+        "/..",
+        "/tmp/a\x00b",
+        "/tmp/a\nb",
+        "/tmp/a\rb",
+        "/tmp/a\tb",
+        "/tmp/é\nb",
+        "/tmp/a\x1b[31m",
+        "/tmp/a\u202eb",
+        "/tmp/a\u2028b",
+        "/tmp/a\u2029b",
+        "/tmp/a\ud800b",
+    ):
         with pytest.raises(ValueError):
             suite._validate_home(bad_home)
 
@@ -196,11 +217,12 @@ def test_validation_guards(tmp_path: Path) -> None:
             suite._validate_port(bad_port)
     assert suite._validate_port(19101) == 19101
 
-    for bad_t in (True, 0, -1, float("nan"), float("inf"), float("-inf"), "5", _SubFloat(1.5)):
+    for bad_t in (True, False, 0, -1, float("nan"), float("inf"), float("-inf"), "5", _SubFloat(1.5), 1e9, 600.1, 10**400):
         with pytest.raises(ValueError):
             suite._validate_timeout(bad_t)
     assert suite._validate_timeout(2) == 2.0
     assert suite._validate_timeout(2.5) == 2.5
+    assert suite._validate_timeout(600.0) == 600.0
 
     assert suite._validate_url("https://example.com/a?b=1") == "https://example.com/a?b=1"
     assert suite._validate_url("http://127.0.0.1:9/api") == "http://127.0.0.1:9/api"
@@ -286,6 +308,8 @@ def _sanitizer_cases() -> list[Any]:
     hf_tok = _join("hf_", "AbCdEfGh12345678")
     npm_tok = _join("npm_", "AbCdEfGh12345678")
     discord_tok = _join("M", "AbCdEfGhIjKlMnOpQrStUvWx", ".", "12abCD", ".", "abcdefghijklmnopqrstuvwxyz123")
+    discord_tok_o = _join("O", "AbCdEfGh", "IjKlMnOp", "QrStUvWx", ".", "12abCD", ".", "abcdefghij", "klmnopqrst", "uvwxyz1234567890")
+    discord_mfa = _join("mfa", ".", "AbCdEfGh12", "34567890ab", "cdefghijkl", "mnopqrstuv")
     slk_hook = _join("https://hooks.", "slack.", "com/services/", "T00001/", "B00001/", "synthHookVal")
     pem_hdr = _join("-----BEGIN ", "RSA PRIVATE ", "KEY-----")
     pem_ftr = _join("-----END ", "RSA PRIVATE ", "KEY-----")
@@ -311,6 +335,18 @@ def _sanitizer_cases() -> list[Any]:
         ("set_cookie_hdr", f"Set-Cookie: session={tok_val}; HttpOnly", [tok_val]),
         ("x_api_key", f"X-API-Key: {tok_val}", [tok_val]),
         ("x_auth_token", f"X-Auth-Token: {tok_val}", [tok_val]),
+        ("hdr_x_goog_key", f"X-Goog-Api-Key: {tok_val}", [tok_val]),
+        ("hdr_x_goog_key_short", f"X-Goog-Key: {tok_val}", [tok_val]),
+        ("hdr_x_goog_key_cli", f'curl -H "X-Goog-Api-Key: {tok_val}" https://example.com', [tok_val]),
+        ("yaml_secret", f"secret: {tok_val}", [tok_val]),
+        ("yaml_secret_block", f"secret: |\n  {tok_val}\nhost: example.com", [tok_val]),
+        ("yaml_secret_inline", f"cfg: {{secret: {tok_val}, token: {pw}}}", [tok_val, pw]),
+        ("yaml_pw", f"password: {pw}", [pw]),
+        ("yaml_pw_list", f"- passwd: {pw}", [pw]),
+        ("yaml_token", f"token: {tok_val}", [tok_val]),
+        ("yaml_api_token", f"api_token: {tok_val}", [tok_val]),
+        ("yaml_apikey", f"api_key: {tok_val}", [tok_val]),
+        ("yaml_apikey_camel", f"apiKey: {tok_val}", [tok_val]),
         ("multiline_hdr", f"Authorization: Bearer {tok_val}\nX-API-Key: {hf_tok}\nCookie: sid={npm_tok}", [tok_val, hf_tok, npm_tok]),
         ("crlf_hdr", f"Authorization: Bearer {tok_val}\r\nSet-Cookie: s={npm_tok}\r\n", [tok_val, npm_tok]),
         ("bearer_dquote_tok", f'Bearer "{tok_val}"', [tok_val]),
@@ -318,8 +354,14 @@ def _sanitizer_cases() -> list[Any]:
         ("bearer_nl_folded_bare", f"msg Bearer\n   {tok_val}", [tok_val]),
         ("q_key", f"https://example.com/a?key={tok_val}&page=2", [tok_val]),
         ("q_code", f"https://example.com/cb?code={tok_val}&page=1", [tok_val]),
+        ("q_code_amp", f"https://example.com/cb?a=1&code={tok_val}", [tok_val]),
+        ("q_code_semi", f"https://example.com/cb;code={tok_val}", [tok_val]),
+        ("q_code_hash", f"https://example.com/cb#code={tok_val}", [tok_val]),
+        ("q_code_pct", f"example%3fcode%3d{tok_val}", [tok_val]),
         ("q_next_pct1", f"https://app.example/l?next=https%3A%2F%2Fevil.example%2F%3Ftoken%3D{tok_val}", [tok_val]),
         ("q_next_pct2", f"https://app.example/l?next=https%253A%252F%252Fevil.example%252F%253Fcode%253D{tok_val}", [tok_val]),
+        ("uri_q_otp", f"https://example.com/verify?otp={tok_val}&u=1", [tok_val]),
+        ("uri_q_hmac", f"https://example.com/hook?hmac={tok_val}&ts=1", [tok_val]),
         ("bare_q_enc_1", f"api_key%3D{tok_val}", [tok_val]),
         ("bare_q_acc_pct", f"access_token%3D{tok_val}", [tok_val]),
         ("slash_only_pw", _join("https://", usr, ":/", "@example.com/path"), [usr]),
@@ -343,13 +385,40 @@ def _sanitizer_cases() -> list[Any]:
         ("pfx_hf", hf_tok, [hf_tok]),
         ("pfx_npm", npm_tok, [npm_tok]),
         ("pfx_discord", discord_tok, [discord_tok]),
+        ("pfx_discord_o", discord_tok_o, [discord_tok_o]),
+        ("pfx_discord_mfa", discord_mfa, [discord_mfa]),
         ("st_sk_live", sk_live, [sk_live]),
         ("slk_hook_st", slk_hook, [slk_hook]),
         ("cli_token_flag", f"cmd --token {tok_val}", [tok_val]),
         ("cli_api_key_eq", f"cmd --api-key={tok_val}", [tok_val]),
+        ("cli_u_pw", _join("cu", "rl ", "-", "u ", usr, ":", pw, " https://example.com"), [usr, pw]),
+        ("cli_u_attached", _join("cu", "rl ", "-", "u", usr, ":", pw, " https://example.com"), [usr, pw]),
+        ("cli_u_quoted", _join("cu", "rl ", "-", 'u "', usr, ":", pw, '" https://example.com'), [usr, pw]),
+        ("cli_user_pw", _join("cu", "rl ", "--", "user ", usr, ":", pw, " https://example.com"), [usr, pw]),
+        ("cli_user_eq_pw", _join("cu", "rl ", "--", "user=", usr, ":", pw, " https://example.com"), [usr, pw]),
+        ("cli_proxy_u_pw", _join("cu", "rl ", "-", "U ", usr, ":", pw, " https://example.com"), [usr, pw]),
+        ("cli_proxy_user_pw", _join("cu", "rl ", "--", "proxy-user ", usr, ":", pw, " https://example.com"), [usr, pw]),
+        ("cli_proxy_user_eq", _join("cu", "rl ", "--", "proxy-user=", usr, ":", pw, " https://example.com"), [usr, pw]),
         ("red_smug_hdr", f"Authorization: [REDACTED]{tok_val}", [tok_val]),
         ("red_smug_hdr_multi", f"Authorization: [REDACTED] X-API-Key: {tok_val}", [tok_val]),
         ("red_smug_param", f"https://example.com/?token=[REDACTED]{tok_val}", [tok_val]),
+        ("red_smug_at_slash", _join("https://[REDACTED]", tok_val, "@/path"), [tok_val]),
+        ("red_smug_at_slash_sep", _join("https://[REDACTED]/", tok_val, "@example.com"), [tok_val]),
+        ("red_smug_at_slash_sp", _join("https://[REDACTED]/ ", tok_val, "@example.com"), [tok_val]),
+        ("red_smug_dbl_slash", f"next=//[REDACTED]{tok_val}", [tok_val]),
+        ("red_smug_dbl_slash_at", _join("next=//[REDACTED]/", tok_val, "@evil.example"), [tok_val]),
+        ("red_smug_dbl_slash_nested", _join("https://[REDACTED]//", tok_val, "@evil.example"), [tok_val]),
+        ("dbl_slash_red_sp", f"next=//[REDACTED] {tok_val}", [tok_val]),
+        ("dbl_slash_red_sp_tok", f"token=//[REDACTED] {tok_val}", [tok_val]),
+        ("dbl_slash_red_sp_at", _join("https://[REDACTED] ", tok_val, "@evil.example"), [tok_val]),
+        ("dbl_slash_red_sp_pct", f"next=%2F%2F[REDACTED]%20{tok_val}", [tok_val]),
+        ("dbl_slash_red_sp_glued", f"https://[REDACTED] [REDACTED]{tok_val}", [tok_val]),
+        ("red_smug_user_at", _join("[REDACTED]", usr, "@example.com"), [usr]),
+        ("red_smug_user_at_chain", _join("[REDACTED]", usr, "@", pw, "@example.com"), [usr, pw]),
+        ("red_smug_user_at_after", _join("[REDACTED]@", usr, "@example.com"), [usr]),
+        ("red_smug_pct_at", _join("[REDACTED]", usr, "%40example.com"), [usr]),
+        ("red_smug_pct_at_uri", _join("https%3A%2F%2F[REDACTED]", usr, "%40example.com"), [usr]),
+        ("red_smug_pct_at_slash", _join("https%3A%2F%2F[REDACTED]%2F", tok_val, "%40example.com"), [tok_val]),
         ("auth_eq_red_smug", f"authorization=[REDACTED]{tok_val}", [tok_val]),
         ("auth_eq_dbl_brack", f"authorization=[[{tok_val}]]", [tok_val]),
         ("dbl_brack_tok", f"Bearer [[{tok_val}]]", [tok_val]),
@@ -383,6 +452,14 @@ def test_sanitizer_preserves_nine_benign_strings() -> None:
         "http_status": "GET /api/v1/items 200 12ms",
         "search_pct20": "https://example.com/search?q=hello%20world&lang=en",
         "timestamp_sha": "2026-12-21T04:09:40Z commit=abcdef012345",
+        "exit_code": "exit code=0 status=ok",
+        "python_u": "python -u script.py",
+        "git_push_u": "git push -u origin main",
+        "curl_ua": "curl --user-agent Mozilla/5.0 https://example.com",
+        "comment_red": "// [REDACTED] harmless comment",
+        "https_red_kv": "https://[REDACTED] status=ok",
+        "https_red_at": "https://[REDACTED]@example.com/path",
+        "https_red_path": "https://[REDACTED]/path",
     }
     for name, text in benign.items():
         assert suite.sanitize_diagnostic(text) == text, f"corrupted benign {name}"
@@ -396,6 +473,7 @@ def test_sanitizer_linear_time_stress_vectors() -> None:
         "https_ats_up_8k": _join("https://", "u:p@" * 2_000, "example.com"),
         "https_ats_only_8k": _join("https://", "@" * 8_000, "u:p@example.com"),
         "auth_red_2700": "Authorization: [REDACTED] " * 2_700,
+        "secret_red_2700": "secret: [REDACTED] " * 2_700,
         "token_eq_x5000": "token=" * 5_000,
         "50k_pem_hdr": f"{pem_hdr}\n" + "A" * 50_000,
         "50k_pem_begin_repeat": "-----BEGIN " * 5_000,
@@ -404,6 +482,11 @@ def test_sanitizer_linear_time_stress_vectors() -> None:
         "50k_cookie": "Cookie: " + "a=b; " * 10_000,
         "50k_eq": "token=" + "=" * 50_000,
         "50k_bare_eq": "=" * 50_000,
+        "50k_red_sp": "https://[REDACTED] " * 2_600,
+        "50k_red_sp_words": "https://[REDACTED] " + "a " * 25_000,
+        "50k_red_at": "[REDACTED]@" * 4_550,
+        "50k_cli_u_pw": "-u a:b " * 7_142,
+        "50k_discord": _join("M", "a" * 24, ".", "b" * 6, ".", "c" * 50_000),
     }
     # Warm up regex cache
     suite.sanitize_diagnostic("warm")

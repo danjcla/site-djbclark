@@ -35,6 +35,7 @@ _MAX_JSON_NODES = 100_000
 _MAX_SCHEMA_DEPTH = 64
 _MAX_CID_LEN = 128
 _MAX_ENV_VAL_LEN = 4096
+_MAX_TIMEOUT_SEC = 600.0
 
 _ALLOWED_URL_SCHEMES = frozenset(("http", "https"))
 _SSH_PRESERVE_SCHEMES = frozenset(("ssh", "git+ssh"))
@@ -49,6 +50,7 @@ _IGNORABLE_DIR_FSYNC_ERRNOS = frozenset(
 
 _REDACTED = "[REDACTED]"
 _REDACTED_PEM = "[REDACTED_PEM]"
+_YAML_BLOCK_SCALARS = frozenset(("|", "|-", "|+", ">", ">-", ">+"))
 
 _SENSITIVE_HEADERS: tuple[str, ...] = (
     "authorization",
@@ -66,10 +68,13 @@ _SENSITIVE_HEADERS: tuple[str, ...] = (
     "x-secret-key",
     "x-auth-key",
     "x-subscription-key",
+    "x-goog-api-key",
+    "x-goog-key",
     "ocp-apim-subscription-key",
     "private-token",
     "api-key",
 )
+_SENSITIVE_HEADERS_SET = frozenset(_SENSITIVE_HEADERS)
 
 _SENSITIVE_PARAM_KEYS: tuple[str, ...] = (
     "x-amz-security-token",
@@ -77,6 +82,8 @@ _SENSITIVE_PARAM_KEYS: tuple[str, ...] = (
     "x-amz-credential",
     "x-goog-signature",
     "x-goog-credential",
+    "x-goog-api-key",
+    "x-goog-key",
     "x-api-key",
     "x-auth-token",
     "x-access-token",
@@ -103,6 +110,8 @@ _SENSITIVE_PARAM_KEYS: tuple[str, ...] = (
     "secret_key",
     "auth_token",
     "auth-token",
+    "api_token",
+    "api-token",
     "auth_code",
     "api_secret",
     "api_key",
@@ -134,9 +143,61 @@ _SENSITIVE_PARAM_KEYS: tuple[str, ...] = (
     "sig",
     "sid",
     "jwt",
+    "totp",
+    "otp",
+    "hmac",
     "code",
 )
 _SENSITIVE_PARAM_KEYS_SET = frozenset(_SENSITIVE_PARAM_KEYS)
+_QUERY_ONLY_PARAM_KEYS = frozenset(("code",))
+
+_YAML_KV_KEYS: tuple[str, ...] = (
+    "x-goog-signature",
+    "x-goog-credential",
+    "x-amz-signature",
+    "x-amz-credential",
+    "oauth_token_secret",
+    "oauth_signature",
+    "oauth_token",
+    "authorization_code",
+    "security_token",
+    "session_token",
+    "refresh_token",
+    "private_token",
+    "access_token",
+    "access-token",
+    "client_secret",
+    "webhook_secret",
+    "signing_key",
+    "private_key",
+    "access_key",
+    "secret_key",
+    "auth_token",
+    "auth-token",
+    "api_token",
+    "api-token",
+    "auth_code",
+    "api_secret",
+    "api-secret",
+    "api_key",
+    "api-key",
+    "apikey",
+    "id_token",
+    "csrf_token",
+    "passphrase",
+    "password",
+    "passwd",
+    "db_password",
+    "db_pass",
+    "secret",
+    "token",
+    "pwd",
+    "totp",
+    "otp",
+    "hmac",
+)
+_KV_COLON_KEYS = tuple(dict.fromkeys(_SENSITIVE_HEADERS + _YAML_KV_KEYS))
+_KV_COLON_KEYS_SET = frozenset(_KV_COLON_KEYS)
 
 _MATRIX_KEYS: tuple[str, ...] = (
     "jsessionid",
@@ -153,13 +214,14 @@ _MATRIX_KEYS: tuple[str, ...] = (
     "sid",
 )
 
-_HEADER_ALT = "|".join(re.escape(h) for h in _SENSITIVE_HEADERS)
+_KV_COLON_ALT = "|".join(re.escape(k) for k in _KV_COLON_KEYS)
 _MATRIX_ALT = "|".join(re.escape(k) for k in _MATRIX_KEYS)
 _QUOTED_KEY_ALT = "|".join(
-    re.escape(k) for k in dict.fromkeys(_SENSITIVE_HEADERS + _SENSITIVE_PARAM_KEYS)
+    re.escape(k) for k in dict.fromkeys(_SENSITIVE_HEADERS + _SENSITIVE_PARAM_KEYS + _YAML_KV_KEYS)
 )
 
-_ASCII_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+_ASCII_CTRL_RE = re.compile(r"[\x00-\x1f\x7f]")
+_SANITIZE_ASCII_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 _ANSI_RE = re.compile(
     r"\x1b\][^\x07\x1b\x9c\r\n]*(?:\x07|\x1b\\|\x9c)?"
     r"|\x9d[^\x07\x1b\x9c\r\n]*(?:\x07|\x9c)?"
@@ -175,7 +237,7 @@ _PEM_BODY_LINE_RE = re.compile(
     r"(?:[A-Za-z0-9+/=]{1,}|(?:Proc-Type|DEK-Info|Version|Comment|Charset|Hash):.*|-----BEGIN [A-Z0-9 ]{1,64}-----)"
 )
 _HDR_LINE_RE = re.compile(
-    rf"^([ \t]*)(\\\"|[\"'])?({_HEADER_ALT})((?:\\\"|[\"'])?[ \t]*:[ \t]*)(.*)$",
+    rf"^([ \t]*(?:-[ \t]+)?)(\\\"|[\"'])?({_KV_COLON_ALT})((?:\\\"|[\"'])?[ \t]*:[ \t]*)(.*)$",
     re.IGNORECASE,
 )
 _ANY_HDR_NAME_RE = re.compile(r"^[ \t]*[A-Za-z][A-Za-z0-9_-]*[ \t]*:")
@@ -184,11 +246,15 @@ _INLINE_QUOTED_KV_RE = re.compile(
     re.IGNORECASE,
 )
 _INLINE_HDR_QUOTED_RE = re.compile(
-    rf"(?:^|(?<=[\s;,({{]))(?P<hdr>{_HEADER_ALT})[ \t]*:[ \t]*(?P<vq>\\\"|[\"'])",
+    rf"(?:^|(?<=[\s;,({{\[]))(?P<hdr>{_KV_COLON_ALT})[ \t]*:[ \t]*(?P<vq>\\\"|[\"'])",
     re.IGNORECASE,
 )
 _INLINE_HDR_UNQUOTED_RE = re.compile(
-    rf"(?P<pre>^|[\s;,({{])(?P<hdr>{_HEADER_ALT})[ \t]*:[ \t]*(?P<val>[^\r\n,}})]+)",
+    rf"(?P<pre>^|[\s;,({{\[])(?P<hdr>{_KV_COLON_ALT})[ \t]*:[ \t]*(?P<val>[^\r\n,}})]+)",
+    re.IGNORECASE,
+)
+_INLINE_WHOLE_HDR_QUOTED_RE = re.compile(
+    rf"(?P<vq>\\\"|[\"'])(?P<hdr>{_KV_COLON_ALT})[ \t]*:[ \t]*",
     re.IGNORECASE,
 )
 _AUTH_HEADER_EQ_RE = re.compile(
@@ -210,6 +276,10 @@ _OPAQUE_SCHEME_TOK_RE = re.compile(r"^(?:[A-Za-z0-9._+/=-]{8,}|\"[^\r\n]*\"|'[^\
 _FOLD_SCHEMES = frozenset(("bearer", "basic", "digest", "hawk", "token", "apikey", "api-key", "oauth"))
 
 _CLI_FLAG_NAMES = (
+    "http-password",
+    "proxy-password",
+    "proxy-user",
+    "proxy_user",
     "auth-token",
     "auth_token",
     "access-token",
@@ -238,12 +308,16 @@ _CLI_FLAG_NAMES = (
     "secret",
     "bearer",
     "token",
+    "user",
     "pwd",
 )
 _CLI_FLAG_ALT = "|".join(re.escape(f) for f in _CLI_FLAG_NAMES)
 _CLI_FLAG_RE = re.compile(
     rf"(?P<pre>^|[\s\"'(\[,;])(?P<flag>--(?:{_CLI_FLAG_ALT}))(?P<sep>=|[ \t]+)",
     re.IGNORECASE,
+)
+_CLI_SHORT_USER_FLAG_RE = re.compile(
+    r"(?P<pre>^|[\s\"'(\[,;])(?P<flag>-[uU])(?P<sep>=[ \t]*|[ \t]+|)"
 )
 
 _TOKEN_PREFIX_RE = re.compile(
@@ -262,7 +336,8 @@ _TOKEN_PREFIX_RE = re.compile(
     r"|A[KS]IA[0-9A-Z]{16}"
     r"|AIza[0-9A-Za-z_-]{20,}"
     r"|eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}"
-    r"|[MN][A-Za-z0-9_-]{23,28}\.[A-Za-z0-9_-]{6}\.[A-Za-z0-9_-]{27,40}"
+    r"|[MNO][A-Za-z0-9_-]{21,36}\.[A-Za-z0-9_-]{5,8}\.[A-Za-z0-9_-]{20,}"
+    r"|mfa\.[A-Za-z0-9_-]{20,}"
     r")"
 )
 _WEBHOOK_RE = re.compile(
@@ -271,7 +346,6 @@ _WEBHOOK_RE = re.compile(
 )
 
 _SCHEME_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+.-")
-_URI_STOP_CHARS = frozenset(" \t\r\n\"'`<>)]},;?#")
 _URI_STOP_NO_SLASH = frozenset(" \t\r\n\"'`<>)]},;?#")
 _PROTO_REL_PREV = frozenset(" \t\r\n=\"'`([<,;")
 _HOST_FIRST_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789[")
@@ -305,10 +379,10 @@ _DELIM_PCT2: dict[str, str] = {
     "%2523": "#",
     "%253b": ";",
 }
-_DELIM_VAL_STOP = frozenset(" \t\r\n&;#,'\"(){}<>")
 _BARE_LEFT_STOP = frozenset(" \t\r\n\"'`/?#;,=()[]<>")
+_DBL_SLASH_RED_TOK_STOP = frozenset(" \t\r\n&;#,'\"(){}<>]@")
 _ALL_REDACTED_HDR_REST_RE = re.compile(
-    rf"^{re.escape(_REDACTED)}(?:[ \t]+(?:{_HEADER_ALT}):[ \t]+{re.escape(_REDACTED)})*$",
+    rf"^{re.escape(_REDACTED)}(?:[ \t]+(?:{_KV_COLON_ALT}):[ \t]*{re.escape(_REDACTED)})*$",
     re.IGNORECASE,
 )
 _PARAM_VAL_RE = re.compile(r"[^\s&;#,'\"(){}<>]+")
@@ -340,6 +414,8 @@ def _validate_home(home: object) -> str:
     s = _validate_exact_str(home, "HOME", max_len=4096)
     if not os.path.isabs(s) or not s.startswith("/"):
         raise ValueError("HOME must be an absolute path")
+    if ".." in s.split("/"):
+        raise ValueError("HOME must not contain '..' path segments")
     return s
 
 
@@ -366,13 +442,15 @@ def _validate_port(port: object) -> int:
 
 def _validate_timeout(timeout: object) -> float:
     if type(timeout) is int:
+        if timeout <= 0 or timeout > _MAX_TIMEOUT_SEC:
+            raise ValueError(f"timeout must be in (0, {_MAX_TIMEOUT_SEC}]")
         val_f = float(timeout)
     elif type(timeout) is float:
         val_f = timeout
     else:
         raise ValueError("timeout must be an exact int or float")
-    if not math.isfinite(val_f) or val_f <= 0.0:
-        raise ValueError("timeout must be finite and positive")
+    if not math.isfinite(val_f) or val_f <= 0.0 or val_f > _MAX_TIMEOUT_SEC:
+        raise ValueError(f"timeout must be finite and in (0, {_MAX_TIMEOUT_SEC}]")
     return val_f
 
 
@@ -801,7 +879,7 @@ def _strip_ansi_and_controls(text: str) -> str:
     if "\x1b" in s or "\x9b" in s or "\x9d" in s:
         s = _ANSI_RE.sub("", s)
     if s.isascii():
-        return _ASCII_CTRL_RE.sub("", s)
+        return _SANITIZE_ASCII_CTRL_RE.sub("", s)
     return "".join(
         ch for ch in s if ch in ("\n", "\t") or unicodedata.category(ch) not in _FORBIDDEN_CATEGORIES
     )
@@ -907,6 +985,24 @@ def _trim_unmatched_brackets(val_s: str) -> tuple[str, str]:
     return val_s[:cut], val_s[cut:]
 
 
+def _consume_yaml_block(lines: list[str], start: int, key_indent: int, *, is_list_item: bool) -> int:
+    n = len(lines)
+    j = start
+    block_end = start
+    while j < n:
+        ln = lines[j]
+        if not ln.strip():
+            j += 1
+            continue
+        lead_ws = len(ln) - len(ln.lstrip(" \t"))
+        if (lead_ws > key_indent or (lead_ws == key_indent and not ln.lstrip(" \t").startswith("- "))) if is_list_item else lead_ws > key_indent:
+            j += 1
+            block_end = j
+            continue
+        break
+    return block_end
+
+
 def _redact_hdr_lines(text: str) -> str:
     lines = text.split("\n")
     out: list[str] = []
@@ -921,20 +1017,27 @@ def _redact_hdr_lines(text: str) -> str:
             continue
         indent, q_open, hdr, mid, rest = m.group(1), m.group(2) or "", m.group(3), m.group(4), m.group(5)
         q_open_eff = q_open
+        val_stripped = rest.strip()
+        is_hdr = hdr.lower() in _SENSITIVE_HEADERS_SET
         folded = False
         j = i + 1
-        while j < n and lines[j].startswith((" ", "\t")) and not _ANY_HDR_NAME_RE.match(lines[j]):
-            folded = True
-            j += 1
-        if not folded and j < n and rest.strip().lower() in _FOLD_SCHEMES:
-            next_line = lines[j]
-            if next_line.strip() and not _ANY_HDR_NAME_RE.match(next_line):
+        if is_hdr:
+            while j < n and lines[j].startswith((" ", "\t")) and not _ANY_HDR_NAME_RE.match(lines[j]):
                 folded = True
                 j += 1
-                while j < n and lines[j].startswith((" ", "\t")) and not _ANY_HDR_NAME_RE.match(lines[j]):
+            if not folded and j < n and val_stripped.lower() in _FOLD_SCHEMES:
+                next_line = lines[j]
+                if next_line.strip() and not _ANY_HDR_NAME_RE.match(next_line):
+                    folded = True
                     j += 1
+                    while j < n and lines[j].startswith((" ", "\t")) and not _ANY_HDR_NAME_RE.match(lines[j]):
+                        j += 1
+        elif val_stripped in _YAML_BLOCK_SCALARS:
+            block_end = _consume_yaml_block(lines, j, len(indent), is_list_item="-" in indent)
+            if block_end > j:
+                folded = True
+                j = block_end
         if not folded:
-            val_stripped = rest.strip()
             for q in ('\\"', '"', "'"):
                 if rest.startswith(q):
                     close_idx = rest.find(q, len(q))
@@ -967,7 +1070,7 @@ def _redact_inline_quoted(text: str) -> str:
         return text
     out: list[str] = []
     pos = 0
-    for pattern in (_INLINE_QUOTED_KV_RE, _INLINE_HDR_QUOTED_RE):
+    for pattern in (_INLINE_QUOTED_KV_RE, _INLINE_HDR_QUOTED_RE, _INLINE_WHOLE_HDR_QUOTED_RE):
         out = []
         pos = 0
         for m in pattern.finditer(text):
@@ -1157,6 +1260,50 @@ def _redact_auth_schemes(text: str) -> str:
     return text
 
 
+def _redact_short_user_flags(text: str) -> str:
+    if "-u" not in text and "-U" not in text:
+        return text
+    n = len(text)
+    out: list[str] = []
+    pos = 0
+    for m in _CLI_SHORT_USER_FLAG_RE.finditer(text):
+        if m.start() < pos:
+            continue
+        val_start = m.end()
+        if val_start >= n:
+            break
+        line_end = text.find("\n", val_start)
+        if line_end == -1:
+            line_end = n
+        for q in ('\\"', '"', "'"):
+            if text.startswith(q, val_start):
+                close_idx = _find_closing_quote(text, q, val_start + len(q), line_end)
+                if close_idx != -1:
+                    inner = text[val_start + len(q) : close_idx]
+                    if (":" in inner or inner.startswith(_REDACTED)) and not _is_already_redacted_val(inner):
+                        out.append(text[pos : val_start + len(q)])
+                        out.append(_REDACTED)
+                        pos = close_idx
+                break
+        else:
+            j = val_start
+            while j < line_end and text[j] not in " \t\r\n&;,)}":
+                j += 1
+            raw_v = text[val_start:j]
+            trimmed, _ = _trim_unmatched_brackets(raw_v)
+            if not trimmed or _is_already_redacted_val(trimmed):
+                continue
+            if ":" not in trimmed and not trimmed.startswith(_REDACTED):
+                continue
+            out.append(text[pos:val_start])
+            out.append(_REDACTED)
+            pos = val_start + len(trimmed)
+    if not out:
+        return text
+    out.append(text[pos:])
+    return "".join(out)
+
+
 def _redact_cli_flags(text: str) -> str:
     if "-" not in text:
         return text
@@ -1194,10 +1341,10 @@ def _redact_cli_flags(text: str) -> str:
             out.append(text[pos:val_start])
             out.append(_REDACTED)
             pos = val_start + len(trimmed)
-    if not out:
-        return text
-    out.append(text[pos:])
-    return "".join(out)
+    if out:
+        out.append(text[pos:])
+        text = "".join(out)
+    return _redact_short_user_flags(text)
 
 
 def _unescape_delims_with_map(text: str) -> tuple[str, list[int], list[int], list[int]]:
@@ -1307,11 +1454,95 @@ def _is_host_port(seg: str) -> bool:
     return "." in host or host.lower() == "localhost"
 
 
+def _looks_like_kv_pair(tok: str) -> bool:
+    eq = tok.find("=")
+    if eq <= 0 or eq >= len(tok) - 1 or tok[eq + 1] == "=":
+        return False
+    return all(ch.isalnum() or ch in "_-" for ch in tok[:eq])
+
+
+def _collect_dbl_slash_red_sp_spans(norm: str) -> list[tuple[int, int, str]]:
+    spans: list[tuple[int, int, str]] = []
+    n = len(norm)
+    pos = 0
+    red_len = len(_REDACTED)
+    glued_stop = _DBL_SLASH_RED_TOK_STOP | frozenset("/")
+    while pos < n:
+        idx = norm.find("//", pos)
+        if idx == -1:
+            break
+        j = idx + 2
+        while j < n and norm[j] == "/":
+            j += 1
+        sp_after_slashes = False
+        while j < n and norm[j] in " \t":
+            sp_after_slashes = True
+            j += 1
+        if not norm.startswith(_REDACTED, j):
+            pos = idx + 2
+            continue
+        red_start = j
+        after_red = red_start + red_len
+        if after_red >= n:
+            break
+        nxt = norm[after_red]
+        if nxt in " \t":
+            tok_start = after_red
+            while tok_start < n and norm[tok_start] in " \t":
+                tok_start += 1
+            tok_end = tok_start
+            while tok_end < n:
+                if norm[tok_end] == "[" and norm.startswith(_REDACTED, tok_end):
+                    tok_end += red_len
+                    continue
+                if norm[tok_end] in _DBL_SLASH_RED_TOK_STOP:
+                    break
+                tok_end += 1
+            if tok_end == tok_start:
+                pos = after_red
+                continue
+            has_at = tok_end < n and norm[tok_end] == "@"
+            if sp_after_slashes and not has_at:
+                prev_ch = norm[idx - 1] if idx > 0 else ""
+                if prev_ch not in ("=", ":"):
+                    pos = after_red
+                    continue
+            tok = norm[tok_start:tok_end]
+            if (
+                _is_already_redacted_val(tok)
+                or tok.lower().startswith(("http://", "https://"))
+                or _looks_like_kv_pair(tok)
+                or (tok.endswith(":") and tok[:-1].lower() in _KV_COLON_KEYS_SET)
+            ):
+                pos = after_red
+                continue
+            span_start = red_start if has_at else tok_start
+            spans.append((span_start, tok_end, _REDACTED))
+            pos = tok_end
+            continue
+        if nxt not in "\r\n@/?#;,:'\"(){}<>]&":
+            tok_end = after_red
+            while tok_end < n:
+                if norm[tok_end] == "[" and norm.startswith(_REDACTED, tok_end):
+                    tok_end += red_len
+                    continue
+                if norm[tok_end] in glued_stop:
+                    break
+                tok_end += 1
+            if tok_end > after_red:
+                spans.append((red_start, tok_end, _REDACTED))
+                pos = tok_end
+                continue
+        pos = after_red
+    return spans
+
+
 def _find_authority_userinfo_span(
     norm: str,
     auth_start: int,
     *,
     scheme: str | None,
+    has_red: bool,
 ) -> tuple[tuple[int, int] | None, int]:
     n = len(norm)
     j = auth_start
@@ -1319,21 +1550,64 @@ def _find_authority_userinfo_span(
     last_at_before_slash = -1
     first_at_after_slash = -1
     last_at_after_slash_same_host = -1
-    while j < n and norm[j] not in _URI_STOP_NO_SLASH:
-        ch = norm[j]
-        if ch == "/":
-            if first_slash == -1:
-                first_slash = j
-        elif ch == "@":
-            if first_slash == -1:
-                last_at_before_slash = j
-            else:
-                if first_at_after_slash == -1:
-                    first_at_after_slash = j
-                    last_at_after_slash_same_host = j
-                elif "/" not in norm[last_at_after_slash_same_host + 1 : j]:
-                    last_at_after_slash_same_host = j
-        j += 1
+    if has_red:
+        while j < n:
+            if norm[j] == "[" and norm.startswith(_REDACTED, j):
+                j += len(_REDACTED)
+                if first_slash == -1 and j < n:
+                    cand_slash = -1
+                    ws_start = j
+                    if norm[j] == "/" and j + 1 < n and norm[j + 1] in " \t":
+                        cand_slash = j
+                        ws_start = j + 1
+                    if ws_start < n and norm[ws_start] in " \t":
+                        sp_end = ws_start
+                        while sp_end < n and norm[sp_end] in " \t":
+                            sp_end += 1
+                        k = sp_end
+                        saw_at = False
+                        while k < n and norm[k] not in _URI_STOP_NO_SLASH:
+                            if norm[k] == "@":
+                                saw_at = True
+                                break
+                            k += 1
+                        if saw_at:
+                            if cand_slash != -1:
+                                first_slash = cand_slash
+                            j = sp_end
+                continue
+            if norm[j] in _URI_STOP_NO_SLASH:
+                break
+            ch = norm[j]
+            if ch == "/":
+                if first_slash == -1:
+                    first_slash = j
+            elif ch == "@":
+                if first_slash == -1:
+                    last_at_before_slash = j
+                else:
+                    if first_at_after_slash == -1:
+                        first_at_after_slash = j
+                        last_at_after_slash_same_host = j
+                    elif "/" not in norm[last_at_after_slash_same_host + 1 : j]:
+                        last_at_after_slash_same_host = j
+            j += 1
+    else:
+        while j < n and norm[j] not in _URI_STOP_NO_SLASH:
+            ch = norm[j]
+            if ch == "/":
+                if first_slash == -1:
+                    first_slash = j
+            elif ch == "@":
+                if first_slash == -1:
+                    last_at_before_slash = j
+                else:
+                    if first_at_after_slash == -1:
+                        first_at_after_slash = j
+                        last_at_after_slash_same_host = j
+                    elif "/" not in norm[last_at_after_slash_same_host + 1 : j]:
+                        last_at_after_slash_same_host = j
+            j += 1
     tok_end = j
     if last_at_before_slash != -1:
         uinfo = norm[auth_start:last_at_before_slash]
@@ -1344,7 +1618,13 @@ def _find_authority_userinfo_span(
         return (auth_start, last_at_before_slash), tok_end
     if first_slash != -1 and first_at_after_slash != -1:
         seg0 = norm[auth_start:first_slash]
-        if ":" in seg0 and not _is_host_port(seg0):
+        red_smug = False
+        if has_red and seg0.startswith(_REDACTED):
+            after_slashes = first_slash
+            while after_slashes < first_at_after_slash and norm[after_slashes] == "/":
+                after_slashes += 1
+            red_smug = "/" not in norm[after_slashes:first_at_after_slash]
+        if red_smug or (":" in seg0 and not _is_host_port(seg0)):
             at_end = last_at_after_slash_same_host
             uinfo = norm[auth_start:at_end]
             if uinfo and uinfo != _REDACTED:
@@ -1355,88 +1635,131 @@ def _find_authority_userinfo_span(
 def _collect_uri_and_param_spans(norm: str) -> list[tuple[int, int, str]]:
     spans: list[tuple[int, int, str]] = []
     n = len(norm)
+    has_red = _REDACTED in norm
+    has_dbl_slash = "//" in norm
 
     # 1. scheme:// authority userinfo (O(N))
-    pos = 0
-    while pos < n:
-        idx = norm.find("://", pos)
-        if idx == -1:
-            break
-        s_start = idx
-        while s_start > 0 and norm[s_start - 1] in _SCHEME_CHARS:
-            s_start -= 1
-        scheme = norm[s_start:idx].lower()
-        auth_start = idx + 3
-        if not scheme or not scheme[0].isalpha():
-            pos = auth_start
-            continue
-        span, tok_end = _find_authority_userinfo_span(norm, auth_start, scheme=scheme)
-        if span is not None:
-            spans.append((span[0], span[1], _REDACTED))
-        pos = max(auth_start, tok_end)
+    if has_dbl_slash and "://" in norm:
+        pos = 0
+        while pos < n:
+            idx = norm.find("://", pos)
+            if idx == -1:
+                break
+            s_start = idx
+            while s_start > 0 and norm[s_start - 1] in _SCHEME_CHARS:
+                s_start -= 1
+            scheme = norm[s_start:idx].lower()
+            auth_start = idx + 3
+            if not scheme or not scheme[0].isalpha():
+                pos = auth_start
+                continue
+            span, tok_end = _find_authority_userinfo_span(norm, auth_start, scheme=scheme, has_red=has_red)
+            if span is not None:
+                spans.append((span[0], span[1], _REDACTED))
+            pos = max(auth_start, tok_end)
 
     # 2. Protocol-relative // authority userinfo (incl. =//, =///, etc.) (O(N))
-    pos = 0
-    while pos < n:
-        idx = norm.find("//", pos)
-        if idx == -1:
-            break
-        if idx > 0 and norm[idx - 1] == ":":
-            pos = idx + 2
-            continue
-        run_start = idx
-        while run_start > 0 and norm[run_start - 1] == "/":
-            run_start -= 1
-        if run_start > 0 and norm[run_start - 1] not in _PROTO_REL_PREV:
-            pos = idx + 2
-            continue
-        auth_start = idx + 2
-        while auth_start < n and norm[auth_start] == "/":
-            auth_start += 1
-        span, tok_end = _find_authority_userinfo_span(norm, auth_start, scheme=None)
-        if span is not None:
-            spans.append((span[0], span[1], _REDACTED))
-        pos = max(auth_start, tok_end)
+    if has_dbl_slash:
+        pos = 0
+        while pos < n:
+            idx = norm.find("//", pos)
+            if idx == -1:
+                break
+            if idx > 0 and norm[idx - 1] == ":":
+                pos = idx + 2
+                continue
+            run_start = idx
+            while run_start > 0 and norm[run_start - 1] == "/":
+                run_start -= 1
+            if run_start > 0 and norm[run_start - 1] not in _PROTO_REL_PREV:
+                pos = idx + 2
+                continue
+            auth_start = idx + 2
+            while auth_start < n and norm[auth_start] == "/":
+                auth_start += 1
+            span, tok_end = _find_authority_userinfo_span(norm, auth_start, scheme=None, has_red=has_red)
+            if span is not None:
+                spans.append((span[0], span[1], _REDACTED))
+            pos = max(auth_start, tok_end)
+        if has_red:
+            spans.extend(_collect_dbl_slash_red_sp_spans(norm))
 
-    # 3. Bare user:pass@host (no scheme, preserves git@host:repo & email & mailto:) (O(N))
-    covered_end = 0
-    sorted_spans = sorted(spans)
-    si = 0
-    prev_at = -1
-    pos = 0
-    while pos < n:
-        at = norm.find("@", pos)
-        if at == -1:
-            break
-        while si < len(sorted_spans) and sorted_spans[si][1] <= at:
-            covered_end = max(covered_end, sorted_spans[si][1])
-            si += 1
-        if si < len(sorted_spans) and sorted_spans[si][0] <= at < sorted_spans[si][1]:
-            pos = at + 1
-            continue
-        if at > 0 and norm[at - 1] == "]":
-            check_s = max(0, at - len(_REDACTED))
-            if norm[check_s:at] == _REDACTED:
+    # 3. Bare user:pass@host and [REDACTED]-smuggled @user (no scheme) (O(N))
+    if "@" in norm:
+        covered_end = 0
+        sorted_spans = sorted(spans)
+        si = 0
+        prev_at = -1
+        red_len = len(_REDACTED)
+        pos = 0
+        while pos < n:
+            at = norm.find("@", pos)
+            if at == -1:
+                break
+            while si < len(sorted_spans) and sorted_spans[si][1] <= at:
+                covered_end = max(covered_end, sorted_spans[si][1])
+                si += 1
+            if si < len(sorted_spans) and sorted_spans[si][0] <= at < sorted_spans[si][1]:
+                pos = at + 1
+                continue
+            if has_red and at >= red_len and norm[at - red_len : at] == _REDACTED:
+                k = at + 1
+                chain_at = -1
+                while k < n and norm[k] not in _URI_STOP_NO_SLASH and norm[k] != "/":
+                    if norm[k] == "@":
+                        chain_at = k
+                    k += 1
+                if chain_at != -1:
+                    spans.append((at - red_len, chain_at, _REDACTED))
+                    prev_at = chain_at
+                    pos = chain_at + 1
+                    continue
                 prev_at = at
                 pos = at + 1
                 continue
-        right_ok = (at + 1 < n and norm[at + 1] in _HOST_FIRST_CHARS) or (at + 1 < n and norm[at + 1] == "/")
-        if not right_ok:
+            right_ok = (at + 1 < n and norm[at + 1] in _HOST_FIRST_CHARS) or (at + 1 < n and norm[at + 1] == "/")
+            if not right_ok:
+                prev_at = at
+                pos = at + 1
+                continue
+            left = at
+            limit = max(covered_end, prev_at + 1)
+            saw_red_prefix = False
+            if has_red:
+                while left > limit:
+                    if norm[left - 1] == "]" and left - red_len >= limit and norm[left - red_len : left] == _REDACTED:
+                        left -= red_len
+                        saw_red_prefix = True
+                        continue
+                    if norm[left - 1] == "/" and left - 1 - red_len >= limit and norm[left - 1 - red_len : left - 1] == _REDACTED:
+                        left -= 1 + red_len
+                        saw_red_prefix = True
+                        continue
+                    if norm[left - 1] in _BARE_LEFT_STOP:
+                        break
+                    left -= 1
+            else:
+                while left > limit and norm[left - 1] not in _BARE_LEFT_STOP:
+                    left -= 1
+            uinfo = norm[left:at]
+            if saw_red_prefix and uinfo != _REDACTED:
+                k = at + 1
+                end_at = at
+                while k < n and norm[k] not in _URI_STOP_NO_SLASH and norm[k] != "/":
+                    if norm[k] == "@":
+                        end_at = k
+                    k += 1
+                spans.append((left, end_at, _REDACTED))
+                prev_at = end_at
+                pos = end_at + 1
+                continue
+            if ":" in uinfo:
+                colon = uinfo.find(":")
+                prefix = uinfo[:colon].lower()
+                if prefix not in _BARE_NONCRED_SCHEMES and uinfo != _REDACTED:
+                    spans.append((left, at, _REDACTED))
             prev_at = at
             pos = at + 1
-            continue
-        left = at
-        limit = max(covered_end, prev_at + 1)
-        while left > limit and norm[left - 1] not in _BARE_LEFT_STOP:
-            left -= 1
-        uinfo = norm[left:at]
-        if ":" in uinfo:
-            colon = uinfo.find(":")
-            prefix = uinfo[:colon].lower()
-            if prefix not in _BARE_NONCRED_SCHEMES and uinfo != _REDACTED:
-                spans.append((left, at, _REDACTED))
-        prev_at = at
-        pos = at + 1
 
     # 4. Matrix params (;jsessionid=...) (O(N))
     if ";" in norm:
@@ -1449,9 +1772,13 @@ def _collect_uri_and_param_spans(norm: str) -> list[tuple[int, int, str]]:
     if "=" in norm:
         last_end = 0
         for m in _PARAM_KV_RE.finditer(norm):
-            if m.start("key") < last_end:
+            ks = m.start("key")
+            if ks < last_end:
                 continue
-            if m.group("key").lower() not in _SENSITIVE_PARAM_KEYS_SET:
+            key_l = m.group("key").lower()
+            if key_l not in _SENSITIVE_PARAM_KEYS_SET:
+                continue
+            if key_l in _QUERY_ONLY_PARAM_KEYS and not (ks > 0 and norm[ks - 1] in "?&;#"):
                 continue
             val_start = m.end()
             if val_start >= n:
@@ -1545,8 +1872,12 @@ def sanitize_diagnostic(
     s = _TOKEN_PREFIX_RE.sub(_REDACTED, s)
     s = _redact_uris_and_params(s)
     if single_line:
+        had_ws_fold = "\n" in s or "\t" in s
         s = s.replace("\n", " ").replace("\t", " ")
         s = re.sub(r" {2,}", " ", s).strip()
+        if had_ws_fold and _REDACTED in s:
+            s = _redact_hdr_lines(s)
+            s = _redact_inline_headers_and_eq(s)
     if max_len is not None:
         if type(max_len) is not int or max_len < 0:
             raise ValueError("max_len must be a non-negative exact int")
