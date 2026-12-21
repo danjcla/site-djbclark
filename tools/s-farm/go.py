@@ -99,6 +99,8 @@ _HDR_AUTH = _join("author", "ization")
 _HDR_PROXY_AUTH = _join("proxy-", _HDR_AUTH)
 _HDR_COOKIE = _join("coo", "kie")
 _HDR_SET_COOKIE = _join("set-", _HDR_COOKIE)
+_HDR_X_API_KEY = _join("x-api-", "key")
+_HDR_X_AUTH_TOKEN = _join("x-auth-", "token")
 _AUTH_HEADER_RE = re.compile(
     r"(?<![A-Za-z0-9_-])("
     + re.escape(_HDR_PROXY_AUTH)
@@ -108,6 +110,10 @@ _AUTH_HEADER_RE = re.compile(
     + re.escape(_HDR_SET_COOKIE)
     + "|"
     + re.escape(_HDR_COOKIE)
+    + "|"
+    + re.escape(_HDR_X_API_KEY)
+    + "|"
+    + re.escape(_HDR_X_AUTH_TOKEN)
     + r")",
     re.IGNORECASE,
 )
@@ -144,6 +150,12 @@ _STANDALONE_SIGV4_RE = re.compile(
     + "|signedheaders|"
     + _join("signa", "ture")
     + r")=)",
+    re.IGNORECASE,
+)
+_STANDALONE_HAWK_RE = re.compile(
+    r"(?<![A-Za-z0-9_-])("
+    + _join("ha", "wk")
+    + r") (?=(?:id|ts|nonce|mac|ext|hash|app|dlg)=)",
     re.IGNORECASE,
 )
 
@@ -207,6 +219,8 @@ _SENSITIVE_KEYS: frozenset[str] = frozenset(
         "sessionid",
         _join("x-api-", "key"),
         _join("x_api_", "key"),
+        _HDR_X_AUTH_TOKEN,
+        _join("x_auth_", "token"),
         _join("id_", "token"),
         _join("id-", "token"),
         _join("gh_", "token"),
@@ -231,6 +245,24 @@ _SENSITIVE_KEYS: frozenset[str] = frozenset(
     }
 )
 _JSON_ONLY_QUOTED_KEYS = frozenset({"code", "state"})
+_YAML_COLON_EXCLUDE = _JSON_ONLY_QUOTED_KEYS | frozenset(
+    {
+        _HDR_AUTH,
+        _HDR_PROXY_AUTH,
+        _join("proxy_", _HDR_AUTH),
+        _HDR_COOKIE,
+        _HDR_SET_COOKIE,
+        _join("set_", _HDR_COOKIE),
+        _HDR_X_API_KEY,
+        _HDR_X_AUTH_TOKEN,
+        _join("bea", "rer"),
+        "auth",
+        "key",
+        "session",
+        "sid",
+        "sig",
+    }
+)
 _KEY_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-")
 _SCHEME_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+.-")
 _KV_STOPS = frozenset(" \t\n\r'\"<>)}`\\|&;,]")
@@ -247,6 +279,11 @@ _PCT_DELIM_CODES = {
 }
 _PCT_DELIM_LAST = frozenset("36bBdDfF")
 _NEEDS_STRIP_RE = re.compile(r"[^\x20-\x7e]")
+_URI_AUTH_STOP_RE = re.compile(r"\[REDACTED\]|['\"`<>?#)\]},;\\ ]|://")
+_URI_SCHEME_RE = re.compile(r"(?:\[REDACTED\]|(?<![A-Za-z0-9+.-])[A-Za-z][A-Za-z0-9+.-]{0,63})://")
+_REDACTED_AT = _REDACTED + "@"
+_BARE_CRED_DELIMS = frozenset(" '\"`<>?#)]},;\\=")
+_BARE_CRED_DELIM_OR_SLASH_RE = re.compile(r"['\"`<>?#)\]},;\\ =/]")
 _KV_TOKEN_RE = re.compile(
     r"%25(?:3[fFbB]|26|2[fF])|%(?:3[fFbB]|26|2[fF])|[A-Za-z][A-Za-z0-9_.-]*"
 )
@@ -259,7 +296,7 @@ _TOKEN_PREFIX_RE = re.compile(
     + "|"
     + _join("s", "k-")
     + r"(?:ant-|proj-|svcacct-|live_|test_)?[A-Za-z0-9_-]{10,}"
-    + r"|(?:pk|rk)_(?:live|test)_[A-Za-z0-9_]{10,}"
+    + r"|(?:[psr]k)_(?:live|test)_[A-Za-z0-9_]{10,}"
     + "|"
     + _join("AI", "za")
     + r"[0-9A-Za-z_-]{20,}"
@@ -311,14 +348,6 @@ _TOKEN_PREFIX_RE = re.compile(
     + r"[A-Za-z0-9]+/[A-Za-z0-9]+/[A-Za-z0-9_-]+"
     + r")"
 )
-
-
-def _is_ascii_alpha(ch: str) -> bool:
-    return ("a" <= ch <= "z") or ("A" <= ch <= "Z")
-
-
-def _is_scheme_char(ch: str) -> bool:
-    return ch in _SCHEME_CHARS
 
 
 def _is_key_char(ch: str) -> bool:
@@ -490,20 +519,6 @@ def _redact_pem_blocks(text: str) -> str:
     return "".join(out)
 
 
-def _match_scheme_before(text: str, idx: int) -> int:
-    if idx >= len(_REDACTED) and text[idx - len(_REDACTED) : idx] == _REDACTED:
-        return idx - len(_REDACTED)
-    lo = max(0, idx - MAX_SCHEME_LEN)
-    cur = idx
-    while cur > lo and _is_scheme_char(text[cur - 1]):
-        cur -= 1
-    if cur == idx or not _is_ascii_alpha(text[cur]):
-        return -1
-    if cur > 0 and _is_scheme_char(text[cur - 1]):
-        return -1
-    return cur
-
-
 def _is_uri_auth_delim(ch: str) -> bool:
     return ch in " '\"`<>?#)]},;\\"
 
@@ -523,22 +538,33 @@ def _looks_like_host_with_port(host: str, port_text: str) -> bool:
 def _find_uri_auth_limit(text: str, start: int) -> int:
     n = len(text)
     i = start
+    scan_from = start
+    seen_at = False
+    seen_slash = False
+    seen_chained_sep = False
+    search = _URI_AUTH_STOP_RE.search
     while i < n:
-        ch = text[i]
-        if ch == "[" and text.startswith(_REDACTED, i):
-            i += len(_REDACTED)
+        match = search(text, i)
+        if match is None:
+            return n
+        ms = match.start()
+        ch = text[ms]
+        if ch == "[":
+            i = match.end()
             continue
-        if _is_uri_auth_delim(ch):
-            return i
-        if ch == ":" and i + 2 < n and text[i + 1] == "/" and text[i + 2] == "/":
-            if i + 3 < n and text[i + 3] in ("@", "/"):
-                i += 1
-                continue
-            if i > start and text[i - 1] != ":":
-                slash_pos = text.find("/", start, i)
-                if slash_pos >= 0:
-                    return i
-        i += 1
+        if ch == ":":
+            seg = text[scan_from:ms]
+            if not seen_at and "@" in seg:
+                seen_at = True
+            if not seen_slash and "/" in seg:
+                seen_slash = True
+            if seen_at or seen_slash or seen_chained_sep:
+                return ms
+            seen_chained_sep = True
+            i = match.end()
+            scan_from = i
+            continue
+        return ms
     return n
 
 
@@ -546,45 +572,72 @@ def _redact_uri_creds(text: str) -> str:
     if "://" not in text:
         return text
     out: list[str] = []
+    out_append = out.append
     pos = 0
     n = len(text)
     no_at_until = 0
+    find = text.find
+    rfind = text.rfind
+    scheme_search = _URI_SCHEME_RE.search
+    stop_search = _URI_AUTH_STOP_RE.search
+    red_at = _REDACTED_AT
     while pos < n:
-        sep = text.find("://", pos)
-        if sep < 0:
-            out.append(text[pos:])
+        m_sch = scheme_search(text, pos)
+        if m_sch is None:
+            out_append(text[pos:])
             break
-        if sep == 0 or (text[sep - 1] != "]" and not _is_scheme_char(text[sep - 1])):
-            out.append(text[pos : sep + 3])
-            pos = sep + 3
-            continue
-        scheme_start = _match_scheme_before(text, sep)
-        if scheme_start < pos or scheme_start < 0:
-            out.append(text[pos : sep + 3])
-            pos = sep + 3
-            continue
-        auth_start = sep + 3
+        auth_start = m_sch.end()
         if auth_start < no_at_until:
-            out.append(text[pos:auth_start])
+            out_append(text[pos:auth_start])
             pos = auth_start
             continue
-        auth_limit = _find_uri_auth_limit(text, auth_start)
-        if "@" not in text[auth_start:auth_limit]:
+        scan_i = auth_start
+        scan_from = auth_start
+        seen_at = False
+        seen_slash = False
+        seen_chained = False
+        auth_limit = n
+        while scan_i < n:
+            m_stop = stop_search(text, scan_i)
+            if m_stop is None:
+                break
+            ms = m_stop.start()
+            mch = text[ms]
+            if mch == "[":
+                scan_i = m_stop.end()
+                continue
+            if mch == ":":
+                seg = text[scan_from:ms]
+                if not seen_at and "@" in seg:
+                    seen_at = True
+                if not seen_slash and "/" in seg:
+                    seen_slash = True
+                if seen_at or seen_slash or seen_chained:
+                    auth_limit = ms
+                    break
+                seen_chained = True
+                scan_i = m_stop.end()
+                scan_from = scan_i
+                continue
+            auth_limit = ms
+            break
+        first_at = find("@", auth_start, auth_limit)
+        if first_at < 0:
             no_at_until = max(no_at_until, auth_limit)
-            out.append(text[pos:auth_start])
+            out_append(text[pos:auth_start])
             pos = auth_start
             continue
-        first_slash = text.find("/", auth_start, auth_limit)
+        first_slash = find("/", auth_start, auth_limit)
         at_pos = -1
         if first_slash < 0:
-            at_pos = text.rfind("@", auth_start, auth_limit)
+            at_pos = rfind("@", first_at, auth_limit)
         elif first_slash == auth_start:
             # e.g. file:///srv/alice@example.com/doc
             at_pos = -1
         else:
-            at_before_slash = text.rfind("@", auth_start, first_slash)
+            at_before_slash = rfind("@", auth_start, first_slash)
             # Check for non-slash '@' after first '/' (e.g. s/w@host, usr://pw@host, usr://@host).
-            chained_sep = text.find("://", auth_start, auth_limit)
+            chained_sep = find("://", auth_start, auth_limit)
             non_slash_after = -1
             if chained_sep >= 0:
                 cand_start = chained_sep + 3
@@ -606,7 +659,7 @@ def _redact_uri_creds(text: str) -> str:
             elif at_before_slash >= 0:
                 at_pos = at_before_slash
             else:
-                first_colon = text.find(":", auth_start, first_slash)
+                first_colon = find(":", auth_start, first_slash)
                 if first_colon >= 0:
                     left = text[auth_start:first_colon]
                     between = text[first_colon + 1 : first_slash]
@@ -617,12 +670,11 @@ def _redact_uri_creds(text: str) -> str:
                         if slash_run_end < auth_limit and text[slash_run_end] == "@":
                             at_pos = slash_run_end
         if at_pos >= 0:
-            out.append(text[pos:auth_start])
-            out.append(_REDACTED)
-            out.append("@")
+            out_append(text[pos:auth_start])
+            out_append(red_at)
             pos = at_pos + 1
         else:
-            out.append(text[pos:auth_start])
+            out_append(text[pos:auth_start])
             pos = auth_start
     return "".join(out)
 
@@ -706,10 +758,6 @@ def _redact_encoded_uri_creds(text: str) -> str:
     return text
 
 
-def _is_bare_cred_delim(ch: str) -> bool:
-    return ch in " '\"`<>?#)]},;\\="
-
-
 def _redact_bare_creds(text: str) -> str:
     """Redact scheme-less user:pw@host and user:pw@/ while preserving plain emails & git@host:."""
     if "@" not in text or ":" not in text:
@@ -717,28 +765,25 @@ def _redact_bare_creds(text: str) -> str:
     out: list[str] = []
     pos = 0
     n = len(text)
-    seg_start = 0
+    seg_floor = 0
     i = 0
+    find = text.find
+    rfind = text.rfind
+    delims = _BARE_CRED_DELIMS
+    end_search = _BARE_CRED_DELIM_OR_SLASH_RE.search
     while i < n:
-        ch = text[i]
-        if _is_bare_cred_delim(ch):
-            seg_start = i + 1
-            i += 1
-            continue
-        if ch == "@":
-            seg_end = i + 1
-            while seg_end < n and not _is_bare_cred_delim(text[seg_end]):
-                if text[seg_end] == "/":
-                    break
-                seg_end += 1
-            last_at = i
-            scan = i + 1
-            while scan < seg_end:
-                if text[scan] == "@":
-                    last_at = scan
-                scan += 1
-            colon_pos = text.find(":", seg_start, last_at)
-            first_slash = text.find("/", seg_start, last_at)
+        at = find("@", i)
+        if at < 0:
+            break
+        seg_start = at
+        while seg_start > seg_floor and text[seg_start - 1] not in delims:
+            seg_start -= 1
+        end_m = end_search(text, at + 1)
+        seg_end = end_m.start() if end_m is not None else n
+        last_at = rfind("@", at, seg_end)
+        if seg_start < last_at:
+            colon_pos = find(":", seg_start, last_at)
+            first_slash = find("/", seg_start, last_at)
             if colon_pos >= 0 and (first_slash < 0 or colon_pos < first_slash):
                 user = text[seg_start:colon_pos]
                 pw = text[colon_pos + 1 : last_at]
@@ -749,13 +794,13 @@ def _redact_bare_creds(text: str) -> str:
                     or (pw == "" and after_at != "/")
                     or (
                         first_slash >= 0
-                        and not all(c == "/" for c in pw)
+                        and pw.strip("/") != ""
                         and _looks_like_host_with_port(user, text[colon_pos + 1 : first_slash])
                     )
                     or (
                         first_slash >= 0
-                        and not all(c == "/" for c in pw)
-                        and text.find("/", first_slash + 1, last_at) >= 0
+                        and pw.strip("/") != ""
+                        and find("/", first_slash + 1, last_at) >= 0
                     )
                 )
                 if not skip:
@@ -763,13 +808,8 @@ def _redact_bare_creds(text: str) -> str:
                     out.append(_REDACTED)
                     out.append("@")
                     pos = last_at + 1
-                    seg_start = last_at + 1
-                    i = last_at + 1
-                    continue
-            seg_start = last_at + 1
-            i = last_at + 1
-            continue
-        i += 1
+        seg_floor = last_at + 1
+        i = last_at + 1
     out.append(text[pos:])
     return "".join(out)
 
@@ -809,7 +849,12 @@ def _find_closing_quote(text: str, start: int, bs_count: int, qchar: str) -> tup
 
 def _redact_auth_headers(text: str) -> str:
     lower = text.translate(_ASCII_LOWER_TABLE)
-    if _HDR_AUTH not in lower and _HDR_COOKIE not in lower:
+    if (
+        _HDR_AUTH not in lower
+        and _HDR_COOKIE not in lower
+        and _HDR_X_API_KEY not in lower
+        and _HDR_X_AUTH_TOKEN not in lower
+    ):
         return text
     out: list[str] = []
     pos = 0
@@ -864,13 +909,44 @@ def _redact_auth_headers(text: str) -> str:
             val_end, after_quote = _find_closing_quote(text, val_start, bs_count, qchar)
             out.append(text[pos:val_start])
             if val_end > val_start:
+                val_body_start = val_start
                 if hname in (_HDR_AUTH, _HDR_PROXY_AUTH):
                     scheme_end = _match_auth_scheme_prefix(text, val_start, val_end)
                     if scheme_end > val_start and scheme_end < val_end:
                         out.append(text[val_start:scheme_end])
+                        val_body_start = scheme_end
                 out.append(_REDACTED)
+                val_body = text[val_body_start:val_end]
+            else:
+                val_body = ""
             out.append(text[val_end:after_quote])
-            pos = after_quote
+            smug_end = after_quote
+            if val_body.startswith("[") and val_body.lstrip("[").startswith(_REDACTED[1:]):
+                pipe_idx = text.find("|", after_quote)
+                limit = pipe_idx if pipe_idx >= 0 else n
+                if open_q:
+                    trail = after_quote
+                    while trail < limit and text[trail] == " ":
+                        trail += 1
+                    if trail < limit and text[trail] not in (",", "}"):
+                        end_t = trail
+                        while end_t < limit and text[end_t] not in (",", "}"):
+                            end_t += 1
+                        smug_end = end_t
+                else:
+                    if hstart > 0 and text[hstart - 1] in ('"', "'"):
+                        q_idx = text.find(text[hstart - 1], after_quote, limit)
+                        if q_idx >= 0:
+                            limit = q_idx
+                    trail = after_quote
+                    while trail < limit and text[trail] == " ":
+                        trail += 1
+                    if trail < limit and text[trail] not in (",", "}", "]", ")"):
+                        end_t = limit
+                        while end_t > trail and text[end_t - 1] == " ":
+                            end_t -= 1
+                        smug_end = end_t
+            pos = smug_end
         else:
             val_start = bs_start
             pipe_idx = text.find("|", val_start)
@@ -921,14 +997,14 @@ def _redact_standalone_auth(text: str) -> str:
             bracket_wrapped = mstart > 0 and text[mstart - 1] == "["
             val_start = mend
             val_end = val_start
-            while val_end < n and text[val_end] not in " '\"`<>(),;{}|":
+            while val_end < n and text[val_end] not in " '\"`<>(),;{}|\\":
                 val_end += 1
             first_tok = text[val_start:val_end]
-            if first_tok.startswith(_REDACTED):
+            if first_tok.startswith("[") and first_tok.lstrip("[").startswith(_REDACTED[1:]):
                 smug_end = val_end
                 while smug_end < n and text[smug_end] == " ":
                     look = smug_end + 1
-                    while look < n and text[look] not in " '\"`<>(),;{}|":
+                    while look < n and text[look] not in " '\"`<>(),;{}|\\":
                         look += 1
                     if look > smug_end + 1:
                         smug_end = look
@@ -955,6 +1031,7 @@ def _redact_standalone_auth(text: str) -> str:
     for pat, needle in (
         (_STANDALONE_DIGEST_RE, _join("dig", "est ")),
         (_STANDALONE_SIGV4_RE, _join("aws4-hmac-", "sha256 ")),
+        (_STANDALONE_HAWK_RE, _join("ha", "wk ")),
     ):
         if needle not in lower:
             continue
@@ -1041,10 +1118,23 @@ def _scan_param_value_end(
     i = val_start
     while i < n:
         ch = text[i]
-        if ch == "[" and text.startswith(_REDACTED, i):
-            i += len(_REDACTED)
-            if i == val_start + len(_REDACTED) and i < n and text[i] == "]" and not bracket_wrapped:
-                i += 1
+        if ch == "[":
+            open_b = 0
+            k = i
+            while k < n and text[k] == "[":
+                open_b += 1
+                k += 1
+            if open_b >= 1 and text.startswith(_REDACTED, k - 1):
+                at_val_start = i == val_start
+                i = k - 1 + len(_REDACTED)
+                extra_close = open_b - 1
+                if at_val_start and not bracket_wrapped:
+                    extra_close += 1
+                while extra_close > 0 and i < n and text[i] == "]":
+                    i += 1
+                    extra_close -= 1
+                continue
+            i = k
             continue
         if ch in "&;# '\"`<>)],}|?":
             return i
@@ -1084,7 +1174,8 @@ def _redact_kv_and_query_params(text: str, depth: int = 0) -> str:
     lower = text.translate(_ASCII_LOWER_TABLE)
     has_eq = "=" in text or "%3d" in lower or "%253d" in lower
     has_quoted_kv = ":" in text and ('"' in text or "'" in text)
-    if not has_eq and not has_quoted_kv:
+    has_colon_kv = ": " in text
+    if not has_eq and not has_quoted_kv and not has_colon_kv:
         return text
     out: list[str] = []
     pos = 0
@@ -1178,6 +1269,32 @@ def _redact_kv_and_query_params(text: str, depth: int = 0) -> str:
                     out.append(text[vend:after_vq])
                     pos = after_vq
                     continue
+            elif (
+                klower not in _YAML_COLON_EXCLUDE
+                and kend + 1 < n
+                and text[kend] == ":"
+                and text[kend + 1] == " "
+            ):
+                sp = kend + 1
+                while sp < n and text[sp] == " ":
+                    sp += 1
+                if sp < n and text[sp] in ('"', "'"):
+                    vq = text[sp]
+                    vstart = sp + 1
+                    vend, after_vq = _find_closing_quote(text, vstart, 0, vq)
+                    out.append(text[pos:vstart])
+                    if vend > vstart:
+                        out.append(_REDACTED)
+                    out.append(text[vend:after_vq])
+                    pos = after_vq
+                    continue
+                if sp < n:
+                    vend = _scan_param_value_end(text, lower, sp)
+                    if vend > sp:
+                        out.append(text[pos:sp])
+                        out.append(_REDACTED)
+                        pos = vend
+                        continue
 
         if sep_end < 0:
             out.append(text[pos:kend])
@@ -1251,10 +1368,21 @@ def _redact_encoded_kv_value(text: str, eq_end: int, passes: int) -> int:
     vend = eq_end
     while vend < n:
         vc = text[vend]
-        if vc == "[" and text.startswith(_REDACTED, vend):
-            vend += len(_REDACTED)
-            if vend == eq_end + len(_REDACTED) and vend < n and text[vend] == "]":
-                vend += 1
+        if vc == "[":
+            open_b = 0
+            k = vend
+            while k < n and text[k] == "[":
+                open_b += 1
+                k += 1
+            if open_b >= 1 and text.startswith(_REDACTED, k - 1):
+                at_val_start = vend == eq_end
+                vend = k - 1 + len(_REDACTED)
+                extra_close = open_b - 1 + (1 if at_val_start else 0)
+                while extra_close > 0 and vend < n and text[vend] == "]":
+                    vend += 1
+                    extra_close -= 1
+                continue
+            vend = k
             continue
         if vc in _KV_STOPS or vc in ("?", "#"):
             break

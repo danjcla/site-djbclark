@@ -41,9 +41,12 @@ _HDR_AUTH = _join("Author", "ization")
 _HDR_PROXY = _join("Proxy-", _HDR_AUTH)
 _HDR_COOKIE = _join("Coo", "kie")
 _HDR_SET_COOKIE = _join("Set-", _HDR_COOKIE)
+_HDR_X_API_KEY = _join("X-API-", "Key")
+_HDR_X_AUTH_TOKEN = _join("X-Auth-", "Token")
 _SCH_BEARER = _join("Bea", "rer")
 _SCH_BASIC = _join("Ba", "sic")
 _SCH_DIGEST = _join("Dig", "est")
+_SCH_HAWK = _join("Ha", "wk")
 _SCH_SIGV4 = _join("AW", "S4-", "HMAC-", "SHA256")
 _PEM_OPEN = _join("-" * 5, "BEG", "IN ")
 _PEM_CLOSE = _join("-" * 5, "EN", "D ")
@@ -484,6 +487,8 @@ def test_sanitizer_core_secrets_and_extra_url_smuggling_probes() -> None:
     gh_tok = _join("gh", "p_", "AbCd", "EfGh", "1234", "5678")
     gh_pat = _join("github", "_pat_", "1234", "5678", "90ab", "cdef")
     sk_tok = _join("s", "k-", "proj-", "test", "0123", "4567", "89ab")
+    sk_live_tok = _join("s", "k_li", "ve_", "0123", "4567", "89ab", "cdef")
+    sk_test_tok = _join("s", "k_te", "st_", "0123", "4567", "89ab", "cdef")
     xai_tok = _join("xa", "i-", "test", "0123", "4567", "89ab")
     aiza_tok = _join("AI", "za", "0123", "4567", "89ab", "cdef", "GHIJ", "KLMN")
     xox_tok = _join("xo", "xb-", "1234", "5678", "90ab")
@@ -614,6 +619,42 @@ def test_sanitizer_core_secrets_and_extra_url_smuggling_probes() -> None:
         ("enc_q_1", f"?{enc_q}&page=2", (sec,)),
         ("enc_next_cred", f"next={enc_cred}", (sec,)),
         ("enc_next_frag", f"next={enc_next_frag}", (sec,)),
+        ("x_api_key_hdr", _join(_HDR_X_API_KEY, ": ", sec), (sec,)),
+        ("x_api_key_json", _join('{"', _HDR_X_API_KEY, '": "', sec, '", "ok": 1}'), (sec,)),
+        ("x_api_key_json_esc", _join('{\\"', _HDR_X_API_KEY, '\\": \\"', sec, '\\"}'), (sec,)),
+        ("x_api_key_lower", _join(_HDR_X_API_KEY.lower(), ": ", sec), (sec,)),
+        ("x_api_key_smug_q", _join(_HDR_X_API_KEY, ': "[REDACTED]" ', sec), (sec,)),
+        ("x_auth_token_hdr", _join(_HDR_X_AUTH_TOKEN, ": ", sec), (sec,)),
+        ("x_auth_token_json", _join('{"', _HDR_X_AUTH_TOKEN, '": "', sec, '", "ok": 1}'), (sec,)),
+        ("x_auth_token_kv", _join(_HDR_X_AUTH_TOKEN.lower(), "=", sec), (sec,)),
+        ("red_smug_auth_quote", _join(_HDR_AUTH, ': "[REDACTED]" ', sec), (sec,)),
+        ("red_smug_auth_squote", _join(_HDR_AUTH, ": '[REDACTED]' ", sec), (sec,)),
+        ("red_smug_auth_bquote", _join(_HDR_AUTH, ': "', _SCH_BEARER, ' [REDACTED]" ', sec), (sec,)),
+        ("red_smug_auth_q_json", _join('{"', _HDR_AUTH, '": "[REDACTED]" ', sec, ', "ok": 1}'), (sec,)),
+        ("red_smug_auth_q_jesc", _join('{\\"', _HDR_AUTH, '\\": \\"[REDACTED]\\" ', sec, "}"), (sec,)),
+        ("red_smug_auth_q_dbl", _join(_HDR_AUTH, ': "[[REDACTED]]" ', sec), (sec,)),
+        ("red_smug_auth_q_pipe", _join(_HDR_AUTH, ': "[REDACTED]" ', sec, " | ok"), (sec,)),
+        ("red_smug_pauth_q", _join(_HDR_PROXY, ': "[REDACTED]" ', sec), (sec,)),
+        ("red_smug_bare_dbl", _join(_SCH_BEARER, " [[REDACTED]] ", sec), (sec,)),
+        ("dbl_brack_tok", _join("token=[[REDACTED]]", sec), (sec,)),
+        ("dbl_brack_tok_3", _join("token=[[[REDACTED]]]", sec), (sec,)),
+        ("dbl_brack_tok_pct", _join("token%3D[[REDACTED]]", sec), (sec,)),
+        ("dbl_brack_tok_only", "token=[[REDACTED]]", ()),
+        ("dbl_brack_tok_pre", _join("token=pre[[REDACTED]]", sec), (sec,)),
+        ("yaml_secret", _join("sec", "ret: ", sec), (sec,)),
+        ("yaml_secret_q", _join("sec", 'ret: "', sec, '"'), (sec,)),
+        ("yaml_secret_sq", _join("sec", "ret: '", sec, "'"), (sec,)),
+        ("yaml_secret_multi", _join("host: ok\n", "sec", "ret: ", sec, "\nport: 80"), (sec,)),
+        ("yaml_pw", _join(_K_PW, ": ", sec), (sec,)),
+        ("yaml_api_key", _join("api_", "key: ", sec), (sec,)),
+        ("yaml_token", _join("to", "ken: ", sec), (sec,)),
+        ("yaml_secret_dbl", _join("sec", "ret: [[REDACTED]]", sec), (sec,)),
+        ("st_sk_live", _join("err ", sk_live_tok), (sk_live_tok,)),
+        ("st_sk_test", _join("err ", sk_test_tok), (sk_test_tok,)),
+        ("st_hawk", _join(_SCH_HAWK, ' id="h123", mac="', sec, '"'), (sec,)),
+        ("st_hawk_q", _join('{"m": "', _SCH_HAWK, ' id=\\"h123\\", mac=\\"', sec, '\\""}'), (sec,)),
+        ("two_uris_concat", _join(_SCHEME_HTTPS, "alice:", sec, "@", _SCHEME_HTTPS, "bob:", sec2, "@example.com/p"), ("alice", sec, "bob", sec2)),
+        ("bare_at_pair", _join(_SCHEME_HTTPS, "@", _SCHEME_HTTPS, "@"), ()),
     ]
 
     assert len(core_probes) >= 46
@@ -633,6 +674,13 @@ def test_sanitizer_core_secrets_and_extra_url_smuggling_probes() -> None:
     assert go.sanitize_diagnostic(f"{enc_frag}%26page%3D2").endswith("%26page%3D2")
     assert go.sanitize_diagnostic(_join(_SCHEME_HTTPS, "alice@s/@alice/repo")) == _join(_SCHEME_HTTPS, "[REDACTED]@s/@alice/repo")
     assert go.sanitize_diagnostic(_join('"', _HDR_AUTH, ": ", _SCH_BEARER, '"')) == _join('"', _HDR_AUTH, ': [REDACTED]"')
+    assert go.sanitize_diagnostic("[token=[[REDACTED]]]") == "[token=[REDACTED]]"
+    assert go.sanitize_diagnostic(_join('{"', _HDR_AUTH, '": "[REDACTED]", "ok": 1}')) == _join('{"', _HDR_AUTH, '": "[REDACTED]", "ok": 1}')
+    assert go.sanitize_diagnostic(_join(_HDR_AUTH, ': "[REDACTED]"')) == _join(_HDR_AUTH, ': "[REDACTED]"')
+    assert go.sanitize_diagnostic(_join("(", _HDR_AUTH, ': "[REDACTED]")')) == _join("(", _HDR_AUTH, ': "[REDACTED]")')
+    assert '"ok\\": 1' in go.sanitize_diagnostic(_join('{\\"', _HDR_AUTH, '\\": \\"', _SCH_BEARER, " ", sec, '\\", \\"ok\\": 1}'))
+    for benign_extra in ("a hawk flew over the ridge", "key: value", "code: 200", "state: ready", "session: expired"):
+        assert go.sanitize_diagnostic(benign_extra) == benign_extra
     # Truncation never splits [REDACTED].
     trunc = go.sanitize_diagnostic(_join(_K_PW, "=", sec), max_len=len(_K_PW) + 7)
     assert trunc.endswith("...")
@@ -733,6 +781,12 @@ def test_sanitizer_adversarial_linear_time() -> None:
         _join(_SCH_BEARER, " ") + "[REDACTED] " * 5000 + "secret",
         "a" * 65000 + _join("s", "k-", "proj-", "0123", "4567", "89ab"),
         "\u200b\u202e\ud800\u2028\u2029\x85" * 10000,
+        (_SCHEME_HTTPS + "u://@") * 4000,
+        (_SCHEME_HTTPS + "a/@") * 5000,
+        "a: " * 16667,
+        "token=" + "[" * 50000,
+        "token=[[REDACTED]]" * 2800,
+        _join(_HDR_AUTH, ': "[REDACTED]" ') + "a" * 50000,
     ]
     assert len(adv_inputs) >= 18
     for idx, sample in enumerate(adv_inputs):
@@ -740,6 +794,21 @@ def test_sanitizer_adversarial_linear_time() -> None:
         out = go.sanitize_diagnostic(sample)
         dt = time.perf_counter() - t0
         assert dt < 0.1, f"adversarial input #{idx} took {dt:.3f}s (>= 0.1s)"
+        assert go.sanitize_diagnostic(out) == out
+
+    bare_at_50k = (_SCHEME_HTTPS + "@") * 5555
+    bare_at_100k = (_SCHEME_HTTPS + "@") * 11111
+    ats_up_8k = (_SCHEME_HTTPS + "u:p@") * 8000
+    assert go._find_uri_auth_limit(bare_at_50k, len(_SCHEME_HTTPS)) == len(_SCHEME_HTTPS) + 6
+    for label, sample in (
+        ("https_bare_at_50k", bare_at_50k),
+        ("https_bare_at_100k", bare_at_100k),
+        ("https_ats_up_8k", ats_up_8k),
+    ):
+        t0 = time.perf_counter()
+        out = go.sanitize_diagnostic(sample)
+        dt = time.perf_counter() - t0
+        assert dt < 0.08, f"{label} took {dt:.3f}s (>= 0.08s)"
         assert go.sanitize_diagnostic(out) == out
 
 
