@@ -757,6 +757,43 @@ def test_sanitizer_secret_probes_and_idempotency() -> None:
         ("red_smug_dbl_slash_8", _join("https%3A%2F%2F", "[REDACTED]%2F%2F", secret, "%40app.example"), (secret,)),
         ("red_smug_dbl_slash_9", _join("https://app.example/cb?next=[REDACTED]//", secret), (secret,)),
         ("red_smug_dbl_slash_10", _join("https://", "[REDACTED]:[REDACTED]//[REDACTED]//", secret, "@app.example/v1"), (secret,)),
+        ("slk_hook_st_1", _join("https://", "hooks.", "slack.com", "/", "services/", "T000", "00000/", "B000", "00000/", secret), (secret,)),
+        ("slk_hook_st_2", _join("hooks.", "slack.com", "/", "services/", "T000", "00000/", "B000", "00000/", secret), (secret,)),
+        ("slk_hook_st_3", _join("https%3A%2F%2F", "hooks.", "slack.com", "%2F", "services%2F", "T000", "00000%2F", "B000", "00000%2F", secret, "%26ok%3D1"), (secret,)),
+        ("slk_hook_st_4", _join("https%253A%252F%252F", "hooks.", "slack.com", "%252F", "services%252F", "T000", "00000%252F", "B000", "00000%252F", secret), (secret,)),
+        ("slk_hook_st_5", _join("https://", "hooks.", "slack.com", "/", "services/", "[[REDACTED]]/", "T000/", secret), (secret,)),
+        ("x_api_key_hdr_1", _join("X-API-Key", ": ", secret), (secret,)),
+        ("x_api_key_hdr_2", _join("x-api-key", ": ", secret), (secret,)),
+        ("x_api_key_hdr_3", _join('{"X-API-Key": "', secret, '", "ok": 1}'), (secret,)),
+        ("x_api_key_hdr_4", _join('{\\"X-API-Key\\": \\"', secret, '\\", \\"ok\\": 1}'), (secret,)),
+        ("x_api_key_hdr_5", _join("X-API-Key", ": ", '"[REDACTED]" ', secret), (secret,)),
+        ("x_api_key_hdr_6", _join("X-API-Key", ":\n", secret), (secret,)),
+        ("x_auth_token_hdr_1", _join("X-Auth-Token", ": ", secret), (secret,)),
+        ("x_auth_token_hdr_2", _join("x-auth-token", ": ", secret), (secret,)),
+        ("x_auth_token_hdr_3", _join('{"X-Auth-Token": "', secret, '", "ok": 1}'), (secret,)),
+        ("x_auth_token_hdr_4", _join('{\\"X-Auth-Token\\": \\"', secret, '\\", \\"ok\\": 1}'), (secret,)),
+        ("x_auth_token_hdr_5", _join("X-Auth-Token", ": ", '"[REDACTED]" ', secret), (secret,)),
+        ("x_auth_token_q", _join("https://api.example/cb?x-auth-token=", secret, "&ok=1"), (secret,)),
+        ("dbl_brack_tok_1", _join("token=", "[[REDACTED]]", secret), (secret,)),
+        ("dbl_brack_tok_2", _join("token=", "[[[REDACTED]]]", secret), (secret,)),
+        ("dbl_brack_tok_3", _join("token=", "[REDACTED]]", secret), (secret,)),
+        ("dbl_brack_tok_4", _join("token=", "[REDACTED][REDACTED]]", secret), (secret,)),
+        ("dbl_brack_tok_5", _join("https://api.example/?token=", "[[REDACTED]]", secret, "&ok=1"), (secret,)),
+        ("dbl_brack_tok_6", _join("https://api.example/?token=", "[[REDACTED]]", secret), (secret,)),
+        ("dbl_brack_tok_7", _join("Bearer ", "[[REDACTED]] ", secret), (secret,)),
+        ("dbl_brack_tok_8", _join("Bearer ", '"[[REDACTED]]" ', secret), (secret,)),
+        ("dbl_brack_tok_9", _join("Authorization", ": ", "[[REDACTED]] ", secret), (secret,)),
+        ("dbl_brack_tok_10", _join("Authorization", ": ", "[REDACTED]] ", secret), (secret,)),
+        ("dbl_brack_tok_11", _join("https://", "[[REDACTED]]:", secret, "@example.com/v1"), (secret,)),
+        ("dbl_brack_tok_12", _join("[[REDACTED]]:", secret, "@example.com"), (secret,)),
+        ("dbl_brack_tok_13", _join("https://", "[[REDACTED]]/pw@", secret, "@example.com/v1"), (secret,)),
+        ("dbl_brack_tok_14", _join("https://api.example/cb?next=", "[[REDACTED]]//", secret), (secret,)),
+        ("st_sk_live_1", _join("err ", "sk_", "live_", "0123", "4567", "89ab", "cdef"), (_join("sk_", "live_", "0123", "4567", "89ab", "cdef"),)),
+        ("st_sk_test_1", _join("err ", "sk_", "test_", "0123", "4567", "89ab", "cdef"), (_join("sk_", "test_", "0123", "4567", "89ab", "cdef"),)),
+        ("st_hawk_1", _join("Authorization", ": ", "Hawk ", 'id="abc", mac="', secret, '"'), (secret,)),
+        ("st_hawk_2", _join("Hawk ", 'id="abc", ts="1353832234", nonce="xyz", mac="', secret, '"'), (secret,)),
+        ("st_hawk_3", _join('{"h": "Hawk ', 'id=\\"abc\\", mac=\\"', secret, '\\""}'), (secret,)),
+        ("st_hawk_4", _join("Hawk ", "id=abc mac=", secret), (secret,)),
     ]
     assert len(probes) >= 46
     for name, raw, forbidden in probes:
@@ -766,6 +803,13 @@ def test_sanitizer_secret_probes_and_idempotency() -> None:
         assert "]]" not in out, f"{name}: doubled closing bracket in {out!r}"
         assert "[[REDACTED]]" not in out, f"{name}: doubled marker in {out!r}"
         assert bridge.sanitize_diagnostic(out) == out, f"{name}: not idempotent: {out!r} -> {bridge.sanitize_diagnostic(out)!r}"
+
+    wrapped_tok = bridge.sanitize_diagnostic(_join("[token=", "[[REDACTED]]", secret, "]"))
+    assert wrapped_tok == "[token=[REDACTED]]" and secret not in wrapped_tok
+    assert bridge.sanitize_diagnostic(wrapped_tok) == wrapped_tok
+    wrapped_slk = bridge.sanitize_diagnostic(_join("[https://", "hooks.", "slack.com", "/", "services/", "T0/", secret, "]"))
+    assert wrapped_slk == _join("[https://", "hooks.", "slack.com", "/", "services/", "[REDACTED]]") and secret not in wrapped_slk
+    assert bridge.sanitize_diagnostic(wrapped_slk) == wrapped_slk
 
     assert bridge.sanitize_diagnostic(_join("https://app.example/api;jsessionid=", secret, "/items")) == "https://app.example/api;jsessionid=[REDACTED]/items"
     assert bridge.sanitize_diagnostic(_join("https://app.example/api;jsessionid=", secret, "?ok=1")) == "https://app.example/api;jsessionid=[REDACTED]?ok=1"
@@ -876,11 +920,28 @@ def test_sanitizer_adversarial_linear_time() -> None:
         "access%5ftoken=" * 3000,
         "https://" + "[REDACTED]/" * 4500 + "@h",
         "https%3A%2F%2F" + "[REDACTED]%2F" * 3500 + "%40h",
+        "https://@" * 5555,
+        "https://@" * 11111,
+        "https://u:p@" * 8000,
+        "https%3A%2F%2F%40" * 3000,
+        "https://u:p@x@h " * 3125,
+        "https://u://@h" * 4000,
+        "https://" + "[" * 50000 + "@h",
+        "[" * 50000 + "@h",
+        "[" * 50000 + "REDACTED]" + "]" * 50000 + "@h",
+        "token=" + "[" * 50000 + "a",
+        _join("https://", "hooks.", "slack.com", "/", "services/") + "T0/" * 20000,
     ]
     assert len(adv_inputs) >= 18
     for idx, sample in enumerate(adv_inputs):
         t0 = time.perf_counter()
         out = bridge.sanitize_diagnostic(sample)
         dt = time.perf_counter() - t0
-        assert dt < 0.1, f"adversarial input #{idx} took {dt:.3f}s (>= 0.1s)"
+        limit = 0.08 if idx in (30, 31, 32) else 0.1
+        assert dt < limit, f"adversarial input #{idx} took {dt:.3f}s (>= {limit}s)"
         assert bridge.sanitize_diagnostic(out) == out
+
+    bare_at_50k = "https://@" * 5555
+    t0 = time.perf_counter()
+    assert bridge._find_uri_auth_limit(bare_at_50k, 8) == 14
+    assert time.perf_counter() - t0 < 0.05
