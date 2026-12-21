@@ -900,7 +900,12 @@ def _scrub_kv_pairs(text: str, depth: int) -> str:
                 out.append("=")
                 out.append("" if raw_v == "" else _REDACTED)
             else:
-                new_v = _scrub_secret_value(raw_v, depth) if "%" in raw_v else raw_v
+                if raw_v.startswith("//") and "@" in raw_v:
+                    new_v = "//" + _scrub_url_head(raw_v[2:], has_scheme=True, depth=depth)
+                elif "%" in raw_v:
+                    new_v = _scrub_secret_value(raw_v, depth)
+                else:
+                    new_v = raw_v
                 out.append(raw_k)
                 out.append("=")
                 out.append(new_v)
@@ -959,6 +964,8 @@ def _scrub_url_head(head: str, *, has_scheme: bool, depth: int) -> str:
             is_version_pin = (
                 ":" not in before
                 and "@" not in before
+                and not before.startswith("//")
+                and "=//" not in before
                 and after_host != ""
                 and not any(ch in _ALPHA_CHARS for ch in after_host)
             )

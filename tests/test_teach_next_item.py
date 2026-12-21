@@ -790,6 +790,129 @@ def test_preservation_probes(sample):
     assert next_item.sanitize_text(next_item.sanitize_text(sample)) == sample
 
 
+def _protocol_relative_secret_probes() -> list[tuple]:
+    tok = _join("TOK", "VAL", "77")
+    tok2 = _join("TOK", "VAL", "88")
+    user_only = _join("US", "ER", "77")
+    return [
+        (
+            "eq_dbl_slash_url",
+            _join("ht", "tps://a.example.test/r?x=//u:", tok, "@evil.example.test/p"),
+            [tok],
+            "https://a.example.test/r?x=//[REDACTED]@evil.example.test/p",
+        ),
+        (
+            "eq_dbl_slash_query",
+            _join("?next=//u:", tok, "@evil.example.test/p"),
+            [tok],
+            "?next=//[REDACTED]@evil.example.test/p",
+        ),
+        (
+            "eq_dbl_slash_frag",
+            _join("ht", "tps://a.example.test/r#x=//u:", tok, "@evil.example.test/p"),
+            [tok],
+            "https://a.example.test/r#x=//[REDACTED]@evil.example.test/p",
+        ),
+        (
+            "eq_dbl_slash_bare",
+            _join("x=//u:", tok, "@evil.example.test/p"),
+            [tok],
+            "[REDACTED]@evil.example.test/p",
+        ),
+        (
+            "eq_dbl_slash_bare_ip_no_colon",
+            _join("x=//", tok, "@127.0.0.1/p"),
+            [tok],
+            "[REDACTED]@127.0.0.1/p",
+        ),
+        (
+            "eq_dbl_slash_url_ip_no_colon",
+            _join("ht", "tps://a.example.test/r?x=//", tok, "@127.0.0.1/p"),
+            [tok],
+            "https://a.example.test/r?x=//[REDACTED]@127.0.0.1/p",
+        ),
+        (
+            "eq_dbl_slash_url_user_only",
+            _join("ht", "tps://a.example.test/r?x=//", user_only, "@evil.example.test/p"),
+            [user_only],
+            "https://a.example.test/r?x=//[REDACTED]@evil.example.test/p",
+        ),
+        (
+            "eq_dbl_slash_url_empty_user",
+            _join("ht", "tps://a.example.test/r?x=//", "@evil.example.test/p"),
+            [],
+            "https://a.example.test/r?x=//[REDACTED]@evil.example.test/p",
+        ),
+        (
+            "eq_dbl_slash_url_user_slash_at",
+            _join("ht", "tps://a.example.test/r?x=//u:", tok, "/@evil.example.test/p"),
+            [tok],
+            "https://a.example.test/r?x=//[REDACTED]@evil.example.test/p",
+        ),
+        (
+            "eq_dbl_slash_url_nested_at",
+            _join("ht", "tps://a.example.test/r?x=//u:", tok, "@s/w@evil.example.test/p"),
+            [tok, "s/w"],
+            "https://a.example.test/r?x=//[REDACTED]@evil.example.test/p",
+        ),
+        (
+            "eq_dbl_slash_url_pct_at_ip_no_colon",
+            _join("ht", "tps://a.example.test/r?x=//", tok, "%40127.0.0.1/p"),
+            [tok],
+            "https://a.example.test/r?x=[REDACTED]@127.0.0.1/p",
+        ),
+        (
+            "eq_dbl_slash_url_encoded_nested_param",
+            _join("ht", "tps://a.example.test/r?x=//u:", tok, "@evil.example.test/a%2523token%253D", tok2),
+            [tok, tok2],
+            "https://a.example.test/r?x=//[REDACTED]@evil.example.test/a#token=[REDACTED]",
+        ),
+        (
+            "eq_dbl_slash_url_preserves_following_email",
+            _join("ht", "tps://a.example.test/r?x=//u:", tok, "@a.test&y=alice@example.test"),
+            [tok],
+            "https://a.example.test/r?x=//[REDACTED]@a.test&y=alice@example.test",
+        ),
+        (
+            "eq_dbl_slash_url_comma_sep_pair",
+            _join("ht", "tps://a.example.test/r?x=//u:", tok, "@a.test,y=//v:", tok2, "@b.test"),
+            [tok, tok2],
+            "https://a.example.test/r?x=//[REDACTED]@a.test,y=//[REDACTED]@b.test",
+        ),
+    ]
+
+
+@pytest.mark.parametrize("name,raw,forbidden,expected", _protocol_relative_secret_probes())
+def test_protocol_relative_credential_probes(name, raw, forbidden, expected):
+    once = next_item.sanitize_text(raw)
+    twice = next_item.sanitize_text(once)
+    assert once == expected, name
+    assert once == twice, f"not idempotent: {name}"
+    assert "]]" not in once, f"bracket doubling: {name}: {once!r}"
+    assert "[REDACTED]" in once, f"missing redaction marker: {name}: {once!r}"
+    for secret in forbidden:
+        assert secret not in once, f"leaked {secret!r} in {name}: {once!r}"
+
+
+@pytest.mark.parametrize(
+    "sample",
+    [
+        "alice@example.test",
+        "?email=alice@example.test",
+        "https://a.example.test/r?email=alice@example.test",
+        "file:///Users/alice/doc.md",
+        "https://a.example.test/r?u=file:///Users/alice/doc.md",
+        "https://a.example.test/r?x=//example.test/@alice",
+        "https://a.example.test/r?x=//[::1]:8080/@alice/repo",
+        "https://a.example.test/r?x=//example.test/path",
+        "org/pkg@1.2.3",
+    ],
+)
+def test_protocol_relative_and_benign_preservation(sample):
+    assert next_item.sanitize_text(sample) == sample
+    assert next_item.sanitize_text(next_item.sanitize_text(sample)) == sample
+
+
 # --- 18 50k timing benchmarks (< 0.1s; key paths < 0.05s) ---
 
 
