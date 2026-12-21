@@ -889,6 +889,19 @@ def test_sanitizer_linear_time_benchmarks() -> None:
         "nested_uri_bomb": ("https://a.example/" * 2_000) + _join("https://u", ":", "p", "@b.example"),
         "pem_no_dashes": _join("-----", "BEGIN ") * 5_000,
         "pem_5950": _join("-----", "BEGIN ", "PRI", "VATE", " KEY", "-----\n") * 5_950,
+        "token_dbl_slash_50k": _join("to", "ken=") + ("//" * 25_000) + _join(" s3cr", "3tZ9xQ"),
+        "bare_dbl_slash_50k": ("// " * 16_000) + _join("[RED", "ACTED] ", "s3cr", "3tZ9xQ"),
+        "bare_dbl_slash_pct_50k": ("%2f%2f" * 8_000)
+        + _join(" %5BRED", "ACTED%5D ", "s3cr", "3tZ9xQ"),
+        "bare_dbl_slash_open_50k": ("//" * 25_000) + _join(" [RED", "ACTED]"),
+        "bare_dbl_slash_brack_50k": ("//" + "[" * 100) * 500 + _join("RED", "ACTED"),
+        "bare_dbl_slash_red_rep": ("// " + _join("[RED", "ACTED] ")) * 4_000,
+        "api_key_50k": _join("API-", "KEY ") + ("a" * 50_000),
+        "api_key_8k": _join("API-", "KEY ") * 8_000,
+        "red_slash_chain_4k": _join("ht", "tps://")
+        + (_join("[RED", "ACTED]/") * 4_000)
+        + _join("s3cr", "3tZ9xQ", "@example.com"),
+        "https_ats_sp_4k": _join("ht", "tps://") + ("a@ " * 4_000) + "host.example",
     }
 
     MOD.sanitize_diagnostic("warmup")
@@ -900,3 +913,130 @@ def test_sanitizer_linear_time_benchmarks() -> None:
         assert dt < 0.06, f"{name} took {dt * 1000:.2f}ms (>= 60ms)"
         out2 = MOD.sanitize_diagnostic(out1)
         assert out2 == out1, f"{name} not idempotent"
+
+
+def test_sanitizer_wave2_smuggling_and_nocolon_headers() -> None:
+    sec = _join("s3cr", "3tZ9", "xQ7m", "K2p")
+    sec2 = _join("aN0t", "h3rS", "3cr3", "t99")
+    tok_eq = _join("to", "ken=")
+    red = _join("[RED", "ACTED]")
+    dbl_red = _join("[[RED", "ACTED]]")
+    pct_red = _join("%5BRED", "ACTED%5D")
+    hp = _join("ht", "tps://")
+    enc_hp = _join("ht", "tps%3A%2F%2F")
+    enc2_hp = _join("ht", "tps%253A%252F%252F")
+
+    dbl_slash_cases = [
+        (_join(tok_eq, "// ", red, " ", sec), _join(tok_eq, red)),
+        (_join(tok_eq, "//", red, " ", sec), _join(tok_eq, red)),
+        (_join(tok_eq, "// ", red, " ", red, " ", sec), _join(tok_eq, red)),
+        (_join(tok_eq, "// ", red, " ", sec, " ", red), _join(tok_eq, red)),
+        (_join(tok_eq, red, " // ", red, " ", sec), _join(tok_eq, red)),
+        (_join(tok_eq, red, " //", red, " ", sec), _join(tok_eq, red)),
+        (_join(tok_eq, "\\/\\/ ", red, " ", sec), _join(tok_eq, red)),
+        (_join(tok_eq, "%2f%2f ", red, " ", sec), _join(tok_eq, red)),
+        (_join(tok_eq, "%252f%252f ", red, " ", sec), _join(tok_eq, red)),
+        (_join(tok_eq, "%2f%2f ", pct_red, " ", sec), _join(tok_eq, red)),
+        (
+            _join(hp, "example.com?", tok_eq, "// ", red, " ", sec, "&next=ok"),
+            _join(hp, "example.com?", tok_eq, red, "&next=ok"),
+        ),
+        (
+            _join(tok_eq, "// ", red, " ", sec, " ", hp, "example.com"),
+            _join(tok_eq, red, " ", hp, "example.com"),
+        ),
+        (_join("// ", red, " ", sec), red),
+        (_join("//", red, " ", sec), red),
+        (_join("//", red, sec), red),
+        (_join("// ", red, " ", red, " ", sec), red),
+        (_join("// ", red, " ", sec, " ", red), red),
+        (_join("// ", red, " // ", red, " ", sec), red),
+        (_join("// ", red, " // ", red, " comment"), _join(red, " comment")),
+        (_join("// ", dbl_red, " ", sec), red),
+        (_join("%2f%2f ", pct_red, " ", sec), red),
+        (_join("\\/\\/ ", red, " ", sec), red),
+        (_join("//// ", red, " ", sec), red),
+        (_join("Bea", "rer // ", red, " ", sec), _join("Bea", "rer ", red)),
+        (_join("Bea", "rer // ", red, " ", red, " ", sec), _join("Bea", "rer ", red)),
+        (_join("Bea", "rer ", red, " // ", red, " ", sec), _join("Bea", "rer ", red)),
+        (_join("To", "ken // ", red, " ", sec), _join("To", "ken ", red)),
+        (_join("To", "ken // ", red, " // ", red, " ", sec), _join("To", "ken ", red)),
+        (_join("tool --bea", "rer // ", red, " ", sec), _join("tool --bea", "rer ", red)),
+        (_join("tool --bea", "rer // ", red, " ", red, " ", sec), _join("tool --bea", "rer ", red)),
+        (_join("tool --bea", "rer=// ", red, " ", red, " ", sec), _join("tool --bea", "rer=", red)),
+        (_join("tool --to", "ken // ", red, " ", sec), _join("tool --to", "ken ", red)),
+        (
+            _join("cu", "rl -", "u // ", red, " ", sec, " ", hp, "example.com"),
+            _join("cu", "rl -", "u ", red, " ", hp, "example.com"),
+        ),
+        (
+            _join("cu", "rl -", "u ", pct_red, " ", sec, " ", hp, "example.com"),
+            _join("cu", "rl -", "u ", red, " ", hp, "example.com"),
+        ),
+        (_join("cu", "rl -", "u // ", red, " alice:", sec), _join("cu", "rl -", "u ", red)),
+    ]
+    for raw, expected in dbl_slash_cases:
+        out = _assert_sanitized_idempotent(raw, must_redact=(sec,))
+        assert out == expected
+
+    uri_smug_cases = [
+        (_join(hp, red, "/", sec, "@example.com/a"), _join(hp, red, "@example.com/a")),
+        (_join(hp, red, "/@/", sec, "@example.com/a"), _join(hp, red, "@example.com/a")),
+        (_join(hp, red, "%2f", sec, "@example.com/a"), _join(hp, red, "@example.com/a")),
+        (_join(hp, red, "%2F%40", sec, "%40example.com/a"), _join(hp, red, "%40example.com/a")),
+        (_join(hp, red, "\\/", sec, "@example.com/a"), _join(hp, red, "@example.com/a")),
+        (
+            _join(enc_hp, pct_red, "%2F", sec, "%40example.com/a"),
+            _join(enc_hp, red, "%40example.com/a"),
+        ),
+        (
+            _join(enc2_hp, pct_red, "%252f", sec, "%2540example.com/a"),
+            _join(enc2_hp, red, "%2540example.com/a"),
+        ),
+        (_join("\u0130alice%40%2f", sec, "%40example.com/a"), _join(red, "%40example.com/a")),
+    ]
+    for raw, expected in uri_smug_cases:
+        out = _assert_sanitized_idempotent(raw, must_redact=(sec,))
+        assert out == expected
+
+    nocolon_cases = [
+        (_join("API-", "KEY ", sec), _join("API-", "KEY ", red)),
+        (_join("API ", "KEY ", sec), _join("API ", "KEY ", red)),
+        (_join("api_", "key ", sec), _join("api_", "key ", red)),
+        (_join("API", "KEY ", sec), _join("API", "KEY ", red)),
+        (_join("X-API-", "KEY ", sec), _join("X-API-", "KEY ", red)),
+        (_join("X_API_", "KEY ", sec), _join("X_API_", "KEY ", red)),
+        (_join("X-API", "KEY ", sec), _join("X-API", "KEY ", red)),
+        (_join("X-", "Ovh-", "Application ", sec), _join("X-", "Ovh-", "Application ", red)),
+        (_join("X-", "Ovh-", "Consumer ", sec), _join("X-", "Ovh-", "Consumer ", red)),
+        (_join("X-", "Ovh-", "Signature ", sec), _join("X-", "Ovh-", "Signature ", red)),
+        (_join("Api-", "Key ", red, " ", sec), _join("Api-", "Key ", red)),
+        (_join("Api-", "Key // ", red, " ", sec), _join("Api-", "Key ", red)),
+        (_join("X-API-", "Key ", dbl_red, " ", sec), _join("X-API-", "Key ", red)),
+        (_join("Api-", "Key : ", sec), _join("Api-", "Key : ", red)),
+        (_join("Api-", "Key = ", sec), _join("Api-", "Key = ", red)),
+        (_join("authori", "zation=Api-", "Key ", sec), _join("authori", "zation=", red)),
+        (
+            _join("Api-", "Key ", sec, " Api-", "Key ", sec2),
+            _join("Api-", "Key ", red, " Api-", "Key ", red),
+        ),
+    ]
+    for raw, expected in nocolon_cases:
+        out = _assert_sanitized_idempotent(raw, must_redact=(sec, sec2))
+        assert out == expected
+
+    benign_extra = [
+        _join(hp, red, "@example.com/@alice/post"),
+        _join(hp, red, "/path/to/page"),
+        _join("a=//", red, "@host.example"),
+        _join("Api-", "Key header is missing"),
+        _join("X-API-", "Key is invalid"),
+        _join("Api", "Key not set"),
+        _join("API ", "key rotation needed"),
+        _join("to", "ken // comment"),
+        _join("// ", red, " comment"),
+        _join("// ", red, " // comment"),
+        _join("cu", "rl -", "u ", red, " mailto:alice@example.com"),
+    ]
+    for sample in benign_extra:
+        assert MOD.sanitize_diagnostic(sample) == sample

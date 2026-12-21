@@ -144,12 +144,38 @@ _HDR_FAST_RE = re.compile(
 _HDR_START_RE = re.compile(_HDR_FAST_RE.pattern, re.IGNORECASE)
 _ANY_HEADER_LINE_RE = re.compile(r"\A[A-Za-z][A-Za-z0-9_-]*:[ \t]+")
 
+_API_KEY_SCHEME_NAMES: frozenset[str] = frozenset(
+    {
+        "x-api-key",
+        "x_api_key",
+        "x-apikey",
+        "x_apikey",
+        "api-key",
+        "api_key",
+        "api key",
+        "apikey",
+        _join("x-", "ovh-", "application"),
+        _join("x-", "ovh-", "consumer"),
+        _join("x-", "ovh-", "signature"),
+    }
+)
 _AUTH_SCHEME_RE = re.compile(
     r"(?<![A-Za-z0-9_-])"
     r"(?P<scheme>"
     + "|".join(
         (
             _join("AWS4-", "HMAC-SHA256"),
+            _join("X-", "Ovh-", "Application"),
+            _join("X-", "Ovh-", "Consumer"),
+            _join("X-", "Ovh-", "Signature"),
+            "X-API-Key",
+            "X_API_Key",
+            "X-APIKey",
+            "X_APIKey",
+            "API-Key",
+            "API_Key",
+            r"API[ \t]+Key",
+            "APIKey",
             _join("Bea", "rer"),
             _join("Bas", "ic"),
             "Digest",
@@ -169,6 +195,39 @@ _AUTH_SCHEME_NAMES: frozenset[str] = frozenset(
         "digest",
         "hawk",
         "token",
+        *_API_KEY_SCHEME_NAMES,
+    }
+)
+_API_KEY_BENIGN_WORDS: frozenset[str] = frozenset(
+    {
+        "auth",
+        "authentication",
+        "authorization",
+        "check",
+        "config",
+        "configuration",
+        "denied",
+        "error",
+        "expired",
+        "failed",
+        "failure",
+        "format",
+        "found",
+        "header",
+        "info",
+        "invalid",
+        "is",
+        "missing",
+        "not",
+        "provided",
+        "rejected",
+        "required",
+        "set",
+        "setup",
+        "test",
+        "usage",
+        "value",
+        "was",
     }
 )
 _BENIGN_SCHEME_WORDS: dict[str, frozenset[str]] = {
@@ -207,9 +266,14 @@ _BENIGN_SCHEME_WORDS: dict[str, frozenset[str]] = {
             "verification",
         }
     ),
+    **{name: _API_KEY_BENIGN_WORDS for name in _API_KEY_SCHEME_NAMES},
 }
 _TOKEN_VALUE_HINT_RE = re.compile(r"[0-9_+/=.:-]")
 _CRED_TOKEN_STOP_RE = re.compile(r"""[ \t\n"'<>`,;)\]]""")
+_BARE_DBL_STOP_RE = re.compile(
+    r'\\"|%(?:25)?26|%(?:25)?3b|%(?:25)?23|[&;#\s"\'<>`,)\]]',
+    re.IGNORECASE,
+)
 _KV_VALUE_STOP_RE = re.compile(
     r'\\"|%(?:25)?26|%(?:25)?3b|%(?:25)?23|[&;#\s"\'<>`,]',
     re.IGNORECASE,
@@ -228,8 +292,20 @@ _DBL_SLASH_RE = re.compile(
     re.IGNORECASE,
 )
 _SLASH_ANY_RE = re.compile(r"\\\\/|\\/|/|%(?:25)?2f", re.IGNORECASE)
-_ENC_RED_PREFIX_RE = re.compile(r"\A\[*\[REDACTED\]\]*", re.IGNORECASE)
+_ENC_RED_PREFIX_RE = re.compile(r"\[*\[REDACTED\]\]*", re.IGNORECASE)
+_PCT_RED_PREFIX_RE = re.compile(r"(?:%(?:25)?5b)+redacted(?:%(?:25)?5d)+", re.IGNORECASE)
 _ENC_RED_EXACT_RE = re.compile(r"\A\[REDACTED\]\Z")
+_BARE_DBL_SLASH_RED_RE = re.compile(
+    r"(?<![A-Za-z0-9_.:/\\-])"
+    r"(?:\\\\/\\\\/|\\/\\/|//|%(?:25)?2f%(?:25)?2f)+"
+    r"[ \t]*"
+    r"(?=\[|%(?:25)?5b)",
+    re.IGNORECASE,
+)
+_ASCII_LOWER_TRANS = str.maketrans(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+    "abcdefghijklmnopqrstuvwxyz",
+)
 
 _ALL_KV_KEYS: frozenset[str] = frozenset(
     {
@@ -1033,6 +1109,41 @@ def _consume_token_with_brackets(text: str, start: int, stop_finder: _NeedleFind
     return length
 
 
+def _match_redacted_prefix_end(seg: str, lo: int, hi: int, has_pct: bool) -> int:
+    """Return end index after raw or pct-encoded '[REDACTED]', or -1."""
+    if lo >= hi:
+        return -1
+    ch = seg[lo]
+    if ch == "[":
+        m = _ENC_RED_PREFIX_RE.match(seg, lo, hi)
+        return -1 if m is None else m.end()
+    if has_pct and ch == "%":
+        m = _PCT_RED_PREFIX_RE.match(seg, lo, hi)
+        return -1 if m is None else m.end()
+    return -1
+
+
+def _starts_with_redacted(seg: str, lo: int, hi: int, has_pct: bool) -> bool:
+    """Return True if seg[lo:hi] starts with raw or pct-encoded '[REDACTED]'."""
+    return _match_redacted_prefix_end(seg, lo, hi, has_pct) != -1
+
+
+def _is_redacted_or_dbl_slash_smug(tok: str) -> bool:
+    """Return True if tok is '[REDACTED]...' or a '//'-prefixed smuggling token."""
+    if not tok:
+        return False
+    off = 0
+    length = len(tok)
+    while off < length and tok[off] in ("/", "\\", "%"):
+        dm = _DBL_SLASH_RE.match(tok, off)
+        if dm is None:
+            break
+        off = dm.end()
+    if off == length:
+        return True
+    return _starts_with_redacted(tok, off, length, "%" in tok)
+
+
 def _looks_like_smuggled_token(tok: str, *, allow_colon: bool = False) -> bool:
     """Return True if a token following '[REDACTED] ' looks like a smuggled secret."""
     if not tok or tok.startswith("-"):
@@ -1040,15 +1151,22 @@ def _looks_like_smuggled_token(tok: str, *, allow_colon: bool = False) -> bool:
     if tok.lower() in _AUTH_SCHEME_NAMES:
         return False
     if ("/" in tok or "%" in tok) and _DBL_SLASH_RE.search(tok) is not None:
-        return False
+        off = 0
+        length = len(tok)
+        while off < length and tok[off] in ("/", "\\", "%"):
+            dm = _DBL_SLASH_RE.match(tok, off)
+            if dm is None:
+                break
+            off = dm.end()
+        return off > 0 and off < length and _starts_with_redacted(tok, off, length, "%" in tok)
     if tok.endswith(":"):
         return False
     if ":" in tok:
-        return allow_colon and not tok.lower().startswith(("http:", "https:"))
+        return allow_colon and not tok.lower().startswith(("http:", "https:", "mailto:"))
     eq_idx = tok.find("=")
     if eq_idx != -1 and tok[eq_idx:].strip("="):
         return False
-    if REDACTED in tok or (tok[0] == "[" and _ENC_RED_PREFIX_RE.match(tok) is not None):
+    if REDACTED in tok or _starts_with_redacted(tok, 0, len(tok), "%" in tok):
         return True
     core = tok.rstrip(".,;:!?")
     if len(core) < 6:
@@ -1084,6 +1202,64 @@ def _consume_redacted_smuggled_tail(
         end = nxt_end
         scan = end
     return end
+
+
+def _redact_bare_dbl_slash_redacted(text: str) -> str:
+    """Redact bare '// [REDACTED] <S>' and '//[REDACTED] <S>' smuggling in O(N)."""
+    if ("/" not in text and "%" not in text) or (
+        REDACTED not in text and "redacted" not in text.lower()
+    ):
+        return text
+    m = _BARE_DBL_SLASH_RED_RE.search(text)
+    if m is None:
+        return text
+    length = len(text)
+    has_pct = "%" in text
+    stop_finder = _NeedleFinder(text, _BARE_DBL_STOP_RE)
+    out: list[str] = []
+    pos = 0
+    changed = False
+    while m is not None:
+        red_start = m.end()
+        red_end = _match_redacted_prefix_end(text, red_start, length, has_pct)
+        if red_end == -1:
+            m = _BARE_DBL_SLASH_RED_RE.search(text, red_start)
+            continue
+        orig_end = max(_consume_token_with_brackets(text, red_start, stop_finder), red_end)
+        end = _consume_redacted_smuggled_tail(text, orig_end, stop_finder)
+        while end < length and text[end] in (" ", "\t"):
+            nxt = end + 1
+            while nxt < length and text[nxt] in (" ", "\t"):
+                nxt += 1
+            cm = _BARE_DBL_SLASH_RED_RE.match(text, nxt)
+            if cm is None:
+                break
+            c_red_start = cm.end()
+            c_red_end = _match_redacted_prefix_end(text, c_red_start, length, has_pct)
+            if c_red_end == -1:
+                break
+            c_end = max(_consume_token_with_brackets(text, c_red_start, stop_finder), c_red_end)
+            end = _consume_redacted_smuggled_tail(text, c_end, stop_finder)
+        after = text[red_end:orig_end]
+        attached_smug = (
+            bool(after)
+            and any(c.isalnum() for c in after)
+            and "@" not in after
+            and "%40" not in after.lower()
+            and "%2540" not in after.lower()
+        )
+        if end > orig_end or attached_smug:
+            out.append(text[pos : m.start()])
+            out.append(REDACTED)
+            pos = end
+            changed = True
+            m = _BARE_DBL_SLASH_RED_RE.search(text, pos)
+        else:
+            m = _BARE_DBL_SLASH_RED_RE.search(text, orig_end)
+    if not changed:
+        return text
+    out.append(text[pos:])
+    return "".join(out)
 
 
 def _consume_kv_pair_list(text: str, start: int) -> int:
@@ -1281,6 +1457,10 @@ def _redact_auth_schemes(text: str) -> str:
         and "hawk" not in low
         and _join("aws4-", "hmac-sha256") not in low
         and "token" not in low
+        and "key" not in low
+        and _join("ovh-", "a") not in low
+        and _join("ovh-", "c") not in low
+        and _join("ovh-", "s") not in low
     ):
         return text
     m = _AUTH_SCHEME_RE.search(text)
@@ -1295,6 +1475,8 @@ def _redact_auth_schemes(text: str) -> str:
     stop_finder = _NeedleFinder(text, _CRED_TOKEN_STOP_RE)
     while m is not None:
         scheme_low = m.group("scheme").lower()
+        if " " in scheme_low or "\t" in scheme_low:
+            scheme_low = "api key"
         val_start = m.end()
         if val_start >= length:
             out.append(text[pos:])
@@ -1337,19 +1519,33 @@ def _redact_auth_schemes(text: str) -> str:
             pos = val_start
             m = _AUTH_SCHEME_RE.search(text, pos)
             continue
+        if tok in (":", "=") or (
+            scheme_low in _API_KEY_SCHEME_NAMES and tok.startswith((":", "="))
+        ):
+            out.append(text[pos:end])
+            pos = end
+            m = _AUTH_SCHEME_RE.search(text, pos)
+            continue
         tok_low = tok.lower()
         if scheme_low in _BENIGN_SCHEME_WORDS and tok_low in _BENIGN_SCHEME_WORDS[scheme_low]:
             out.append(text[pos:end])
             pos = end
             m = _AUTH_SCHEME_RE.search(text, pos)
             continue
-        has_red = REDACTED in tok or (tok[0] == "[" and _ENC_RED_PREFIX_RE.match(tok) is not None)
+        has_red = REDACTED in tok or (
+            _is_redacted_or_dbl_slash_smug(tok)
+            and not (scheme_low in ("token", "api key") and _DBL_SLASH_RE.fullmatch(tok) is not None)
+        )
         if (
-            scheme_low == "token"
+            scheme_low in ("token", "api key")
             and not has_red
             and (
                 len(tok) < 8
-                or not (len(tok) >= 16 or _TOKEN_VALUE_HINT_RE.search(tok) is not None)
+                or not (
+                    len(tok) >= 16
+                    or _TOKEN_VALUE_HINT_RE.search(tok) is not None
+                    or (any(c.isupper() for c in tok[1:]) and not tok.isupper())
+                )
             )
         ):
             out.append(text[pos:end])
@@ -1481,7 +1677,9 @@ def _find_authority_at_and_end(
             at_before_slash = False
         slash_in_userinfo = (
             at_before_slash
+            or (last_at is not None and last_at[1] == s_start)
             or (check_lo == s_start and cur == dbl_end)
+            or _starts_with_redacted(seg, check_lo, s_start, has_pct)
             or _has_non_port_colon(seg, low, check_lo, s_start, has_pct)
         )
         if not slash_in_userinfo:
@@ -1498,7 +1696,7 @@ def _rewrite_uri_segment(seg: str) -> str:
     if "@" not in seg and "%" not in seg:
         return seg
     has_pct = "%" in seg
-    low = seg.lower() if has_pct else seg
+    low = seg.translate(_ASCII_LOWER_TRANS) if has_pct else seg
     if "@" not in seg and "%40" not in low and "%2540" not in low:
         return seg
     first_dbl = _DBL_SLASH_RE.search(seg) if ("/" in seg or has_pct) else None
@@ -1565,7 +1763,7 @@ def _rewrite_uri_segment(seg: str) -> str:
         return seg
     has_colon = _COLON_MARKER_RE.search(cred) is not None
     has_multi_at = _AT_MARKER_RE.search(cred) is not None
-    is_red_smug = REDACTED in cred or (_ENC_RED_PREFIX_RE.match(cred) is not None)
+    is_red_smug = REDACTED in cred or _starts_with_redacted(cred, 0, len(cred), has_pct)
     if not has_colon and not has_multi_at and not is_red_smug:
         return seg
     return seg[:cut] + REDACTED + seg[at_start:]
@@ -1602,10 +1800,14 @@ def _redact_uris_and_bare_creds(text: str) -> str:
         if dbl is not None and i + 1 < n_tok:
             after_dbl = tok[dbl.end() :]
             tok_has_at = _AT_MARKER_RE.search(tok, dbl.end()) is not None
-            starts_red = (not after_dbl) or (_ENC_RED_PREFIX_RE.match(after_dbl) is not None)
+            starts_red = (not after_dbl) or _starts_with_redacted(
+                after_dbl, 0, len(after_dbl), "%" in after_dbl
+            )
             if not tok_has_at and starts_red:
                 first_cand = matches[i + 1].group(0)
-                valid_smug = bool(after_dbl) or (_ENC_RED_PREFIX_RE.match(first_cand) is not None)
+                valid_smug = bool(after_dbl) or _starts_with_redacted(
+                    first_cand, 0, len(first_cand), "%" in first_cand
+                )
                 if valid_smug:
                     found_at_idx = -1
                     at_offset = -1
@@ -1828,7 +2030,7 @@ def _redact_kv_and_query(text: str) -> str:
             continue
         if norm in ("authorization", "proxy-authorization") and val.lower() in _AUTH_SCHEME_NAMES:
             end = _consume_redacted_smuggled_tail(text, end, stop_finder, allow_colon=True)
-        elif REDACTED in val or (val[0] == "[" and _ENC_RED_PREFIX_RE.match(val) is not None):
+        elif REDACTED in val or _is_redacted_or_dbl_slash_smug(val):
             end = _consume_redacted_smuggled_tail(text, end, stop_finder)
         out.append(REDACTED)
         pos = end
@@ -1898,9 +2100,7 @@ def _redact_cli_flags(text: str) -> str:
                 if not val or _CLI_FLAG_LIKE_RE.match(val):
                     pos = val_start
                 else:
-                    if REDACTED in val or (
-                        val[0] == "[" and _ENC_RED_PREFIX_RE.match(val) is not None
-                    ):
+                    if REDACTED in val or _is_redacted_or_dbl_slash_smug(val):
                         end = _consume_redacted_smuggled_tail(text, end, stop_finder)
                     out.append(REDACTED)
                     pos = end
@@ -1916,6 +2116,7 @@ def _redact_cli_flags(text: str) -> str:
             "--proxy-user" in low_for_u
             or ":" in text
             or "[redacted]" in low_for_u
+            or "%5b" in low_for_u
             or "curl" in low_for_u
             or "wget" in low_for_u
         )
@@ -1932,6 +2133,7 @@ def _redact_cli_flags(text: str) -> str:
             and '"' not in text
             and "'" not in text
             and "[" not in text
+            and "%" not in text
             and "\\" not in text
         ):
             if single_is_cred_cmd:
@@ -1995,11 +2197,7 @@ def _redact_cli_flags(text: str) -> str:
                 inner = text[val_start + len(oq) : end - len(cq)] if oq else text[val_start:end]
 
             has_red_inner = bool(
-                inner
-                and (
-                    REDACTED in inner
-                    or (inner[0] == "[" and _ENC_RED_PREFIX_RE.match(inner) is not None)
-                )
+                inner and (REDACTED in inner or _is_redacted_or_dbl_slash_smug(inner))
             )
             if long_name == "proxy-user":
                 should_redact = bool(inner) and (bool(oq) or not _CLI_FLAG_LIKE_RE.match(inner))
@@ -2085,6 +2283,7 @@ def sanitize_diagnostic(value: object, *, secrets: Sequence[str] = ()) -> str:
     text = _redact_pem_and_putty(text)
     text = _collapse_redacted(text)
     text = _redact_headers(text)
+    text = _redact_bare_dbl_slash_redacted(text)
     text = _redact_auth_schemes(text)
     text = _redact_uris_and_bare_creds(text)
     text = _redact_kv_and_query(text)
