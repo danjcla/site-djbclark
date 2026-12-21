@@ -1480,6 +1480,264 @@ class SanitizerAndBenchmarkTests(unittest.TestCase):
         qm._sanitize_text(_join(auth_h, red, " ", "x " * 10000))
         self.assertLess(time.perf_counter() - t0, 0.2)
 
+    def test_escaped_json_auth_bare_and_dbl_brack_smuggling(self) -> None:
+        import json
+        import time
+
+        tok = _join("SUP", "ER_SEC", "RET_999")
+        tok2 = _join("OT", "HER_SEC", "RET_777")
+        auth_k = _join("Author", "ization")
+        pauth_k = _join("Proxy-Author", "ization")
+        auth_h = _join(auth_k, ": ")
+        pauth_h = _join(pauth_k, ": ")
+        bearer = _join("Bea", "rer")
+        basic = _join("Ba", "sic")
+        token_s = _join("To", "ken")
+        digest = _join("Di", "gest")
+        hawk = _join("Ha", "wk")
+        oauth = _join("OA", "uth")
+        red = _join("[RED", "ACTED]")
+        dred = _join("[", red, "]")
+        tred = _join("[[", red, "]]")
+
+        scrub_cases = [
+            (
+                _join('{\\"', auth_k, '\\": \\"', bearer, " ", tok, '\\"}'),
+                _join('{\\"', auth_k, '\\": ', red, "}"),
+                tok,
+            ),
+            (
+                _join('{\\"', auth_k, '\\":\\"', bearer, " ", tok, '\\"}'),
+                _join('{\\"', auth_k, '\\":', red, "}"),
+                tok,
+            ),
+            (
+                _join('{\\"', auth_k, '\\": \\"', bearer, " ", tok, '\\", \\"ok\\": 1}'),
+                _join('{\\"', auth_k, '\\": ', red, ', \\"ok\\": 1}'),
+                tok,
+            ),
+            (
+                json.dumps(json.dumps({auth_k: _join(bearer, " ", tok)})),
+                json.dumps(_join('{"', auth_k, '": ', red, "}")),
+                tok,
+            ),
+            (
+                json.dumps({"log": json.dumps({auth_k: _join(bearer, " ", tok), "ok": 1})}),
+                _join('{"log": "{\\"', auth_k, '\\": ', red, ', \\"ok\\": 1}"}'),
+                tok,
+            ),
+            (
+                json.dumps({"a": json.dumps(json.dumps({auth_k: _join(bearer, " ", tok)}))}),
+                None,
+                tok,
+            ),
+            (
+                json.dumps(json.dumps({auth_k: _join(bearer, ' "', tok, '"'), "ok": 1})),
+                None,
+                tok,
+            ),
+            (
+                json.dumps(json.dumps({auth_k: _join(bearer, " ", tok, "\\"), "ok": 1})),
+                None,
+                tok,
+            ),
+            (
+                _join("{\\'", auth_k, "\\': \\'", bearer, " ", tok, "\\'}"),
+                _join("{\\'", auth_k, "\\': ", red, "}"),
+                tok,
+            ),
+            (
+                _join('{\\"', pauth_k, '\\": \\"', basic, " ", tok, '\\"}'),
+                _join('{\\"', pauth_k, '\\": ', red, "}"),
+                tok,
+            ),
+            (
+                _join('{\\\\"', auth_k, '\\\\": \\\\"', bearer, " ", tok, '\\\\"}'),
+                _join('{\\\\"', auth_k, '\\\\": ', red, "}"),
+                tok,
+            ),
+            (
+                _join('{\\"', auth_k, '\\": \\"', bearer, " ", tok, '\\", \\"', pauth_k, '\\": \\"', basic, " ", tok2, '\\"}'),
+                _join('{\\"', auth_k, '\\": ', red, ', \\"', pauth_k, '\\": ', red, "}"),
+                tok,
+            ),
+            (
+                _join('{\\"', auth_k, '\\": \\"', bearer, " ", tok),
+                _join('{\\"', auth_k, '\\": ', red),
+                tok,
+            ),
+            (
+                _join('{\\"', auth_k, '\\": \\"', red, " ", tok, '\\"}'),
+                _join('{\\"', auth_k, '\\": ', red, "}"),
+                tok,
+            ),
+            (
+                _join('{\\"', auth_k, '\\": \\"', bearer, " ", red, " ", tok, '\\"}'),
+                _join('{\\"', auth_k, '\\": ', red, "}"),
+                tok,
+            ),
+            (
+                _join('{\\"', auth_k, '\\": \\"', red, '\\" ', tok, "}"),
+                _join('{\\"', auth_k, '\\": ', red, "}"),
+                tok,
+            ),
+            (
+                _join('{\\"', auth_k, '\\": ', red, " ", tok, "}"),
+                _join('{\\"', auth_k, '\\": ', red, "}"),
+                tok,
+            ),
+            (
+                _join('{\\"', auth_k, '\\": \\"', dred, " ", tok, '\\"}'),
+                _join('{\\"', auth_k, '\\": ', red, "}"),
+                tok,
+            ),
+            (
+                _join('{\\"', auth_k, '\\": ', dred, " ", tok, "}"),
+                _join('{\\"', auth_k, '\\": ', red, "}"),
+                tok,
+            ),
+            (
+                _join('{\\"', pauth_k, '\\": \\"', dred, " ", tok, '\\"}'),
+                _join('{\\"', pauth_k, '\\": ', red, "}"),
+                tok,
+            ),
+            (
+                _join('{\\"', auth_k, '\\": \\"', red, "] ", tok, '\\"}'),
+                _join('{\\"', auth_k, '\\": ', red, "}"),
+                tok,
+            ),
+            (
+                _join('{"', auth_k, '": ', red, "] ", tok, "}"),
+                _join('{"', auth_k, '": ', red, "}"),
+                tok,
+            ),
+            (
+                _join('{"', auth_k, '": ', dred, " ", tok, "}"),
+                _join('{"', auth_k, '": ', red, "}"),
+                tok,
+            ),
+            (
+                _join('{"', auth_k, '": ', dred, "}"),
+                _join('{"', auth_k, '": ', red, "}"),
+                dred,
+            ),
+            (
+                _join('{"', auth_k, '": ', red, "]}"),
+                _join('{"', auth_k, '": ', red, "}"),
+                "]]",
+            ),
+            (_join(bearer, " ", red, " ", tok), _join(bearer, " ", red), tok),
+            (_join(basic, " ", red, " ", tok), _join(basic, " ", red), tok),
+            (_join(token_s, " ", red, " ", tok), _join(token_s, " ", red), tok),
+            (_join(digest, " ", red, " ", tok), _join(digest, " ", red), tok),
+            (_join(hawk, " ", red, " ", tok), _join(hawk, " ", red), tok),
+            (_join(oauth, " ", red, " ", tok), _join(oauth, " ", red), tok),
+            (_join(bearer, " ", red, tok), _join(bearer, " ", red), tok),
+            (_join(bearer, ' "', red, '" ', tok), _join(bearer, " ", red), tok),
+            (_join(bearer, ' \\"', red, '\\" ', tok), _join(bearer, " ", red), tok),
+            (_join(bearer, " ", dred, " ", tok), _join(bearer, " ", red), tok),
+            (_join(bearer, " ", dred), _join(bearer, " ", red), dred),
+            (_join(bearer, " ", red, "] ", tok), _join(bearer, " ", red), tok),
+            (_join(bearer, " ", red, "]"), _join(bearer, " ", red), "]]"),
+            (_join(bearer, " ", tred, " ", tok), _join(bearer, " ", red), tok),
+            (
+                _join('{"a": "', bearer, " ", red, " ", tok, '", "ok": 1}'),
+                _join('{"a": "', bearer, " ", red, '", "ok": 1}'),
+                tok,
+            ),
+            (
+                _join('{\\"a\\": \\"', bearer, " ", red, " ", tok, '\\", \\"ok\\": 1}'),
+                _join('{\\"a\\": \\"', bearer, " ", red, '\\", \\"ok\\": 1}'),
+                tok,
+            ),
+            (
+                _join('"', bearer, " ", red, '" ', tok),
+                _join('"', bearer, " ", red),
+                tok,
+            ),
+            (
+                _join(bearer, " ", red, " ", tok, " | ok"),
+                _join(bearer, " ", red, " | ok"),
+                tok,
+            ),
+            (
+                _join(bearer, " ", red, " ", tok, " Host: example.test"),
+                _join(bearer, " ", red, " Host: example.test"),
+                tok,
+            ),
+            (
+                _join(bearer, " ", red, " ", tok, " ", bearer, " ", red, " ", tok2),
+                _join(bearer, " ", red),
+                tok,
+            ),
+            (_join(auth_h, red, "] ", tok), _join(auth_h, red), tok),
+            (_join(auth_h, red, "]] ", tok), _join(auth_h, red), tok),
+            (_join(auth_h, red, " ] ", tok), _join(auth_h, red), tok),
+            (_join(auth_h, dred, " ", tok), _join(auth_h, red), tok),
+            (_join(auth_h, tred, " ", tok), _join(auth_h, red), tok),
+            (_join(auth_h, '"', red, '"] ', tok), _join(auth_h, red), tok),
+            (_join(auth_h, red, "]"), _join(auth_h, red), "]]"),
+            (_join(auth_h, red, "]]"), _join(auth_h, red), "]]"),
+            (_join("[", auth_h, red, "] ", tok), _join("[", auth_h, red), tok),
+            (_join("[", auth_h, dred, "] ", tok), _join("[", auth_h, red), tok),
+            (_join(pauth_h, red, "] ", tok), _join(pauth_h, red), tok),
+            (_join(auth_h, red, '], "ok": 1'), _join(auth_h, red, ', "ok": 1'), "]]"),
+            (_join(auth_h, red, "] | ok"), _join(auth_h, red, " | ok"), "]]"),
+            (_join(auth_h, red, "] Host: example.test"), _join(auth_h, red, " Host: example.test"), "]]"),
+            (_join(auth_h, red, '}" ', tok), _join(auth_h, red), tok),
+            (_join(auth_h, red, '}\\" ', tok), _join(auth_h, red), tok),
+            (_join(auth_h, red, ', \\"', pauth_k, '\\": \\"', bearer, " ", tok, '\\"'), _join(auth_h, red, ', \\"', pauth_k, '\\": ', red), tok),
+            (_join("[foo] ", auth_h, red, "] ", tok), _join("[foo] ", auth_h, red), tok),
+        ]
+        for inp, exp, needle in scrub_cases:
+            out = qm._sanitize_text(inp)
+            out2 = qm._sanitize_text(out)
+            if exp is not None:
+                self.assertEqual(out, exp, inp)
+            self.assertNotIn(needle, out, inp)
+            self.assertNotIn(tok2, out, inp)
+            self.assertEqual(out, out2, inp)
+            self.assertNotIn("]]", out, inp)
+
+        preserve_cases = [
+            _join('{\\"', auth_k, '\\": ', red, "}"),
+            _join('{\\"', auth_k, '\\": ', red, ', \\"ok\\": 1}'),
+            json.dumps(_join('{"', auth_k, '": ', red, "}")),
+            _join('{"log": "{\\"', auth_k, '\\": ', red, '}", "ok": 1}'),
+            _join(auth_h, red, '}"'),
+            _join(auth_h, red, '}" "x": 1'),
+            _join(bearer, " ", red),
+            _join(bearer, " ", red, " | status=401"),
+            _join(bearer, " ", red, " Host: example.test"),
+            _join(bearer, " ", red, ', "ok": 1'),
+            _join(bearer, " ", red, ', \\"ok\\": 1'),
+            _join('{"a": "', bearer, " ", red, '", "ok": 1}'),
+            _join('{\\"a\\": \\"', bearer, " ", red, '\\", \\"ok\\": 1}'),
+            _join("headers=[", auth_h, red, "]"),
+            _join("headers=[", auth_h, red, "] | ok"),
+            _join("headers=[", auth_h, red, "] Host: a"),
+            _join("headers=[", auth_h, red, ", Host: a]"),
+            _join('[{"', auth_k, '": ', red, "}]"),
+            _join("my-token ", red, " ok"),
+            _join("X-Token ", red, " ok"),
+        ]
+        for inp in preserve_cases:
+            self.assertEqual(qm._sanitize_text(inp), inp, inp)
+
+        benches = [
+            _join('{\\"', auth_k, '\\": \\"', bearer, " ", '\\"' * 10000, '\\"}'),
+            _join(auth_h, red, "]] ") * 1800,
+            _join(bearer, " ", red, " ") * 3500,
+            _join(auth_h, red, '}" ') * 5000,
+            _join(auth_h, red, "}") + '"' * 10000 + "tok",
+            _join("[", auth_h, red, "]] ", "a" * 50000),
+            _join(auth_h, "a", "\\" * 50000),
+        ]
+        for payload in benches:
+            t0 = time.perf_counter()
+            qm._sanitize_text(payload)
+            self.assertLess(time.perf_counter() - t0, 0.1, repr(payload[:40]))
+
     def test_ansi_and_control_probes(self) -> None:
         cases = [
             ("\x1b[31mred\x1b[0m", "red"),

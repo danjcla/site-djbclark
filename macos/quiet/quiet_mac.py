@@ -712,8 +712,40 @@ def _is_header_name_char(ch: str) -> bool:
     return ch.isascii() and (ch.isalnum() or ch in ("_", "-"))
 
 
-_AUTH_DELIMS = (" ", "\t", "|", ",", ";", "\r")
 _AUTH_CLOSERS = ("}", "]", ")")
+_AUTH_BRACE_CLOSERS = ("}", ")")
+_BARE_AUTH_SCHEMES = frozenset(
+    {
+        "bea" + "rer",
+        "ba" + "sic",
+        "to" + "ken",
+        "di" + "gest",
+        "ha" + "wk",
+        "oa" + "uth",
+        "nego" + "tiate",
+        "nt" + "lm",
+        "aws4-hmac-sha256",
+    }
+)
+
+
+def _skip_escaped_quote(text: str, pos: int, limit: int) -> tuple[int, int, str]:
+    """Skip optional \\* before ' or \"; return (end_pos, bs_count, quote)."""
+    p = pos
+    while p < limit and text[p] == "\\":
+        p += 1
+    if p < limit and text[p] in ('"', "'"):
+        return p + 1, p - pos, text[p]
+    return pos, 0, ""
+
+
+def _is_closing_bs_run(run_len: int, bs_count: int) -> bool:
+    if run_len == bs_count:
+        return True
+    if bs_count > 0 and (bs_count & (bs_count + 1)) == 0:
+        step = 2 * (bs_count + 1)
+        return run_len >= bs_count and (run_len - bs_count) % step == 0
+    return False
 
 
 def _consume_quoted(text: str, pos: int, limit: int, quote: str = '"') -> int:
@@ -730,20 +762,244 @@ def _consume_quoted(text: str, pos: int, limit: int, quote: str = '"') -> int:
     return limit
 
 
-def _consume_auth_token(text: str, pos: int, limit: int) -> int:
+def _consume_esc_quoted(
+    text: str, pos: int, limit: int, bs_count: int, quote: str
+) -> int:
+    # Assumes text[pos : pos + bs_count] == "\\" * bs_count and text[pos + bs_count] == quote.
+    if bs_count == 0:
+        return _consume_quoted(text, pos, limit, quote)
+    is_pow2_m1 = (bs_count & (bs_count + 1)) == 0
+    p = pos + bs_count + 1
+    while p < limit:
+        ch = text[p]
+        if ch == "\\":
+            run_start = p
+            while p < limit and text[p] == "\\":
+                p += 1
+            if p < limit and text[p] == quote:
+                run_len = p - run_start
+                if _is_closing_bs_run(run_len, bs_count):
+                    return p + 1
+                if run_len < bs_count or (is_pow2_m1 and run_len % 2 == 0):
+                    return p
+                p += 1
+            continue
+        if ch == quote:
+            return p
+        p += 1
+    return limit
+
+
+def _starts_with_header_key_at(text: str, pos: int, limit: int) -> bool:
+    if pos >= limit:
+        return False
+    q_end, bs_count, quote = _skip_escaped_quote(text, pos, limit)
+    if quote:
+        p = q_end
+        while p < limit and _is_header_name_char(text[p]):
+            p += 1
+        if p == q_end:
+            return False
+        c_end, c_bs, c_q = _skip_escaped_quote(text, p, limit)
+        if c_q != quote or c_bs != bs_count:
+            return False
+        p = c_end
+        while p < limit and text[p] in (" ", "\t"):
+            p += 1
+        return p < limit and text[p] == ":"
+    p = pos
+    while p < limit and _is_header_name_char(text[p]):
+        p += 1
+    return p > pos and p < limit and text[p] == ":"
+
+
+def _is_boundary_after_delim(text: str, pos: int, limit: int) -> bool:
+    scan = pos
+    while scan < limit and text[scan] in (" ", "\t", ",", ";"):
+        scan += 1
+    if (
+        scan >= limit
+        or text[scan] in ("|", "\r")
+        or text[scan] in _AUTH_BRACE_CLOSERS
+    ):
+        return True
+    return _starts_with_header_key_at(text, scan, limit)
+
+
+def _is_auth_closer_at(
+    text: str, pos: int, limit: int, open_brackets: int = 0
+) -> bool:
+    if pos >= limit or text[pos] not in _AUTH_CLOSERS:
+        return False
+    ch0 = text[pos]
+    nxt = pos + 1
+    if ch0 == "]":
+        if open_brackets <= 0:
+            return False
+        if nxt < limit and text[nxt] == "]":
+            return False
+        while nxt < limit:
+            ch = text[nxt]
+            if ch in ("|", "\r") or ch in _AUTH_BRACE_CLOSERS:
+                return True
+            if ch in ('"', "'"):
+                nxt += 1
+                continue
+            if ch == "\\":
+                q_end, _bs, quote = _skip_escaped_quote(text, nxt, limit)
+                if quote:
+                    nxt = q_end
+                    continue
+                return False
+            if ch in (" ", "\t", ",", ";"):
+                return _is_boundary_after_delim(text, nxt, limit)
+            return False
+        return True
+    saw_quote = False
+    while nxt < limit:
+        ch = text[nxt]
+        if ch in _AUTH_CLOSERS:
+            return True
+        if ch in ("|", "\r"):
+            return True
+        if ch in (" ", "\t", ",", ";"):
+            if not saw_quote:
+                return True
+            return _is_boundary_after_delim(text, nxt, limit)
+        if ch in ('"', "'"):
+            saw_quote = True
+            nxt += 1
+            continue
+        if ch == "\\":
+            q_end, _bs, quote = _skip_escaped_quote(text, nxt, limit)
+            if quote:
+                saw_quote = True
+                nxt = q_end
+                continue
+        return False
+    return True
+
+
+def _match_closing_quote_at(
+    text: str,
+    pos: int,
+    limit: int,
+    bs_count: int,
+    quote: str,
+    open_brackets: int = 0,
+) -> int:
+    """Return index after closing quote if pos starts a valid boundary, else -1."""
+    if not quote or pos >= limit:
+        return -1
+    if bs_count == 0:
+        if text[pos] != quote:
+            return -1
+        after = pos + 1
+    else:
+        if text[pos] != "\\":
+            return -1
+        q_end, run_len, found_q = _skip_escaped_quote(text, pos, limit)
+        if found_q != quote or not _is_closing_bs_run(run_len, bs_count):
+            return -1
+        after = q_end
+    if (
+        after >= limit
+        or text[after] in ("|", "\r")
+        or _is_auth_closer_at(text, after, limit, open_brackets)
+    ):
+        return after
+    scan = after
+    while scan < limit and text[scan] in (" ", "\t", ",", ";"):
+        scan += 1
+    if (
+        scan >= limit
+        or text[scan] in ("|", "\r")
+        or _is_auth_closer_at(text, scan, limit, open_brackets)
+    ):
+        return after
+    if scan > after and _starts_with_header_key_at(text, scan, limit):
+        return after
+    return -1
+
+
+def _consume_auth_token(
+    text: str,
+    pos: int,
+    limit: int,
+    open_brackets: int = 0,
+    close_bs: int = 0,
+    close_quote: str = "",
+) -> int:
     start = pos
     if pos < limit and text[pos] in ('"', "'"):
+        if (
+            close_quote == text[pos]
+            and close_bs == 0
+            and _match_closing_quote_at(
+                text, pos, limit, 0, close_quote, open_brackets
+            )
+            != -1
+        ):
+            return pos
         return _consume_quoted(text, pos, limit, text[pos])
+    if pos < limit and text[pos] == "\\":
+        q_end, bs_count, quote = _skip_escaped_quote(text, pos, limit)
+        if quote:
+            if (
+                close_quote == quote
+                and _is_closing_bs_run(bs_count, close_bs)
+                and _match_closing_quote_at(
+                    text, pos, limit, close_bs, close_quote, open_brackets
+                )
+                != -1
+            ):
+                return pos
+            return _consume_esc_quoted(text, pos, limit, bs_count, quote)
     while pos < limit:
         ch = text[pos]
         if ch in (" ", "\t", "|", "\r"):
             break
+        if (
+            pos > start
+            and ch in _AUTH_BRACE_CLOSERS
+            and _is_auth_closer_at(text, pos, limit, open_brackets)
+        ):
+            break
+        if (
+            close_quote
+            and close_bs == 0
+            and ch == close_quote
+            and _match_closing_quote_at(
+                text, pos, limit, 0, close_quote, open_brackets
+            )
+            != -1
+        ):
+            break
+        if ch == "\\":
+            if close_quote and close_bs > 0:
+                q_end, run_len, found_q = _skip_escaped_quote(text, pos, limit)
+                if (
+                    found_q == close_quote
+                    and _is_closing_bs_run(run_len, close_bs)
+                    and _match_closing_quote_at(
+                        text, pos, limit, close_bs, close_quote, open_brackets
+                    )
+                    != -1
+                ):
+                    break
+                if q_end > pos:
+                    pos = q_end
+                    continue
+                p = pos
+                while p < limit and text[p] == "\\":
+                    p += 1
+                pos = p
+                continue
+            pos += 2 if pos + 1 < limit else 1
+            continue
         if ch == '"' or (ch == "'" and pos > start and text[pos - 1] == "="):
             pos = _consume_quoted(text, pos, limit, ch)
             break
-        if ch == "\\":
-            pos += 2 if pos + 1 < limit else 1
-            continue
         pos += 1
     return pos
 
@@ -757,49 +1013,89 @@ def _looks_like_header_key(token: str) -> bool:
     return stem.replace("-", "").replace("_", "").isalnum()
 
 
-def _is_auth_closer_at(text: str, pos: int, limit: int) -> bool:
-    if pos >= limit or text[pos] not in _AUTH_CLOSERS:
-        return False
-    nxt = pos + 1
-    return nxt >= limit or text[nxt] in _AUTH_DELIMS or text[nxt] in _AUTH_CLOSERS
-
-
 def _looks_like_header_key_at(text: str, start: int, end: int, limit: int) -> bool:
     token = text[start:end]
     if _looks_like_header_key(token):
         return True
-    if len(token) >= 3 and token[0] in ('"', "'") and token[-1] == token[0]:
-        inner = token[1:-1]
-        if inner and inner.isascii() and inner.replace("-", "").replace("_", "").isalnum():
-            p = end
-            while p < limit and text[p] in (" ", "\t"):
-                p += 1
-            if p < limit and text[p] == ":":
-                return True
+    q_end, bs_count, quote = _skip_escaped_quote(text, start, end)
+    if quote:
+        close_len = bs_count + 1
+        if (
+            end - q_end >= close_len + 1
+            and text[end - 1] == quote
+            and all(ch == "\\" for ch in text[end - close_len : end - 1])
+        ):
+            inner = text[q_end : end - close_len]
+            if (
+                inner
+                and inner.isascii()
+                and inner.replace("-", "").replace("_", "").isalnum()
+            ):
+                p = end
+                while p < limit and text[p] in (" ", "\t"):
+                    p += 1
+                if p < limit and text[p] == ":":
+                    return True
     return False
 
 
 def _consume_auth_tail(
-    text: str, cur: int, limit: int, trim_floor: int | None = None
+    text: str,
+    cur: int,
+    limit: int,
+    trim_floor: int | None = None,
+    open_brackets: int = 0,
+    close_bs: int = 0,
+    close_quote: str = "",
 ) -> int:
     floor = cur if trim_floor is None else trim_floor
     while cur < limit:
-        if text[cur] in ("|", "\r") or _is_auth_closer_at(text, cur, limit):
+        if text[cur] in ("|", "\r") or _is_auth_closer_at(
+            text, cur, limit, open_brackets
+        ):
             while cur > floor and text[cur - 1] in (",", ";"):
                 cur -= 1
             break
+        if (
+            close_quote
+            and _match_closing_quote_at(
+                text, cur, limit, close_bs, close_quote, open_brackets
+            )
+            != -1
+        ):
+            while cur > floor and text[cur - 1] in (",", ";"):
+                cur -= 1
+            break
+        if text[cur] == "]":
+            cur += 1
+            continue
         scan = cur
         while scan < limit and text[scan] in (" ", "\t", ",", ";"):
             scan += 1
         if (
             scan >= limit
             or text[scan] in ("|", "\r")
-            or _is_auth_closer_at(text, scan, limit)
+            or _is_auth_closer_at(text, scan, limit, open_brackets)
         ):
             while cur > floor and text[cur - 1] in (",", ";"):
                 cur -= 1
             break
-        nxt_end = _consume_auth_token(text, scan, limit)
+        if (
+            close_quote
+            and _match_closing_quote_at(
+                text, scan, limit, close_bs, close_quote, open_brackets
+            )
+            != -1
+        ):
+            while cur > floor and text[cur - 1] in (",", ";"):
+                cur -= 1
+            break
+        if text[scan] == "]":
+            cur = scan + 1
+            continue
+        nxt_end = _consume_auth_token(
+            text, scan, limit, open_brackets, close_bs, close_quote
+        )
         if nxt_end <= scan:
             break
         if scan > cur and _looks_like_header_key_at(text, scan, nxt_end, limit):
@@ -810,21 +1106,182 @@ def _consume_auth_tail(
     return cur
 
 
-def _consume_auth_value(text: str, pos: int, limit: int) -> int:
-    first_end = _consume_auth_token(text, pos, limit)
+def _consume_auth_value(
+    text: str, pos: int, limit: int, open_brackets: int = 0
+) -> int:
+    first_end = _consume_auth_token(text, pos, limit, open_brackets)
     if first_end <= pos:
         return pos
-    return _consume_auth_tail(text, first_end, limit, trim_floor=pos + 1)
+    return _consume_auth_tail(
+        text, first_end, limit, trim_floor=pos + 1, open_brackets=open_brackets
+    )
+
+
+def _advance_open_brackets(
+    text: str,
+    bracket_pos: int,
+    target: int,
+    open_brackets: int,
+    next_lb: int,
+    next_rb: int,
+) -> tuple[int, int, int, int]:
+    if bracket_pos >= target:
+        return bracket_pos, open_brackets, next_lb, next_rb
+    nl_before = text.rfind("\n", bracket_pos, target)
+    if nl_before != -1:
+        bracket_pos = nl_before + 1
+        open_brackets = 0
+        next_lb = -2
+        next_rb = -2
+    if next_lb == -2 or (next_lb != -1 and next_lb < bracket_pos):
+        next_lb = text.find("[", bracket_pos)
+    if next_rb == -2 or (next_rb != -1 and next_rb < bracket_pos):
+        next_rb = text.find("]", bracket_pos)
+    while (next_lb != -1 and next_lb < target) or (
+        next_rb != -1 and next_rb < target
+    ):
+        if next_lb != -1 and (next_rb == -1 or next_lb < next_rb):
+            open_brackets += 1
+            next_lb = text.find("[", next_lb + 1)
+        else:
+            if open_brackets > 0:
+                open_brackets -= 1
+            next_rb = text.find("]", next_rb + 1)
+    return target, open_brackets, next_lb, next_rb
+
+
+def _opening_quote_before(text: str, pos: int, floor: int) -> tuple[int, str]:
+    """Return (bs_count, quote) if text[floor:pos] ends with optional \\* + quote."""
+    if pos <= floor or text[pos - 1] not in ('"', "'"):
+        return 0, ""
+    quote = text[pos - 1]
+    p = pos - 1
+    while p > floor and text[p - 1] == "\\":
+        p -= 1
+    return (pos - 1) - p, quote
+
+
+def _scrub_bare_redacted_auth(text: str) -> str:
+    """Scrub bare auth-scheme [REDACTED]/[[REDACTED]] smuggling in O(N) time."""
+    first = text.find(_REDACTED, 0)
+    if first == -1:
+        return text
+    length = len(text)
+    red_len = len(_REDACTED)
+    out: list[str] = []
+    pos = 0
+    changed = False
+    has_lbrack = "[" in text
+    bracket_pos = 0
+    open_brackets = 0
+    next_lb = -2
+    next_rb = -2
+    cached_nl = -2
+    red_idx = first
+
+    while red_idx != -1:
+        if red_idx < pos:
+            red_idx = text.find(_REDACTED, pos)
+            continue
+        extra_lb = 0
+        scan_back = red_idx
+        while scan_back > pos and text[scan_back - 1] == "[":
+            extra_lb += 1
+            scan_back -= 1
+        rep_start = scan_back
+        quote_bs = 0
+        quote_ch = ""
+        if scan_back > pos and text[scan_back - 1] in ('"', "'"):
+            quote_bs, quote_ch = _opening_quote_before(text, scan_back, pos)
+            scan_back -= quote_bs + 1
+            rep_start = scan_back
+        ws_start = scan_back
+        while ws_start > pos and text[ws_start - 1] in (" ", "\t"):
+            ws_start -= 1
+        scheme_end = ws_start
+        scheme_start = scheme_end
+        if ws_start < scan_back:
+            while scheme_start > pos and _is_header_name_char(text[scheme_start - 1]):
+                scheme_start -= 1
+        if (
+            scheme_start < scheme_end
+            and text[scheme_start:scheme_end].lower() in _BARE_AUTH_SCHEMES
+        ):
+            if cached_nl == -2 or (cached_nl != -1 and cached_nl < red_idx):
+                cached_nl = text.find("\n", red_idx)
+            line_end = length if cached_nl == -1 else cached_nl
+            if has_lbrack:
+                bracket_pos, open_brackets, next_lb, next_rb = _advance_open_brackets(
+                    text, bracket_pos, scheme_start, open_brackets, next_lb, next_rb
+                )
+            close_bs = 0
+            close_quote = ""
+            if not quote_ch:
+                close_bs, close_quote = _opening_quote_before(text, scheme_start, pos)
+            after = red_idx + red_len
+            if quote_ch:
+                if quote_bs == 0:
+                    val_end = _consume_quoted(text, rep_start, line_end, quote_ch)
+                else:
+                    val_end = _consume_esc_quoted(
+                        text, rep_start, line_end, quote_bs, quote_ch
+                    )
+                val_end = _consume_auth_tail(
+                    text,
+                    val_end,
+                    line_end,
+                    trim_floor=val_end,
+                    open_brackets=open_brackets,
+                    close_bs=close_bs,
+                    close_quote=close_quote,
+                )
+            else:
+                tail_start = after
+                skipped_rb = 0
+                while skipped_rb < extra_lb and tail_start < line_end and text[tail_start] == "]":
+                    tail_start += 1
+                    skipped_rb += 1
+                tail_ob = open_brackets if skipped_rb == extra_lb else 0
+                val_end = _consume_auth_tail(
+                    text,
+                    tail_start,
+                    line_end,
+                    trim_floor=after,
+                    open_brackets=tail_ob,
+                    close_bs=close_bs,
+                    close_quote=close_quote,
+                )
+                if tail_start > after and val_end == tail_start:
+                    # Collapse [[REDACTED]] / [REDACTED]] even without a trailing token.
+                    val_end = tail_start
+            if rep_start < red_idx or val_end != after:
+                out.append(text[pos:rep_start])
+                out.append(_REDACTED)
+                pos = val_end
+                bracket_pos = val_end
+                changed = True
+                red_idx = text.find(_REDACTED, pos)
+                continue
+        red_idx = text.find(_REDACTED, red_idx + red_len)
+    if not changed:
+        return text
+    out.append(text[pos:])
+    return "".join(out)
 
 
 def _scrub_auth_headers(text: str) -> str:
     lower = text.lower()
     if _HDR_AUTH not in lower:
-        return text
+        return _scrub_bare_redacted_auth(text)
     length = len(text)
     out: list[str] = []
     pos = 0
     changed = False
+    has_lbrack = "[" in text
+    bracket_pos = 0
+    open_brackets = 0
+    next_lb = -2
+    next_rb = -2
     next_proxy = lower.find(_HDR_PROXY_AUTH, 0)
     next_auth = lower.find(_HDR_AUTH, 0)
     cached_nl = -2
@@ -847,8 +1304,8 @@ def _scrub_auth_headers(text: str) -> str:
         if idx > 0 and _is_header_name_char(text[idx - 1]):
             continue
         colon = idx + hdr_len
-        if colon < length and text[colon] in ('"', "'"):
-            colon += 1
+        q_end, _key_bs, _key_q = _skip_escaped_quote(text, colon, length)
+        colon = max(colon, q_end)
         while colon < length and text[colon] in (" ", "\t"):
             colon += 1
         if colon >= length or text[colon] != ":":
@@ -861,23 +1318,32 @@ def _scrub_auth_headers(text: str) -> str:
         line_end = length if cached_nl == -1 else cached_nl
         if val_start >= line_end:
             continue
+        if has_lbrack:
+            bracket_pos, open_brackets, next_lb, next_rb = _advance_open_brackets(
+                text, bracket_pos, idx, open_brackets, next_lb, next_rb
+            )
         if text.startswith(_REDACTED, val_start):
             after = val_start + len(_REDACTED)
-            val_end = _consume_auth_tail(text, after, line_end)
+            val_end = _consume_auth_tail(
+                text, after, line_end, open_brackets=open_brackets
+            )
             if val_end == after:
                 continue
         else:
-            val_end = _consume_auth_value(text, val_start, line_end)
+            val_end = _consume_auth_value(
+                text, val_start, line_end, open_brackets=open_brackets
+            )
             if val_end <= val_start:
                 continue
         out.append(text[pos:val_start])
         out.append(_REDACTED)
         pos = val_end
+        bracket_pos = val_end
         changed = True
     if not changed:
-        return text
+        return _scrub_bare_redacted_auth(text)
     out.append(text[pos:])
-    return "".join(out)
+    return _scrub_bare_redacted_auth("".join(out))
 
 
 def _scrub_matrix_params(text: str) -> str:
