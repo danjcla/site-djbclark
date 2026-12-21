@@ -300,6 +300,55 @@ def test_strict_json_parser() -> None:
     with pytest.raises(ValueError):
         bridge._parse_strict_json(b'{"a":1}', max_bytes=3)
 
+    real_loads = json.loads
+    preparse_rejects = [
+        (b"[" * 65 + b"1" + b"]" * 65, False),
+        (b'{"a":' + b"[" * 64 + b"1" + b"]" * 64 + b"}", True),
+        (b"[" * 129 + b"1" + b"]" * 129, False),
+        (b'{"x": 1e309}', True),
+        (b'{"x": -1e309}', True),
+        (b'{"x": NaN}', True),
+        (b'{"x": Infinity}', True),
+        (b'{"x": ' + b"1" * 4301 + b"}", True),
+        (b'{"s": "\\uD800"}', True),
+        (b'{"s": "\\uDC00"}', True),
+        (b'{"s": "\\uD800\\u0041"}', True),
+        (b'{"s": "\\uD800\\uD800"}', True),
+        ('{"s": "\ud800"}', True),
+        (b'{"a": 1} trailing', True),
+        (b'{"a": 1,}', True),
+        (b"[" + b"1," * 200000 + b"1]", False),
+    ]
+    for payload, req_obj in preparse_rejects:
+        calls = 0
+
+        def _spy(*args: Any, **kwargs: Any) -> Any:
+            nonlocal calls
+            calls += 1
+            return real_loads(*args, **kwargs)
+
+        with mock.patch.object(bridge.json, "loads", _spy), pytest.raises(ValueError):
+            bridge._parse_strict_json(payload, require_object=req_obj)
+        assert calls == 0, f"pre-parse gate did not block {payload[:40]!r}"
+
+    for dup_payload in (b'{"a": 1, "a": 2}', b'{"a": 1, "\\u0061": 2}', b'{"x": [{"a": 1, "a": 2}]}'):
+        calls = 0
+
+        def _spy_dup(*args: Any, **kwargs: Any) -> Any:
+            nonlocal calls
+            calls += 1
+            return real_loads(*args, **kwargs)
+
+        with mock.patch.object(bridge.json, "loads", _spy_dup), pytest.raises(ValueError):
+            bridge._parse_strict_json(dup_payload, require_object=True)
+        assert calls == 1
+
+    valid_pair = bridge._parse_strict_json(b'{"emoji": "\\uD83D\\uDE00", "lit": "\\\\uD800", "n": -0.5e-4}')
+    assert valid_pair["emoji"] == "\U0001f600"
+    assert valid_pair["lit"] == "\\uD800"
+    assert bridge._parse_strict_json(b'{"x": ' + b"1" * 4300 + b"}")["x"] == int("1" * 4300)
+    assert isinstance(bridge._parse_strict_json(b"[" * 64 + b"1" + b"]" * 64, require_object=False), list)
+
 
 def test_credential_schema_and_url_validation() -> None:
     tok = _join("xai-", "cred", "0123", "4567", "89ab", "cdef")
@@ -651,6 +700,63 @@ def test_sanitizer_secret_probes_and_idempotency() -> None:
         ("smuggle_11", f"https://[REDACTED]:{secret}@example.com/v1", (secret,)),
         ("smuggle_12", f"token=[REDACTED]{secret}", (secret,)),
         ("smuggle_13", f"token=[REDACTED]//{secret}", (secret,)),
+        ("q_pct5f_1", _join("https://app.example/cb?access%5ftoken=", secret, "&ok=1"), (secret,)),
+        ("q_pct5f_2", _join("https://app.example/cb?access%5Ftoken=", secret, "&ok=1"), (secret,)),
+        ("q_pct5f_nested", _join("https://app.example/cb?next=https%3A%2F%2Fx.example%2F%3Faccess%5Ftoken%3D", secret, "%26ok%3D1"), (secret,)),
+        ("q_pct255f_1", _join("https://app.example/cb?access%255ftoken=", secret, "&ok=1"), (secret,)),
+        ("q_pct255f_2", _join("https://app.example/cb?access%255Ftoken=", secret, "&ok=1"), (secret,)),
+        ("q_pct255f_nested", _join("https://app.example/cb?next=https%253A%252F%252Fx.example%252F%253Faccess%255Ftoken%253D", secret, "%2526ok%253D1"), (secret,)),
+        ("q_pct2d", _join("https://app.example/cb?api%2Dkey=", secret, "&ok=1"), (secret,)),
+        ("q_pct252d", _join("https://app.example/cb?api%252Dkey=", secret, "&ok=1"), (secret,)),
+        ("matrix_jsess_path", _join("https://app.example/api;jsessionid=", secret, "/items"), (secret,)),
+        ("matrix_jsess_query", _join("https://app.example/api;JSESSIONID=", secret, "?ok=1"), (secret,)),
+        ("matrix_jsess_semi", _join("https://app.example/api;jsessionid=", secret, ";v=1"), (secret,)),
+        ("matrix_jsess_enc", _join("https%3A%2F%2Fapp.example%2Fapi%3Bjsessionid%3D", secret, "%2Fitems"), (secret,)),
+        ("matrix_jsess_enc2", _join("https%253A%252F%252Fapp.example%252Fapi%253Bjsessionid%253D", secret, "%252Fitems"), (secret,)),
+        ("matrix_phpsess", _join("https://app.example/api;phpsessid=", secret, "/items"), (secret,)),
+        ("bare_pct23_id_1", _join("cb%23id_token=", secret), (secret,)),
+        ("bare_pct23_id_2", _join("cb%23id_token%3D", secret, "%26ok%3D1"), (secret,)),
+        ("bare_pct23_id_3", _join("%23id_token=", secret), (secret,)),
+        ("bare_pct2523_id_1", _join("cb%2523id_token=", secret), (secret,)),
+        ("bare_pct2523_id_2", _join("cb%2523id_token%253D", secret, "%2526ok%253D1"), (secret,)),
+        ("bare_pct2523_id_3", _join("%2523id_token=", secret), (secret,)),
+        ("bare_q_acc_pct_1", _join("access%5Ftoken=", secret), (secret,)),
+        ("bare_q_acc_pct_2", _join("access%5Ftoken%3D", secret), (secret,)),
+        ("bare_q_acc_pct_3", _join("access%255Ftoken%253D", secret), (secret,)),
+        ("bare_q_acc_pct_4", _join("foo%23access_token%3D", secret), (secret,)),
+        ("bare_q_acc_pct_5", _join("foo%2523access%255Ftoken%253D", secret), (secret,)),
+        ("bare_q_acc_pct_6", _join("foo%20access_token=", secret), (secret,)),
+        ("bare_q_acc_pct_7", _join("foo%0aaccess_token=", secret), (secret,)),
+        ("eq_dbl_slash_next_1", _join("https://app.example/cb?next=//", secret), (secret,)),
+        ("eq_dbl_slash_next_2", _join("next=//", secret, "&ok=1"), (secret,)),
+        ("eq_dbl_slash_next_3", _join("https://app.example/cb?next=//u:", secret, "@evil.example/cb"), (secret,)),
+        ("eq_dbl_slash_next_4", _join("https://app.example/cb?next=//", secret, "@evil.example/cb"), (secret,)),
+        ("eq_dbl_slash_next_5", _join("https://app.example/cb?next=%2F%2Fu%3A", secret, "%40evil.example"), (secret,)),
+        ("eq_dbl_slash_next_6", _join("https://app.example/cb?next=//", secret, "%40evil.example"), (secret,)),
+        ("eq_dbl_slash_next_7", _join("https://app.example/cb?next=%252F%252F", secret, "%2540evil.example"), (secret,)),
+        ("eq_dbl_slash_next_8", _join("https://app.example/cb?next=//u:", secret, "@/path"), (secret,)),
+        ("eq_dbl_slash_next_9", _join("next=%2F%2F", secret, "%26ok%3D1"), (secret,)),
+        ("red_smug_auth_quote_1", _join("Authorization", ": ", '"[REDACTED]" ', secret), (secret,)),
+        ("red_smug_auth_quote_2", _join("Authorization", ": ", "'[REDACTED]' ", secret), (secret,)),
+        ("red_smug_auth_quote_3", _join("Authorization", ": ", '"Bearer [REDACTED]" ', secret), (secret,)),
+        ("red_smug_auth_quote_4", _join('{"Authorization": ', '"[REDACTED]" ', secret, "}"), (secret,)),
+        ("red_smug_auth_quote_5", _join('{"Authorization": ', '"[REDACTED]" ', secret, ', "ok": 1}'), (secret,)),
+        ("red_smug_auth_quote_6", _join('{\\"Authorization\\": ', '\\"Bearer [REDACTED]\\" ', secret, ', \\"ok\\": 1}'), (secret,)),
+        ("red_smug_auth_quote_7", _join("Authorization", ": ", '"" ', secret), (secret,)),
+        ("red_smug_auth_quote_8", _join("Authorization", ": ", '"[REDACTED]",', secret), (secret,)),
+        ("red_smug_auth_quote_9", _join("Authorization", ": ", '"[REDACTED]]" ', secret), (secret,)),
+        ("red_smug_auth_quote_10", _join("Bearer ", '"[REDACTED]" ', secret), (secret,)),
+        ("red_smug_auth_quote_11", _join("Bearer ", '"[REDACTED]" "', secret, '"'), (secret,)),
+        ("red_smug_dbl_slash_1", _join("https://", "[REDACTED]:[REDACTED]//", secret, "@app.example/v1"), (secret,)),
+        ("red_smug_dbl_slash_2", _join("https://", "[REDACTED]://[REDACTED]//", secret, "@app.example/v1"), (secret,)),
+        ("red_smug_dbl_slash_3", _join("https://", "[REDACTED]//", secret, "@app.example/v1"), (secret,)),
+        ("red_smug_dbl_slash_4", _join("https://", "[REDACTED]@", secret, "@app.example/v1"), (secret,)),
+        ("red_smug_dbl_slash_5", _join("http://", "u:[REDACTED]//", secret, "@app.example/"), (secret,)),
+        ("red_smug_dbl_slash_6", _join("[REDACTED]:[REDACTED]//", secret, "@app.example/"), (secret,)),
+        ("red_smug_dbl_slash_7", _join("https%3A%2F%2F", "[REDACTED]%3A[REDACTED]%2F%2F", secret, "%40app.example"), (secret,)),
+        ("red_smug_dbl_slash_8", _join("https%3A%2F%2F", "[REDACTED]%2F%2F", secret, "%40app.example"), (secret,)),
+        ("red_smug_dbl_slash_9", _join("https://app.example/cb?next=[REDACTED]//", secret), (secret,)),
+        ("red_smug_dbl_slash_10", _join("https://", "[REDACTED]:[REDACTED]//[REDACTED]//", secret, "@app.example/v1"), (secret,)),
     ]
     assert len(probes) >= 46
     for name, raw, forbidden in probes:
@@ -660,6 +766,11 @@ def test_sanitizer_secret_probes_and_idempotency() -> None:
         assert "]]" not in out, f"{name}: doubled closing bracket in {out!r}"
         assert "[[REDACTED]]" not in out, f"{name}: doubled marker in {out!r}"
         assert bridge.sanitize_diagnostic(out) == out, f"{name}: not idempotent: {out!r} -> {bridge.sanitize_diagnostic(out)!r}"
+
+    assert bridge.sanitize_diagnostic(_join("https://app.example/api;jsessionid=", secret, "/items")) == "https://app.example/api;jsessionid=[REDACTED]/items"
+    assert bridge.sanitize_diagnostic(_join("https://app.example/api;jsessionid=", secret, "?ok=1")) == "https://app.example/api;jsessionid=[REDACTED]?ok=1"
+    assert bridge.sanitize_diagnostic(_join("Authorization", ": ", '"[REDACTED]" ', secret)) == "Authorization: [REDACTED]"
+    assert bridge.sanitize_diagnostic(_join("https://", "[REDACTED]:[REDACTED]//", secret, "@app.example/v1")) == "https://[REDACTED]@app.example/v1"
 
 
 def test_sanitizer_ansi_controls_bidi_and_line_seps() -> None:
@@ -716,10 +827,15 @@ def test_sanitizer_benign_preservation() -> None:
         "http://127.0.0.1:14011/v1/models?limit=10&page=2",
         "https://example.com/@alice/post",
         "https://example.com:8443/@alice/post",
+        "https://[::1]:8080/@alice/post",
+        "https%3A%2F%2Fexample.com%3A8443%2F%40alice",
         "contact support@example.com for details",
         "git@github.com:org/repo.git",
         "max_tokens=4096 prompt_tokens=100 completion_tokens=20 status_code=502",
+        "max%5ftokens=4096",
         '{"error": {"message": "bad request", "code": 400}}',
+        "https://example.com/cb?next=/dashboard&ok=1",
+        "https://example.com/cb?next=https://x.example/home&ok=1",
         "mailto:ops@example.com",
         "npm:@scope/pkg",
     ]
@@ -750,6 +866,16 @@ def test_sanitizer_adversarial_linear_time() -> None:
         "Bearer " + "[REDACTED] " * 5000 + "secret",
         "a" * 65000 + _join("sk-", "proj-", "0123", "4567", "89ab"),
         "\u200b\u202e\ud800\u2028\u2029\x85" * 10000,
+        "token=" * 5000,
+        "https://" + "[REDACTED]:" * 5000 + "@h",
+        "token=a" + "%26" * 5000 + "a" * 30000,
+        "//" * 25000 + "@h",
+        _join("Authorization", ": ", '"a" ') * 2500,
+        _join('{"Authorization": ', '"a"} ') * 2000,
+        "next=//" * 7000,
+        "access%5ftoken=" * 3000,
+        "https://" + "[REDACTED]/" * 4500 + "@h",
+        "https%3A%2F%2F" + "[REDACTED]%2F" * 3500 + "%40h",
     ]
     assert len(adv_inputs) >= 18
     for idx, sample in enumerate(adv_inputs):
