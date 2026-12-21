@@ -1162,6 +1162,148 @@ class SanitizerAndBenchmarkTests(unittest.TestCase):
         ):
             self.assertEqual(qm._sanitize_text(keep), keep, keep)
 
+    def test_bare_eq_double_slash_regressions(self) -> None:
+        tok = _join("SUP", "ER_SEC", "RET_999")
+        tok2 = _join("OT", "HER_SEC", "RET_777")
+        ds = _join("=", "/", "/")
+        tok_k = _join("to", "ken")
+        api_k = _join("api_", "key")
+        api_dash_k = _join("api-", "key")
+        sec_k = _join("sec", "ret")
+        acc_k = _join("access_", "token")
+        cli_k = _join("client_", "secret")
+        red = _join("[RED", "ACTED]")
+        scrub_cases = [
+            (_join(tok_k, ds, tok), _join(tok_k, "=", red), tok),
+            (_join(api_k, ds, tok), _join(api_k, "=", red), tok),
+            (_join(api_dash_k, ds, tok), _join(api_dash_k, "=", red), tok),
+            (_join(sec_k, ds, tok), _join(sec_k, "=", red), tok),
+            (_join(acc_k, ds, tok), _join(acc_k, "=", red), tok),
+            (_join(cli_k, ds, tok), _join(cli_k, "=", red), tok),
+            (_join(tok_k.upper(), ds, tok), _join(tok_k.upper(), "=", red), tok),
+            (_join(tok_k, ds, tok, "/sub/path"), _join(tok_k, "=", red), tok),
+            (_join(tok_k, ds, tok, ":extra"), _join(tok_k, "=", red), tok),
+            (_join(tok_k, ds, tok, "=="), _join(tok_k, "=", red), tok),
+            (
+                _join(tok_k, ds, tok, ",", api_k, ds, tok2),
+                _join(tok_k, "=", red, ",", api_k, "=", red),
+                tok,
+            ),
+            (
+                _join(tok_k, ds, tok, ";v=1"),
+                _join(tok_k, "=", red, ";v=1"),
+                tok,
+            ),
+            (
+                _join(tok_k, ds, tok, "&page=2"),
+                _join(tok_k, "=", red, "&page=2"),
+                tok,
+            ),
+            (
+                _join(tok_k, ds, tok, "?page=2"),
+                _join(tok_k, "=", red, "?page=2"),
+                tok,
+            ),
+            (
+                _join(tok_k, ds, tok, "#frag"),
+                _join(tok_k, "=", red, "#frag"),
+                tok,
+            ),
+            (
+                _join(tok_k, ds, tok, " next", ds, "example.com/ok"),
+                _join(tok_k, "=", red, " next", ds, "example.com/ok"),
+                tok,
+            ),
+            (
+                _join("next", ds, "example.com/ok,", tok_k, ds, tok),
+                _join("next", ds, "example.com/ok,", tok_k, "=", red),
+                tok,
+            ),
+            (
+                _join("https://example.test/p/", tok_k, ds, tok),
+                _join("https://example.test/p/", tok_k, "=", red),
+                tok,
+            ),
+            (
+                _join("https://example.test/p;", tok_k, ds, tok, "/next"),
+                _join("https://example.test/p;", tok_k, "=", red),
+                tok,
+            ),
+            (
+                _join("https://example.test/p?next=", tok_k, "%3D//", tok),
+                _join("https://example.test/p?next=", tok_k, "=", red),
+                tok,
+            ),
+            (
+                _join('{"msg": "', tok_k, ds, tok, '"}'),
+                _join('{"msg": "', tok_k, "=", red, '"}'),
+                tok,
+            ),
+            (
+                _join("https://u:p@a.test/x,", tok_k, ds, tok),
+                _join("https://", red, "@a.test/x,", tok_k, "=", red),
+                tok,
+            ),
+            (
+                _join(tok_k, ds, tok, "%2Fmore"),
+                _join(tok_k, "=", red),
+                tok,
+            ),
+            (
+                _join(tok_k, ds, red),
+                _join(tok_k, "=", red),
+                ds,
+            ),
+            (
+                _join(tok_k, ds, red, "]]"),
+                _join(tok_k, "=", red),
+                ds,
+            ),
+            (
+                _join("prefix/", tok_k, ds, tok),
+                _join("prefix/", tok_k, "=", red),
+                tok,
+            ),
+            (
+                _join("err=", tok_k, ds, tok),
+                _join("err=", tok_k, "=", red),
+                tok,
+            ),
+            (
+                _join("a=b%3B", tok_k, ds, tok),
+                _join("a=b;", tok_k, "=", red),
+                tok,
+            ),
+            (
+                _join("usr://@a.test/", tok_k, ds, tok),
+                _join(red, "@a.test/", tok_k, "=", red),
+                tok,
+            ),
+        ]
+        for inp, exp, needle in scrub_cases:
+            out = qm._sanitize_text(inp)
+            out2 = qm._sanitize_text(out)
+            self.assertEqual(out, exp, inp)
+            self.assertNotIn(needle, out, inp)
+            self.assertNotIn(tok2, out, inp)
+            self.assertEqual(out, out2, inp)
+            self.assertNotIn("]]", out, inp)
+
+        bracketed = qm._sanitize_text(_join(tok_k, ds, tok, "]"))
+        self.assertEqual(bracketed, _join(tok_k, "=", red, "]"))
+        self.assertEqual(qm._sanitize_text(bracketed), bracketed)
+
+        for keep in (
+            _join("next", ds, "example.com/ok"),
+            "exit=0",
+            _join("exit=0 next", ds, "example.com/ok"),
+            _join("redirect", ds, "example.com/ok"),
+            _join("url=https://example.com/ok"),
+            _join("//example.com/ok"),
+            _join("x", ds, "example.com/ok"),
+        ):
+            self.assertEqual(qm._sanitize_text(keep), keep, keep)
+
     def test_json_quoted_auth_and_redacted_smuggling_regressions(self) -> None:
         tok = _join("SUP", "ER_SEC", "RET_999")
         tok2 = _join("OT", "HER_SEC", "RET_777")

@@ -1121,6 +1121,7 @@ def _scrub_qf(qf: str, depth: int) -> str:
                         or "?" in dec
                         or "#" in dec
                         or "&" in dec
+                        or "=//" in dec
                     ):
                         scrubbed = _scrub_urls_and_secrets(
                             _strip_ansi_and_controls(dec, keep_newlines=True),
@@ -1209,6 +1210,65 @@ def _find_last_trigger_at(ap: str, auth_start: int) -> int:
     return last_at
 
 
+def _scrub_bare_eq_double_slash(text: str) -> str:
+    """Scrub sensitive bare key=//... values in O(len(text))."""
+    idx = text.find("=//")
+    if idx == -1:
+        return text
+    length = len(text)
+    out: list[str] = []
+    pos = 0
+    changed = False
+    search_from = 0
+    next_c = -2
+    next_s = -2
+    next_a = -2
+    while idx != -1:
+        key_start = idx
+        while key_start > search_from and _is_header_name_char(text[key_start - 1]):
+            key_start -= 1
+        key = text[key_start:idx]
+        if _is_sensitive_key(key, allow_pct=False):
+            val_start = idx + 1
+            if next_c != -1 and (next_c == -2 or next_c < val_start):
+                next_c = text.find(",", val_start)
+            if next_s != -1 and (next_s == -2 or next_s < val_start):
+                next_s = text.find(";", val_start)
+            if next_a != -1 and (next_a == -2 or next_a < val_start):
+                next_a = text.find("&", val_start)
+            seg_end = length
+            if next_c != -1 and next_c < seg_end:
+                seg_end = next_c
+            if next_s != -1 and next_s < seg_end:
+                seg_end = next_s
+            if next_a != -1 and next_a < seg_end:
+                seg_end = next_a
+            val_end = seg_end
+            trailing_bracket = ""
+            raw_val = text[val_start:val_end]
+            if (
+                val_end > val_start
+                and raw_val[-1] == "]"
+                and "[" not in raw_val[:-1]
+            ):
+                trailing_bracket = "]"
+                val_end -= 1
+            out.append(text[pos:val_start])
+            out.append(_REDACTED)
+            if trailing_bracket:
+                out.append(trailing_bracket)
+            pos = seg_end
+            changed = True
+            search_from = seg_end
+        else:
+            search_from = idx + 3
+        idx = text.find("=//", search_from)
+    if not changed:
+        return text
+    out.append(text[pos:])
+    return "".join(out)
+
+
 def _scrub_subspan(
     sub: str,
     has_scheme: bool,
@@ -1224,7 +1284,8 @@ def _scrub_subspan(
     has_h = "#" in sub
     has_pct = "%" in sub
     has_amp = "&" in sub
-    if not (has_at or has_semi or has_q or has_h or has_pct or has_amp):
+    has_eq_ds = "=//" in sub
+    if not (has_at or has_semi or has_q or has_h or has_pct or has_amp or has_eq_ds):
         return sub
     auth_start = colon_pos + 3 if has_scheme else 0
     # Handle bare non-standard <scheme>://@host (e.g. usr://@example.test).
@@ -1242,9 +1303,19 @@ def _scrub_subspan(
         else:
             qf_pos = q_pos
         if qf_pos == -1:
-            ap_tail = _scrub_matrix_params(rest) if has_semi else rest
+            ap_tail = _scrub_bare_eq_double_slash(rest) if has_eq_ds else rest
+            ap_tail = (
+                _scrub_matrix_params(ap_tail)
+                if has_semi and ";" in ap_tail
+                else ap_tail
+            )
             return _REDACTED + ap_tail
-        ap_tail = _scrub_matrix_params(rest[:qf_pos]) if has_semi else rest[:qf_pos]
+        ap_tail = rest[:qf_pos]
+        if has_eq_ds and "=//" in ap_tail:
+            ap_tail = _scrub_bare_eq_double_slash(ap_tail)
+        ap_tail = (
+            _scrub_matrix_params(ap_tail) if has_semi and ";" in ap_tail else ap_tail
+        )
         qf_tail = _scrub_qf(rest[qf_pos:], depth)
         return _REDACTED + ap_tail + qf_tail
 
@@ -1267,13 +1338,22 @@ def _scrub_subspan(
     if last_at != -1:
         userinfo = ap[auth_start:last_at]
         tail = ap[last_at:]
-        tail_out = _scrub_matrix_params(tail) if has_semi and ";" in tail else tail
+        tail_out = (
+            _scrub_bare_eq_double_slash(tail) if has_eq_ds and "=//" in tail else tail
+        )
+        tail_out = (
+            _scrub_matrix_params(tail_out)
+            if has_semi and ";" in tail_out
+            else tail_out
+        )
         if userinfo == _REDACTED:
             ap_out = prefix + userinfo + tail_out
         else:
             ap_out = prefix + _REDACTED + tail_out
     else:
         ap_rest = ap[auth_start:]
+        if has_eq_ds and "=//" in ap_rest:
+            ap_rest = _scrub_bare_eq_double_slash(ap_rest)
         if has_pct and "%" in ap_rest and depth < _MAX_SCRUB_DEPTH:
             dec = _unquote_bounded(ap_rest)
             if dec != ap_rest and _has_scrub_trigger(dec):
@@ -1388,7 +1468,8 @@ def _scrub_url_chunk(chunk: str, depth: int) -> str:
     has_h = "#" in chunk
     has_pct = "%" in chunk
     has_amp = "&" in chunk
-    if not (has_at or has_semi or has_q or has_h or has_pct or has_amp):
+    has_eq_ds = "=//" in chunk
+    if not (has_at or has_semi or has_q or has_h or has_pct or has_amp or has_eq_ds):
         return chunk
     has_rmarker = has_at and (_REDACTED + "@") in chunk and ("," in chunk or has_semi)
     handler = _scrub_redacted_splits if has_rmarker else _scrub_subspan
@@ -1454,6 +1535,7 @@ def _scrub_urls_and_secrets(text: str, depth: int = 0) -> str:
         and "#" not in text
         and "%" not in text
         and "&" not in text
+        and "=//" not in text
     ):
         return text
     if not any(ch in text for ch in _CHUNK_STOP_CHARS):
