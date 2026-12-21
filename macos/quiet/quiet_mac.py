@@ -32,6 +32,7 @@ import stat
 import subprocess
 import sys
 import time
+import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 from xml.parsers import expat
@@ -181,25 +182,6 @@ _PEM_BEGIN = "-----" + "BEGIN "
 _PEM_END = "-----" + "END "
 _HDR_AUTH = "author" + "ization"
 _HDR_PROXY_AUTH = "proxy-" + "authorization"
-_AUTH_SCHEMES = frozenset(
-    {
-        "bea" + "rer",
-        "ba" + "sic",
-        "dig" + "est",
-        "ha" + "wk",
-        "aws4-hmac-" + "sha256",
-        "to" + "ken",
-        "oa" + "uth",
-        "nt" + "lm",
-        "negoti" + "ate",
-        "dp" + "op",
-        "mac",
-        "hoba",
-        "vapid",
-        "scram-sha-1",
-        "scram-sha-256",
-    }
-)
 _STANDARD_URL_SCHEMES = frozenset(
     {"http", "https", "ftp", "ftps", "ssh", "git", "ws", "wss"}
 )
@@ -343,17 +325,14 @@ _FALSE_FLAGS = frozenset({"0", "false", "False", "FALSE", "no", "No", "NO"})
 _ALLOWED_PLIST_PRIMS = (str, int, float, bool, bytes)
 
 
+_FORBIDDEN_UNICODE_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp"})
+
+
 def _has_control_chars(text: str, *, allow_newline: bool = False) -> bool:
     for ch in text:
-        code = ord(ch)
-        if allow_newline and code == 0x0A:
+        if allow_newline and ch == "\n":
             continue
-        if (
-            code < 0x20
-            or code == 0x7F
-            or 0x80 <= code <= 0x9F
-            or code in (0x200B, 0x2028, 0x2029)
-        ):
+        if unicodedata.category(ch) in _FORBIDDEN_UNICODE_CATEGORIES:
             return True
     return False
 
@@ -733,29 +712,34 @@ def _is_header_name_char(ch: str) -> bool:
     return ch.isascii() and (ch.isalnum() or ch in ("_", "-"))
 
 
-def _consume_quoted(text: str, pos: int, limit: int) -> int:
-    # Assumes text[pos] == '"'.
+_AUTH_DELIMS = (" ", "\t", "|", ",", ";", "\r")
+_AUTH_CLOSERS = ("}", "]", ")")
+
+
+def _consume_quoted(text: str, pos: int, limit: int, quote: str = '"') -> int:
+    # Assumes text[pos] == quote.
     pos += 1
     while pos < limit:
         ch = text[pos]
         if ch == "\\":
             pos += 2 if pos + 1 < limit else 1
             continue
-        if ch == '"':
+        if ch == quote:
             return pos + 1
         pos += 1
     return limit
 
 
 def _consume_auth_token(text: str, pos: int, limit: int) -> int:
-    if pos < limit and text[pos] == '"':
-        return _consume_quoted(text, pos, limit)
+    start = pos
+    if pos < limit and text[pos] in ('"', "'"):
+        return _consume_quoted(text, pos, limit, text[pos])
     while pos < limit:
         ch = text[pos]
         if ch in (" ", "\t", "|", "\r"):
             break
-        if ch == '"':
-            pos = _consume_quoted(text, pos, limit)
+        if ch == '"' or (ch == "'" and pos > start and text[pos - 1] == "="):
+            pos = _consume_quoted(text, pos, limit, ch)
             break
         if ch == "\\":
             pos += 2 if pos + 1 < limit else 1
@@ -773,65 +757,64 @@ def _looks_like_header_key(token: str) -> bool:
     return stem.replace("-", "").replace("_", "").isalnum()
 
 
+def _is_auth_closer_at(text: str, pos: int, limit: int) -> bool:
+    if pos >= limit or text[pos] not in _AUTH_CLOSERS:
+        return False
+    nxt = pos + 1
+    return nxt >= limit or text[nxt] in _AUTH_DELIMS or text[nxt] in _AUTH_CLOSERS
+
+
+def _looks_like_header_key_at(text: str, start: int, end: int, limit: int) -> bool:
+    token = text[start:end]
+    if _looks_like_header_key(token):
+        return True
+    if len(token) >= 3 and token[0] in ('"', "'") and token[-1] == token[0]:
+        inner = token[1:-1]
+        if inner and inner.isascii() and inner.replace("-", "").replace("_", "").isalnum():
+            p = end
+            while p < limit and text[p] in (" ", "\t"):
+                p += 1
+            if p < limit and text[p] == ":":
+                return True
+    return False
+
+
+def _consume_auth_tail(
+    text: str, cur: int, limit: int, trim_floor: int | None = None
+) -> int:
+    floor = cur if trim_floor is None else trim_floor
+    while cur < limit:
+        if text[cur] in ("|", "\r") or _is_auth_closer_at(text, cur, limit):
+            while cur > floor and text[cur - 1] in (",", ";"):
+                cur -= 1
+            break
+        scan = cur
+        while scan < limit and text[scan] in (" ", "\t", ",", ";"):
+            scan += 1
+        if (
+            scan >= limit
+            or text[scan] in ("|", "\r")
+            or _is_auth_closer_at(text, scan, limit)
+        ):
+            while cur > floor and text[cur - 1] in (",", ";"):
+                cur -= 1
+            break
+        nxt_end = _consume_auth_token(text, scan, limit)
+        if nxt_end <= scan:
+            break
+        if scan > cur and _looks_like_header_key_at(text, scan, nxt_end, limit):
+            while cur > floor and text[cur - 1] in (",", ";"):
+                cur -= 1
+            break
+        cur = nxt_end
+    return cur
+
+
 def _consume_auth_value(text: str, pos: int, limit: int) -> int:
     first_end = _consume_auth_token(text, pos, limit)
     if first_end <= pos:
         return pos
-    first_tok = text[pos:first_end]
-    cur = first_end
-    first_low = first_tok.rstrip(",").lower()
-    in_kv_mode = first_tok.endswith(",") or ("=" in first_tok and not first_tok.startswith('"'))
-    if not in_kv_mode:
-        scan = cur
-        while scan < limit and text[scan] in (" ", "\t"):
-            scan += 1
-        if scan < limit and text[scan] != "|":
-            nxt_end = _consume_auth_token(text, scan, limit)
-            nxt_tok = text[scan:nxt_end]
-            if nxt_end > scan and not _looks_like_header_key(nxt_tok):
-                if "=" in nxt_tok and not nxt_tok.startswith('"'):
-                    in_kv_mode = True
-                    cur = nxt_end
-                    if nxt_tok.endswith(","):
-                        in_kv_mode = True
-                elif (
-                    first_low in _AUTH_SCHEMES
-                    or (
-                        not first_tok.startswith('"')
-                        and first_tok.isascii()
-                        and all(c.isalnum() or c in "-_.+" for c in first_tok)
-                    )
-                ):
-                    cur = nxt_end
-                    if nxt_tok.endswith(","):
-                        in_kv_mode = True
-                    else:
-                        peek = cur
-                        while peek < limit and text[peek] in (" ", "\t"):
-                            peek += 1
-                        if peek < limit and text[peek] == ",":
-                            cur = peek + 1
-                            in_kv_mode = True
-    if in_kv_mode:
-        while cur < limit:
-            prev_had_comma = cur > pos and text[cur - 1] in (",", ";")
-            scan = cur
-            while scan < limit and text[scan] in (" ", "\t", ",", ";"):
-                if text[scan] in (",", ";"):
-                    prev_had_comma = True
-                scan += 1
-            if scan >= limit or text[scan] == "|":
-                break
-            nxt_end = _consume_auth_token(text, scan, limit)
-            if nxt_end <= scan:
-                break
-            nxt_tok = text[scan:nxt_end]
-            if _looks_like_header_key(nxt_tok):
-                break
-            if not prev_had_comma and "=" not in nxt_tok and not nxt_tok.endswith(","):
-                break
-            cur = nxt_end
-    return cur
+    return _consume_auth_tail(text, first_end, limit, trim_floor=pos + 1)
 
 
 def _scrub_auth_headers(text: str) -> str:
@@ -864,6 +847,10 @@ def _scrub_auth_headers(text: str) -> str:
         if idx > 0 and _is_header_name_char(text[idx - 1]):
             continue
         colon = idx + hdr_len
+        if colon < length and text[colon] in ('"', "'"):
+            colon += 1
+        while colon < length and text[colon] in (" ", "\t"):
+            colon += 1
         if colon >= length or text[colon] != ":":
             continue
         val_start = colon + 1
@@ -876,11 +863,13 @@ def _scrub_auth_headers(text: str) -> str:
             continue
         if text.startswith(_REDACTED, val_start):
             after = val_start + len(_REDACTED)
-            if after == line_end or text[after] in (" ", "\t", "|", ",", ";"):
+            val_end = _consume_auth_tail(text, after, line_end)
+            if val_end == after:
                 continue
-        val_end = _consume_auth_value(text, val_start, line_end)
-        if val_end <= val_start:
-            continue
+        else:
+            val_end = _consume_auth_value(text, val_start, line_end)
+            if val_end <= val_start:
+                continue
         out.append(text[pos:val_start])
         out.append(_REDACTED)
         pos = val_end

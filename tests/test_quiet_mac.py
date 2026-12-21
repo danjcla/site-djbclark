@@ -974,9 +974,15 @@ class EnvAndValidationTests(unittest.TestCase):
             "/a/../b",
             "/a\nb",
             "/a\x00b",
+            "/a\x85b",
             "/a\u200bb",
             "/a\u2028b",
             "/a\u2029b",
+            "/a\u202eb",
+            "/a\ufeffb",
+            "/a\u2066b",
+            "/a\ud800b",
+            "/a\udfffb",
         ):
             with mock.patch.object(qm.os, "environ", {"QUIET_MAC_HOME": bad}), \
                     self.assertRaises(ValueError, msg=repr(bad)):
@@ -990,6 +996,11 @@ class EnvAndValidationTests(unittest.TestCase):
             with mock.patch.object(qm.os, "environ", {"QUIET_MAC_PYTHON": bad}), \
                     self.assertRaises(ValueError, msg=repr(bad)):
                 qm.agent_python()
+
+        self.assertFalse(qm._has_control_chars("a\nb", allow_newline=True))
+        for ch in ("\x00", "\x85", "\u200b", "\u202e", "\ufeff", "\ud800", "\udfff", "\u2028", "\u2029"):
+            self.assertTrue(qm._has_control_chars(ch), repr(ch))
+            self.assertTrue(qm._has_control_chars(ch, allow_newline=True), repr(ch))
 
         for bad_flag in (_StrSub("1"), "", "maybe", "1\n"):
             with mock.patch.object(qm.os, "environ", {"QUIET_MAC_NO_NOTIFY": bad_flag}), \
@@ -1150,6 +1161,182 @@ class SanitizerAndBenchmarkTests(unittest.TestCase):
             "page%3D2",
         ):
             self.assertEqual(qm._sanitize_text(keep), keep, keep)
+
+    def test_json_quoted_auth_and_redacted_smuggling_regressions(self) -> None:
+        tok = _join("SUP", "ER_SEC", "RET_999")
+        tok2 = _join("OT", "HER_SEC", "RET_777")
+        auth_k = _join("Author", "ization")
+        pauth_k = _join("Proxy-Author", "ization")
+        auth_h = _join(auth_k, ": ")
+        pauth_h = _join(pauth_k, ": ")
+        bearer = _join("Bea", "rer")
+        basic = _join("Ba", "sic")
+        red = _join("[RED", "ACTED]")
+        scrub_cases = [
+            (
+                _join('{"', auth_k, '": "', bearer, ' \\"', tok, '\\"", "ok": 1}'),
+                _join('{"', auth_k, '": ', red, ', "ok": 1}'),
+                tok,
+            ),
+            (
+                _join('{"', auth_k, '": "', bearer, ' \\\\\\"', tok, '\\\\\\"", "ok": 1}'),
+                _join('{"', auth_k, '": ', red, ', "ok": 1}'),
+                tok,
+            ),
+            (
+                _join('{"', auth_k, '": "', bearer, " ", tok, '\\\\", "ok": 1}'),
+                _join('{"', auth_k, '": ', red, ', "ok": 1}'),
+                tok,
+            ),
+            (
+                _join('{"', auth_k, '" : "', bearer, ' \\"', tok, '\\""}'),
+                _join('{"', auth_k, '" : ', red, "}"),
+                tok,
+            ),
+            (
+                _join("{'", auth_k, "': '", bearer, " \\'", tok, "\\'', 'ok': 1}"),
+                _join("{'", auth_k, "': ", red, ", 'ok': 1}"),
+                tok,
+            ),
+            (
+                _join('{"', pauth_k, '": "', basic, ' \\"', tok, '\\"", "ok": 1}'),
+                _join('{"', pauth_k, '": ', red, ', "ok": 1}'),
+                tok,
+            ),
+            (
+                _join('{"', auth_k, '": "', bearer, ' \\"', tok, '\\"", "', pauth_k, '": "', basic, " ", tok2, '"}'),
+                _join('{"', auth_k, '": ', red, ', "', pauth_k, '": ', red, "}"),
+                tok,
+            ),
+            (
+                _join(auth_h, bearer, " \\'", tok, "\\'"),
+                _join(auth_h, red),
+                tok,
+            ),
+            (
+                _join(auth_h, "to", "ken='a\\'b ", tok, "'"),
+                _join(auth_h, red),
+                tok,
+            ),
+            (
+                _join(auth_h, bearer, " ", red, " ", tok),
+                _join(auth_h, red),
+                tok,
+            ),
+            (
+                _join(auth_h, red, " ", tok),
+                _join(auth_h, red),
+                tok,
+            ),
+            (
+                _join(auth_h, red, " ", bearer, " ", tok),
+                _join(auth_h, red),
+                tok,
+            ),
+            (
+                _join(auth_h, red, " ", tok, " ", tok2, " | ok"),
+                _join(auth_h, red, " | ok"),
+                tok,
+            ),
+            (
+                _join(auth_h, bearer, " ", red, " ", tok, " Host: example.test"),
+                _join(auth_h, red, " Host: example.test"),
+                tok,
+            ),
+            (
+                _join(auth_h, red, ", resp", 'onse="', tok, '"'),
+                _join(auth_h, red),
+                tok,
+            ),
+            (
+                _join(auth_h, red, "; sid=", tok),
+                _join(auth_h, red),
+                tok,
+            ),
+            (
+                _join(auth_h, red, tok),
+                _join(auth_h, red),
+                tok,
+            ),
+            (
+                _join(auth_h, red, "}", tok),
+                _join(auth_h, red),
+                tok,
+            ),
+            (
+                _join(auth_h, red, " ", red, " ", tok),
+                _join(auth_h, red),
+                tok,
+            ),
+            (
+                _join(auth_h, bearer, " ", red, " ", tok, ', "ok": 1'),
+                _join(auth_h, red, ', "ok": 1'),
+                tok,
+            ),
+            (
+                _join(pauth_h, bearer, " ", red, " ", tok),
+                _join(pauth_h, red),
+                tok,
+            ),
+            (
+                _join(pauth_h, red, " ", tok),
+                _join(pauth_h, red),
+                tok,
+            ),
+            (
+                _join(auth_h, red, ', "', pauth_k, '": "', basic, " ", tok, '"'),
+                _join(auth_h, red, ', "', pauth_k, '": ', red),
+                tok,
+            ),
+            (
+                _join(auth_h, bearer, " ", red),
+                _join(auth_h, red),
+                bearer,
+            ),
+            (
+                _join(auth_h, bearer, " ", tok, " status=401"),
+                _join(auth_h, red),
+                tok,
+            ),
+            (
+                _join(auth_h, bearer, ", ", '"ok": 1'),
+                _join(auth_h, red, ', "ok": 1'),
+                bearer,
+            ),
+            (
+                _join(auth_h, bearer, " don't | ok"),
+                _join(auth_h, red, " | ok"),
+                "don't",
+            ),
+        ]
+        for inp, exp, needle in scrub_cases:
+            out = qm._sanitize_text(inp)
+            out2 = qm._sanitize_text(out)
+            self.assertEqual(out, exp, inp)
+            self.assertNotIn(needle, out, inp)
+            self.assertNotIn(tok2, out, inp)
+            self.assertEqual(out, out2, inp)
+            self.assertNotIn("]]", out, inp)
+
+        preserve_cases = [
+            _join(auth_h, red),
+            _join(auth_h, red, "   "),
+            _join(auth_h, red, " | status=401"),
+            _join(auth_h, red, " Host: example.test"),
+            _join('{"', auth_k, '": ', red, ', "ok": 1}'),
+            _join('{"', auth_k, '": ', red, "}"),
+            _join(auth_h, red, ", X-Other: 1"),
+            _join(auth_h, red, ","),
+        ]
+        for inp in preserve_cases:
+            self.assertEqual(qm._sanitize_text(inp), inp, inp)
+
+        import time
+
+        t0 = time.perf_counter()
+        qm._sanitize_text(_join('{"', auth_k, '": "', bearer, " ", '\\"' * 10000, '", "ok": 1}'))
+        qm._sanitize_text(_join(auth_h, red, " ", "x " * 10000))
+        self.assertLess(time.perf_counter() - t0, 0.2)
 
     def test_ansi_and_control_probes(self) -> None:
         cases = [
