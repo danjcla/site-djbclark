@@ -329,14 +329,12 @@ _CURL_USER_RE = re.compile(
 _X_ACCESS_TOKEN_RE = re.compile(r"(?i)\b(x-access-token:)([^\s@,;\"']+)")
 _NETRC_PW_RE = re.compile(r"(?i)\b(login\s+\S+\s+password\s+)(\S+)")
 
-_PEM_BEGIN_RE = re.compile(
-    r"-----BEGIN [A-Z0-9 -]*(?:PRIVATE KEY|SECRET KEY|ENCRYPTED PRIVATE KEY|"
-    r"SSH2 ENCRYPTED PRIVATE KEY|PGP PRIVATE KEY BLOCK)[A-Z0-9 -]*-----"
-)
-_PEM_END_RE = re.compile(
-    r"-----END [A-Z0-9 -]*(?:PRIVATE KEY|SECRET KEY|ENCRYPTED PRIVATE KEY|"
-    r"SSH2 ENCRYPTED PRIVATE KEY|PGP PRIVATE KEY BLOCK)[A-Z0-9 -]*-----"
-)
+_PEM_BEGIN_PREFIX = "-----BEGIN "
+_PEM_END_PREFIX = "-----END "
+_PEM_CLOSE_MARKER = "-----"
+_PEM_LABEL_CHARS_RE = re.compile(r"[A-Z0-9 -]*")
+# "PRIVATE KEY" also matches ENCRYPTED / SSH2 ENCRYPTED / PGP PRIVATE KEY BLOCK.
+_PEM_KEYWORDS = ("PRIVATE KEY", "SECRET KEY")
 _PUTTY_KEY_RE = re.compile(r"PuTTY-User-Key-File-[23]:[^\r\n]*")
 
 _API_KEY_RULES: tuple[tuple[tuple[str, ...], re.Pattern[str]], ...] = (
@@ -1030,23 +1028,41 @@ def _redact_kv_piece(piece: str) -> str:
     return piece
 
 
+def _find_pem_marker(text: str, prefix: str, pos: int) -> tuple[int, int] | None:
+    prefix_len = len(prefix)
+    close_len = len(_PEM_CLOSE_MARKER)
+    search_pos = pos
+    while True:
+        idx = text.find(prefix, search_pos)
+        if idx == -1:
+            return None
+        label_start = idx + prefix_len
+        close = text.find(_PEM_CLOSE_MARKER, label_start)
+        if close == -1:
+            return None
+        label = text[label_start:close]
+        if any(kw in label for kw in _PEM_KEYWORDS) and _PEM_LABEL_CHARS_RE.fullmatch(label):
+            return (idx, close + close_len)
+        search_pos = close
+
+
 def _redact_pem_blocks(text: str) -> str:
-    if "-----BEGIN " not in text:
+    if _PEM_BEGIN_PREFIX not in text:
         return text
     out: list[str] = []
     pos = 0
     n = len(text)
     while pos < n:
-        bm = _PEM_BEGIN_RE.search(text, pos)
+        bm = _find_pem_marker(text, _PEM_BEGIN_PREFIX, pos)
         if bm is None:
             out.append(text[pos:])
             break
-        out.append(text[pos : bm.start()])
-        em = _PEM_END_RE.search(text, bm.end())
+        out.append(text[pos : bm[0]])
+        em = _find_pem_marker(text, _PEM_END_PREFIX, bm[1])
         out.append("[REDACTED]")
         if em is None:
             break
-        pos = em.end()
+        pos = em[1]
     return "".join(out)
 
 

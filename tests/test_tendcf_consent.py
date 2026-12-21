@@ -1229,6 +1229,10 @@ def test_sanitize_diagnostic_secrets_ansi_preserve_and_perf():
         (_join("Authorization: AWS4-HMAC-SHA256 [REDACTED]extra, ", "Signa", "ture=", sig_hex), sig_hex),
         (_join("-----BEGIN ", "RSA ", "PRI", "VATE ", "KEY-----\n", key_body, "\n-----END ", "RSA ", "PRI", "VATE ", "KEY-----"), key_body),
         (_join("-----BEGIN ", "OPENSSH ", "PRI", "VATE ", "KEY-----\n", key_body), key_body),
+        (_join("-----", "BE", "GIN ", "CUSTOM-2026 ", "PRI", "VATE ", "KEY-----\n", key_body, "\n-----", "E", "ND ", "CUSTOM-2026 ", "PRI", "VATE ", "KEY-----"), key_body),
+        (_join("-----", "BE", "GIN ", "X-TEST-", "SEC", "RET ", "KEY-----\n", key_body, "\n-----", "E", "ND ", "CERTI", "FICATE-----\n", key_body, "2\n-----", "E", "ND ", "X-TEST-", "SEC", "RET ", "KEY-----"), key_body),
+        (_join("-----", "BE", "GIN ", "FOO------", "BE", "GIN ", "PRI", "VATE ", "KEY-----\n", key_body), key_body),
+        (_join(_join("-----", "BE", "GIN ") * 100, "PRI", "VATE ", "KEY-----\n", key_body, "\n-----", "E", "ND ", "PRI", "VATE ", "KEY-----"), key_body),
         (_join("pass", "word=", pw), pw),
         (_join("pass", "word=[REDACTED]", pw), pw),
         (_join("curl ", "-u ", "alice", ":", pw, " https://example.com"), pw),
@@ -1354,9 +1358,17 @@ def test_sanitize_diagnostic_secrets_ansi_preserve_and_perf():
         "https://[::1]:8443/@scope/pkg",
         _join('{"', "Authori", 'zation": "', "Bea", 'rer [REDACTED]", "ok": true}'),
         _join("Authori", "zation: ", "Bea", "rer [REDACTED] Host: example.com"),
+        _join("-----", "BE", "GIN ", "CERTI", "FICATE----- MIIB -----", "E", "ND ", "CERTI", "FICATE-----"),
     ]
     for inp in preserve_cases:
         assert s(inp) == inp
+
+    hyph_pem = _join(
+        "-----", "BE", "GIN ", "CUSTOM-2026 ", "PRI", "VATE ", "KEY-----\n",
+        key_body,
+        "\n-----", "E", "ND ", "CUSTOM-2026 ", "PRI", "VATE ", "KEY-----\nafter",
+    )
+    assert s(hyph_pem) == "[REDACTED] after"
 
     adv_cases = [
         "https://" + "a" * 60000,
@@ -1390,4 +1402,21 @@ def test_sanitize_diagnostic_secrets_ansi_preserve_and_perf():
         out = s(inp)
         dt = time.perf_counter() - t0
         assert dt < 0.1, f"len={len(inp)} took {dt:.4f}s"
+        assert s(out) == out
+
+    pem_adv_cases = [
+        _join("-----", "BE", "GIN ") * 4500,
+        _join("-----", "BE", "GIN ") + _join("PRI", "VATE ", "KEY ") * 4500,
+        _join("-----", "BE", "GIN ", "PRI", "VATE ", "KEY-----")
+        + _join("-----", "E", "ND ") * 4500,
+        _join("-----", "BE", "GIN ", "PRI", "VATE ", "KEY-----\n", key_body, "\n")
+        + _join("-----", "E", "ND ") * 4500
+        + _join("PRI", "VATE ", "KEY-----"),
+    ]
+    for inp in pem_adv_cases:
+        t0 = time.perf_counter()
+        out = s(inp)
+        dt = time.perf_counter() - t0
+        assert dt < 0.05, f"pem len={len(inp)} took {dt:.4f}s"
+        assert key_body not in out
         assert s(out) == out
