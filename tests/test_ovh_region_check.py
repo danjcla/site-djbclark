@@ -888,13 +888,122 @@ def test_sanitizer_cli_flags_and_token_prefixes() -> None:
         assert tok not in out
 
 
+def test_sanitizer_wave2_smuggling_and_nocolon_headers() -> None:
+    sec = _join("s3cr", "3tZ9", "xQ7m", "K2p")
+    sec2 = _join("aN0t", "h3rS", "3cr3", "t99")
+    tok_eq = _join("tok", "en=")
+    red = _join("[RED", "ACTED]")
+    dbl_red = _join("[[RED", "ACTED]]")
+    pct_red = _join("%5BRED", "ACTED%5D")
+    https_p = _join("ht", "tps://")
+    enc_https = _join("ht", "tps%3A%2F%2F")
+
+    # Double-slash KV/auth/CLI smuggling must redact on pass 1 and stay idempotent.
+    dbl_slash_cases = [
+        (_join(tok_eq, "// ", red, " ", sec), _join(tok_eq, red)),
+        (_join(tok_eq, "//", red, " ", sec), _join(tok_eq, red)),
+        (_join(tok_eq, "\\/\\/ ", red, " ", sec), _join(tok_eq, red)),
+        (_join(tok_eq, "\\/\\/", red, " ", sec), _join(tok_eq, red)),
+        (_join(tok_eq, "%2f%2f ", red, " ", sec), _join(tok_eq, red)),
+        (_join(tok_eq, "%2f%2f", red, " ", sec), _join(tok_eq, red)),
+        (_join(tok_eq, "%252f%252f ", red, " ", sec), _join(tok_eq, red)),
+        (_join(tok_eq, pct_red, " ", sec), _join(tok_eq, red)),
+        (_join(tok_eq, "%2f%2f ", pct_red, " ", sec), _join(tok_eq, red)),
+        (
+            _join(tok_eq, "// ", red, " ", sec, " ", https_p, "example.com"),
+            _join(tok_eq, red, " ", https_p, "example.com"),
+        ),
+        (
+            _join(https_p, "example.com?", tok_eq, "// ", red, " ", sec, "&next=ok"),
+            _join(https_p, "example.com?", tok_eq, red, "&next=ok"),
+        ),
+        (_join("Bea", "rer // ", red, " ", sec), _join("Bea", "rer ", red)),
+        (_join("Bea", "rer //", red, " ", sec), _join("Bea", "rer ", red)),
+        (_join("tool --tok", "en // ", red, " ", sec), _join("tool --tok", "en ", red)),
+        (_join("tool --tok", "en=//", red, " ", sec), _join("tool --tok", "en=", red)),
+        (
+            _join("cu", "rl -", "u // ", red, " ", sec, " ", https_p, "example.com"),
+            _join("cu", "rl -", "u ", red, " ", https_p, "example.com"),
+        ),
+    ]
+    for raw, expected in dbl_slash_cases:
+        out = _assert_sanitized_idempotent(raw, must_redact=(sec,))
+        assert out == expected
+
+    # URI redacted-slash and raw double-@ bare-cred smuggling.
+    uri_smug_cases = [
+        (_join(https_p, red, "/", sec, "@example.com/a"), _join(https_p, red, "@example.com/a")),
+        (_join(https_p, red, "%2f", sec, "@example.com/a"), _join(https_p, red, "@example.com/a")),
+        (_join(https_p, red, "%252f", sec, "@example.com/a"), _join(https_p, red, "@example.com/a")),
+        (_join(https_p, red, "\\/", sec, "@example.com/a"), _join(https_p, red, "@example.com/a")),
+        (
+            _join(enc_https, pct_red, "%2F", sec, "%40example.com/a"),
+            _join(enc_https, red, "%40example.com/a"),
+        ),
+        (_join("alice", "@/", sec, "@example.com"), _join(red, "@example.com")),
+        (_join("alice", "%40%2f", sec, "%40example.com"), _join(red, "%40example.com")),
+        (_join("\u0130alice", "@/", sec, "@example.com"), _join(red, "@example.com")),
+    ]
+    for raw, expected in uri_smug_cases:
+        out = _assert_sanitized_idempotent(raw, must_redact=(sec,))
+        assert out == expected
+
+    # No-colon API-key and OVH header variants, plus spaced operator preservation.
+    nocolon_cases = [
+        (_join("Api-", "Key ", sec), _join("Api-", "Key ", red)),
+        (_join("Api", "Key ", sec), _join("Api", "Key ", red)),
+        (_join("api_", "key ", sec), _join("api_", "key ", red)),
+        (_join("X-API-", "Key ", sec), _join("X-API-", "Key ", red)),
+        (_join("X_API_", "Key ", sec), _join("X_API_", "Key ", red)),
+        (_join("X-", "Ovh-", "Application ", sec), _join("X-", "Ovh-", "Application ", red)),
+        (_join("X-", "Ovh-", "Consumer ", sec), _join("X-", "Ovh-", "Consumer ", red)),
+        (_join("X-", "Ovh-", "Signature ", sec), _join("X-", "Ovh-", "Signature ", red)),
+        (_join("Api-", "Key ", red, " ", sec), _join("Api-", "Key ", red)),
+        (_join("Api-", "Key // ", red, " ", sec), _join("Api-", "Key ", red)),
+        (_join("X-API-", "Key ", dbl_red, " ", sec), _join("X-API-", "Key ", red)),
+        (_join("Api-", "Key : ", sec), _join("Api-", "Key : ", red)),
+        (_join("Api-", "Key = ", sec), _join("Api-", "Key = ", red)),
+        (_join("authori", "zation=Api-", "Key ", sec), _join("authori", "zation=", red)),
+        (
+            _join("Api-", "Key ", sec, " Api-", "Key ", sec2),
+            _join("Api-", "Key ", red, " Api-", "Key ", red),
+        ),
+        (
+            _join("X-API-", "Key ", sec, " Api", "Key ", sec2),
+            _join("X-API-", "Key ", red, " Api", "Key ", red),
+        ),
+    ]
+    for raw, expected in nocolon_cases:
+        out = _assert_sanitized_idempotent(raw, must_redact=(sec, sec2))
+        assert out == expected
+
+    # Benign prose and URLs must stay intact verbatim.
+    benign_extra = [
+        _join(https_p, red, "@example.com/@alice/post"),
+        _join("Api-", "Key header is missing"),
+        _join("X-API-", "Key is invalid"),
+        _join("Api", "Key not set"),
+        _join("tok", "en // comment"),
+        _join("cu", "rl -", "u ", red, " mailto:alice@example.com"),
+    ]
+    for sample in benign_extra:
+        out1 = MOD.sanitize_diagnostic(sample)
+        out2 = MOD.sanitize_diagnostic(out1)
+        assert out1 == sample
+        assert out2 == out1
+
+
 # --- Explicit O(N) < 0.06s adversarial timing benchmarks ---
 
 
 def test_sanitizer_linear_time_benchmarks() -> None:
     basic_word = _join("Bas", "ic")
+    api_key_word = _join("Api-", "Key")
+    x_api_key_word = _join("X-API-", "Key")
     enc_https = _join("https", "%3A%2F%2F")
     enc2_https = _join("https", "%253A%252F%252F")
+    tok_eq = _join("tok", "en=")
+    red = _join("[RED", "ACTED]")
 
     vectors: dict[str, str] = {
         "50k_cli_u": "python " + ("-u a " * 10_000),
@@ -904,18 +1013,23 @@ def test_sanitizer_linear_time_benchmarks() -> None:
         "50k_basic": f"{basic_word} " + ("a" * 50_000),
         "100k_basic": f"{basic_word} " + ("a" * 100_000),
         "Basic*8k": f"{basic_word} " * 8_000,
+        "ApiKey*8k": f"{api_key_word} " * 8_000,
+        "50k_x_api_key": f"{x_api_key_word} " + ("a" * 50_000),
         "50k_json_esc": _join('\\"Authori', 'zation\\": \\"') + ("\\\\" * 25_000),
-        "50k_query": "https://example.com/p?" + ("a=1&" * 12_500) + "token=secret999",
+        "50k_query": "https://example.com/p?" + ("a=1&" * 12_500) + _join(tok_eq, "sec", "ret999"),
         "enc_https_bare_at_50k": enc_https + ("a" * 50_000) + "%40host.example",
         "enc_https_bare_at_100k": enc_https + ("a" * 100_000) + "%40host.example",
-        "enc_https_bare_at_red_50k": enc_https + ("[REDACTED]" * 5_000) + "%40host.example",
+        "enc_https_bare_at_red_50k": enc_https + (red * 5_000) + "%40host.example",
         "enc2_https_bare_at_50k": enc2_https + ("a" * 50_000) + "%2540host.example",
         "https_ats_up_4k": "https://" + (_join("u", ":", "p", "@") * 4_000) + "host.example",
         "https_ats_up_8k": "https://" + (_join("u", ":", "p", "@") * 8_000) + "host.example",
         "http_ats_up_4k": "http://" + (_join("u", ":", "p", "@") * 4_000) + "host.example",
         "http_ats_up_8k": "http://" + (_join("u", ":", "p", "@") * 8_000) + "host.example",
-        "dbl_bracket_red": "token=[[REDACTED]]&" + ("[[REDACTED]] " * 2_000),
+        "dbl_bracket_red": _join(tok_eq, "[[REDACTED]]&") + ("[[REDACTED]] " * 2_000),
         "eq_dbl_open_50k": "a=" + ("//" * 25_000) + "@host.example",
+        "token_dbl_slash_50k": tok_eq + ("//" * 25_000) + _join(" s3cr", "3tZ9xQ"),
+        "red_slash_5k": "https://" + (f"{red}/" * 5_000) + "@host.example",
+        "bare_at_slash_50k": "alice@" + ("/" * 50_000) + "@example.com",
         "nested_uri_bomb": ("https://a.example/" * 2_000) + _join("https://u", ":", "p", "@b.example"),
         "pem_5950": _join("-----", "BEGIN ", "PRI", "VATE", " KEY", "-----\n") * 5_950,
     }
@@ -932,7 +1046,7 @@ def test_sanitizer_linear_time_benchmarks() -> None:
         assert out2 == out1, f"{name} not idempotent"
 
     # Explicit dbl_bracket_red idempotence & collapse verification.
-    dbl_out1 = MOD.sanitize_diagnostic("token=[[REDACTED]]")
+    dbl_out1 = MOD.sanitize_diagnostic(_join(tok_eq, "[[REDACTED]]"))
     dbl_out2 = MOD.sanitize_diagnostic(dbl_out1)
-    assert dbl_out1 == "token=[REDACTED]"
+    assert dbl_out1 == _join(tok_eq, red)
     assert dbl_out2 == dbl_out1
