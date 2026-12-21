@@ -11,6 +11,7 @@ import stat
 import subprocess
 import sys
 import time
+import urllib.parse
 
 import pytest
 
@@ -253,6 +254,9 @@ def test_invalid_paths_rejected(bad_path, capsys):
 @pytest.mark.parametrize(
     "bad_home",
     [
+        "",
+        "relative/home",
+        ".",
         "a\x00b",
         "a\x1b[31mb",
         "a\nb",
@@ -269,6 +273,25 @@ def test_invalid_home_env_rejected(tmp_path, monkeypatch, bad_home, capsys):
         monkeypatch.setenv("HOME", bad_home)
     assert rc_mod.main([str(report)]) == 1
     assert "HOME" in capsys.readouterr().err
+
+
+def test_validate_environment_strict_types_and_absent_allowed(tmp_path, monkeypatch):
+    class _StrSub(str):
+        pass
+
+    rc_mod._validate_environment({})
+    rc_mod._validate_environment({"HOME": str(tmp_path)})
+
+    for bad_val in ("", "relative/dir", ".", _StrSub(str(tmp_path)), b"/tmp", None, 42):
+        with pytest.raises(ValueError, match="HOME"):
+            rc_mod._validate_environment({"HOME": bad_val})
+
+    report = tmp_path / "r.md"
+    report.write_text(_sample_six_col_report(), encoding="utf-8")
+    monkeypatch.setattr(os, "environ", {})
+    assert rc_mod.main([str(report)]) == 0
+    monkeypatch.setattr(os, "environ", {"HOME": _StrSub(str(tmp_path))})
+    assert rc_mod.main([str(report)]) == 1
 
 
 def test_symlink_dir_and_fifo_rejected(tmp_path, capsys):
@@ -547,12 +570,23 @@ def test_sanitizer_preserves_clean_diagnostics_and_handles_bad_row_output():
     clean_msgs = [
         "Usage: python reformat_citations.py <file>",
         "Error: 2 cited ids missing from table: ['E0001', 'E0002']",
+        "https://api.example.com/v1/items?page=2&limit=50",
         "https://example.com/@alice/repo",
+        "https://example.com/doc#section-2",
+        "git@github.com:org/repo.git",
         "hello%20a=b",
         "digest this paper",
+        "cache dir hf_hub_download_cache ok",
+        "env npm_config_prefix=/usr/local ok",
+        "tool --token-file /etc/app/tok --verbose",
+        "tool --token --verbose",
+        "tool --code 404",
+        "Authorization: [REDACTED] Other: ok",
     ]
     for msg in clean_msgs:
-        assert rc_mod._sanitize_diagnostic(msg) == msg
+        out1 = rc_mod._sanitize_diagnostic(msg)
+        assert out1 == msg
+        assert rc_mod._sanitize_diagnostic(out1) == out1
 
     # Unexpected bad row diagnostic sanitizes embedded credentials.
     pw = _join("row", "Secret", "4455")
@@ -574,6 +608,121 @@ def test_sanitizer_preserves_clean_diagnostics_and_handles_bad_row_output():
     assert bad_url in out
 
 
+def test_sanitizer_closes_wave2_leaks_and_idempotency():
+    s_rs_pw = _join("rs", "Pw", "1001")
+    s_rs_u = _join("rs", "User", "1002")
+    s_bq1 = _join("bq", "Sec", "2001")
+    s_bq2 = _join("bq", "Space", "2002")
+    s_bq3 = _join("bq", "Und", "2003")
+    s_bq4 = _join("bq", "Cv", "2004")
+    s_bq5 = _join("bq", "Sk", "2005")
+    s_bq6 = _join("bq", "Url", "2006")
+    s_bq7 = _join("bq", "Frag", "2007")
+    s_xai = _join("xa", "i-", "A1b2C3d4", "E5f6G7h8")
+    s_glpat = _join("glp", "at-", "A1b2C3d4", "E5f6G7h8", "I9j0")
+    s_ya29 = _join("ya", "29.", "a0AfH6", "SMC_FAKE", "12345")
+    s_hf = _join("h", "f_", "AbCdEfGh", "IjKlMnOp", "QrSt")
+    s_npm = _join("np", "m_", "AbCdEfGh", "IjKlMnOp", "QrSt")
+    s_disc_tail = _join("AbCdEfGh", "IjKlMnOp", "QrStUvWx", "Yz1")
+    s_disc = _join("MTIzNDU2Nzg", "5MDEyMzQ1", "Njc4", ".", "AbC", "dEf", ".", s_disc_tail)
+    s_mfa = _join("mf", "a.", "AbCdEfGh", "IjKlMnOp", "QrStUvWx", "Yz")
+    s_stripe = _join("sk_", "live_", "FAKE1234", "567890", "abcdef")
+    s_stripe_t = _join("sk_", "test_", "FAKE1234", "567890", "abcdef")
+    s_rk = _join("rk_", "live_", "FAKE1234", "567890", "abcdef")
+    s_whsec = _join("wh", "sec_", "FAKE1234", "567890", "abcdef")
+    s_smug_b = _join("smug", "Bare", "3001")
+    s_smug_q = _join("smug", "Quote", "3002")
+    s_cli_t = _join("cli", "Tok", "4001")
+    s_cli_k = _join("cli", "Key", "4002")
+    s_fold = _join("fold", "Tok", "5001")
+    s_ml = _join("ml", "Tok", "5002")
+    s_crlf = _join("crlf", "Tok", "5003")
+
+    cases = [
+        (_join("[REDACTED]://alice:", s_rs_pw, "@api.example.com/v1"), s_rs_pw),
+        (_join("<REDACTED>://alice:", s_rs_pw, "@api.example.com/v1"), s_rs_pw),
+        (_join("REDACTED://alice:", s_rs_pw, "@api.example.com/v1"), s_rs_pw),
+        (_join("https://[REDACTED]:", s_rs_pw, "@api.example.com/v1"), s_rs_pw),
+        (_join("[REDACTED]://", s_rs_u, "@api.example.com/v1"), s_rs_u),
+        (_join("<REDACTED>://", s_rs_u, "@api.example.com/v1"), s_rs_u),
+        (_join("%3Fapi_", "key%3D", s_bq1), s_bq1),
+        (_join("%3Fapi_", "key%3Da%20", s_bq2, "%26page%3D2"), s_bq2),
+        (_join("to", "ken%3Da%20", s_bq2), s_bq2),
+        (_join("a=1&_to", "ken%3D", s_bq3), s_bq3),
+        (_join("%3Fcode_", "verifier%3D", s_bq4), s_bq4),
+        (_join("%3Fsession_", "key%3D", s_bq5), s_bq5),
+        (_join("https%3A%2F%2Fapi.example.com%2Fv1%3Fapi_", "key%3Da%20", s_bq6, "%26page%3D2"), s_bq6),
+        (_join("https://api.example.com/v1/items?page=2&to", "ken=", s_bq1), s_bq1),
+        (_join("https://api.example.com/v1/items?page=2#access_", "token=", s_bq7), s_bq7),
+        (s_xai, "E5f6G7h8"),
+        (s_glpat, "E5f6G7h8"),
+        (s_ya29, "SMC_FAKE"),
+        (s_hf, "IjKlMnOp"),
+        (s_npm, "IjKlMnOp"),
+        (s_disc, s_disc_tail),
+        (s_mfa, "QrStUvWx"),
+        (s_stripe, "567890"),
+        (s_stripe_t, "567890"),
+        (s_rk, "567890"),
+        (s_whsec, "567890"),
+        (_join("Authorization: Bot ", s_disc), s_disc_tail),
+        (_join("Authorization: Bearer [REDACTED] ", s_smug_b), s_smug_b),
+        (_join("Bearer [REDACTED] ", s_smug_b), s_smug_b),
+        (_join("Proxy-Authorization: [REDACTED] [REDACTED] ", s_smug_b), s_smug_b),
+        (_join("Authorization: Basic [REDACTED] ", s_smug_b), s_smug_b),
+        (_join('Authorization: "[REDACTED]" ', s_smug_q), s_smug_q),
+        (_join('Authorization: "[REDACTED]" "', s_smug_q, '"'), s_smug_q),
+        (_join('Authorization: "Bearer" "[REDACTED]" "', s_smug_q, '"'), s_smug_q),
+        (_join('Authorization: Bearer "[REDACTED]" "', s_smug_q, '"'), s_smug_q),
+        (_join('Authorization: \\"[REDACTED]\\" \\"', s_smug_q, '\\"'), s_smug_q),
+        (_join('Authorization: "Bearer [REDACTED]" "', s_smug_q, '"'), s_smug_q),
+        (_join("curl --to", "ken ", s_cli_t), s_cli_t),
+        (_join("curl --api-", "key ", s_cli_t), s_cli_t),
+        (_join("curl --auth-", "token ", s_cli_t), s_cli_t),
+        (_join("tool --to", 'ken="', s_cli_t, '"'), s_cli_t),
+        (_join("tool --to", "ken='", s_cli_t, "'"), s_cli_t),
+        (_join("curl --api-", "key=", s_cli_k), s_cli_k),
+        (_join("curl --api_", "key=", s_cli_k), s_cli_k),
+        (_join("curl --api", "key=", s_cli_k), s_cli_k),
+        (_join("curl -api-", "key=", s_cli_k), s_cli_k),
+        (urllib.parse.quote(_join("curl --api-", "key=", s_cli_k), safe=""), s_cli_k),
+        (_join("Authorization: Bearer\n  ", s_fold), s_fold),
+        (_join("Authorization: Bearer\r\n\t", s_fold), s_fold),
+        (_join("Authorization: Bearer\n", s_fold), s_fold),
+        (_join("Bearer\n  ", s_fold), s_fold),
+        (_join("Bearer\n", s_fold), s_fold),
+        (_join("Authorization:\n  Bearer ", s_ml), s_ml),
+        (_join("Authorization:\nBearer ", s_ml), s_ml),
+        (_join("Authorization:\r\n  Bearer ", s_crlf), s_crlf),
+        (_join("Authorization:\r\n\tBasic ", s_crlf), s_crlf),
+        (_join("X-Api-Key:\r\n  ", s_crlf), s_crlf),
+    ]
+    for raw, secret in cases:
+        out1 = rc_mod._sanitize_diagnostic(raw)
+        out2 = rc_mod._sanitize_diagnostic(out1)
+        assert secret not in out1, f"leaked {secret!r} from {raw!r} -> {out1!r}"
+        assert out1 == out2, f"not idempotent for {raw!r}: {out1!r} != {out2!r}"
+
+    # Also verify idempotency on repeated bare header lines and allow_newlines=True.
+    repeated = "Authorization:\nAuthorization: \nAuthorization:"
+    rep1 = rc_mod._sanitize_diagnostic(repeated)
+    assert rc_mod._sanitize_diagnostic(rep1) == rep1
+    for folded in (
+        _join("Authorization:\n  Bearer ", s_ml),
+        _join("Authorization:\r\n  Bearer ", s_crlf),
+        _join("Authorization: Bearer\n  ", s_fold),
+        _join("Bearer\n  ", s_fold),
+    ):
+        nl1 = rc_mod._sanitize_diagnostic(folded, allow_newlines=True)
+        nl2 = rc_mod._sanitize_diagnostic(nl1, allow_newlines=True)
+        assert nl1 == nl2
+
+    # Selective query redaction keeps non-secret parameters intact.
+    mixed = _join("https://api.example.com/v1/items?page=2&to", "ken=", s_bq1, "&limit=50")
+    mixed_out = rc_mod._sanitize_diagnostic(mixed)
+    assert mixed_out == "https://api.example.com/v1/items?page=2&token=[REDACTED]&limit=50"
+
+
 @pytest.mark.parametrize(
     "case_name,payload",
     [
@@ -587,6 +736,9 @@ def test_sanitizer_preserves_clean_diagnostics_and_handles_bad_row_output():
         ("query_100k", "https://example.com/?" + ("a=1&" * 25_000)),
         ("auth_nl_50k", "Authorization: \n" * 3500),
         ("auth_nl_100k", "Authorization: \n" * 7000),
+        ("auth_sp_nl_50k", "Authorization:" + (" " * 50_000) + "\nBearer tok"),
+        ("https_bare_at_50k", "https://a@" * 5000),
+        ("enc_https_bare_at_50k", "https%3A%2F%2Fa%40" * 2800),
         ("https_ats_50k", "https://" + ("a@" * 25_000) + "example.com/p"),
         ("https_ats_100k", "https://" + ("a@" * 50_000) + "example.com/p"),
         ("https_ats_slash_50k", "https://" + ("a@" * 12_500) + "/" + ("b@" * 12_500)),
@@ -603,7 +755,11 @@ def test_sanitizer_preserves_clean_diagnostics_and_handles_bad_row_output():
         ("newlines_50k", "\n" * 50_000),
         ("semicolons_50k", ";" * 50_000),
         ("hashes_50k", "#" * 50_000),
+        ("dashes_50k", "-" * 50_000),
+        ("cli_flags_50k", "--token a " * 5000),
+        ("discord_repeat_50k", ("M" * 24 + ".") * 2000),
         ("sk_repeat_50k", "sk-" * 16_700),
+        ("stripe_live_repeat_50k", _join("sk_", "live_") * 6250),
     ],
 )
 def test_sanitizer_linear_time_under_100ms(monkeypatch, case_name, payload):

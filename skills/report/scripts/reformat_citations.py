@@ -18,7 +18,7 @@ import secrets
 import stat
 import sys
 import unicodedata
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from urllib.parse import unquote
 
 MAX_PATH_LEN = 4096
@@ -57,10 +57,16 @@ _HAS_ANSI_RE = re.compile(r"[\x1b\x80-\x9f]")
 _HOST_LABEL_RE = re.compile(r"\A[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\Z")
 _PORT_RE = re.compile(r"\A[1-9][0-9]{0,4}\Z")
 _AUTH_KV_START_RE = re.compile(
-    r"(?i)(?<![A-Za-z0-9_-])([A-Za-z][A-Za-z0-9_.-]*)(\\?['\"])?[ \t]*([:=])[ \t]*(\\?['\"])?"
+    r"(?i)(?<![A-Za-z0-9_-])([A-Za-z_][A-Za-z0-9_.-]*)(\\?['\"])?[ \t]*([:=])[ \t]*(\\?['\"])?"
+)
+_CLI_FLAG_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9_])(-{1,2})([A-Za-z][A-Za-z0-9_.-]*)(=|[ \t]+)(\\?['\"])?"
 )
 _STANDALONE_SCHEME_RE = re.compile(
     r"(?i)(?<![A-Za-z0-9_-])(bearer|basic|digest|hawk|aws4-hmac-sha256)([ \t]+)"
+)
+_POST_COLLAPSE_CHECK_RE = re.compile(
+    r"(?i)(?:[:=]|(?<![A-Za-z0-9_-])(?:bearer|basic|digest|hawk|aws4-hmac-sha256))[ \t]*\n(?=[ \t]*\S)(?![ \t]*[A-Za-z][A-Za-z0-9_-]*[ \t]*:)"
 )
 _HEADER_NAME_RE = re.compile(r"[A-Za-z][A-Za-z0-9_-]*['\"]?[ \t]*:(?:[ \t'\"]|$)")
 _AUTH_PARAM_KEY_RE = re.compile(r"[A-Za-z][A-Za-z0-9_.-]*[ \t]*=")
@@ -68,6 +74,7 @@ _BARE_FRAG_RE = re.compile(r"#([A-Za-z0-9_.%-]+)=[^\s\"'<>`{}|^]*")
 _BARE_FRAG_PROMOTED_RE = re.compile(r"#([A-Za-z0-9_.%-]+)=[\s\S]*")
 _MATRIX_PARAM_RE = re.compile(r";([A-Za-z0-9_.%-]+)=([^;/?#\s\"'<>`{}|^]*)")
 _QUERY_KV_RE = re.compile(r"([?&;])([A-Za-z0-9_.%-]+)=([^&#;\s\"'<>`{}|^]*)")
+_QUERY_KV_PROMOTED_RE = re.compile(r"([?&;])([A-Za-z0-9_.%-]+)=([^&#;]*)")
 _JWT_RE = re.compile(
     r"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*"
 )
@@ -77,8 +84,19 @@ _KNOWN_SECRET_RE = re.compile(
     r"|gh[pousr]_[A-Za-z0-9_]{20,}"
     r"|github_p[a]t_[A-Za-z0-9_]{20,}"
     r"|sk-[A-Za-z0-9_-]{20,}"
+    r"|[sr]k_(?:l[i]ve|t[e]st)_[A-Za-z0-9_]{10,}"
+    r"|whs[e]c_[A-Za-z0-9_]{10,}"
+    r"|xa[i]-[A-Za-z0-9_-]{10,}"
+    r"|glp[a]t-[A-Za-z0-9_.-]{10,}"
+    r"|ya[2]9\.[A-Za-z0-9_.-]{10,}"
+    r"|h[f]_[A-Za-z0-9]{10,}"
+    r"|np[m]_[A-Za-z0-9]{10,}"
+    r"|mf[a]\.[A-Za-z0-9_-]{20,}"
     r"|xox[abprs]-[A-Za-z0-9-]{10,}"
     r"|AIz[a][0-9A-Za-z_-]{30,})"
+)
+_DISCORD_TOKEN_RE = re.compile(
+    r"(?<![A-Za-z0-9_-])[MNO][A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{6,7}\.[A-Za-z0-9_-]{24,}"
 )
 _SLACK_WEBHOOK_RE = re.compile(
     r"(?i)(https?://hooks\.slack\.com/ser[v]ices/)[^\s\"'<>`{}|^)]+"
@@ -91,6 +109,17 @@ _KNOWN_SECRET_HINTS = (
     "gh",
     "github_" + "pat_",
     "sk-",
+    "sk_" + "live_",
+    "sk_" + "test_",
+    "rk_" + "live_",
+    "rk_" + "test_",
+    "wh" + "sec_",
+    "xa" + "i-",
+    "glp" + "at-",
+    "ya" + "29.",
+    "h" + "f_",
+    "np" + "m_",
+    "mf" + "a.",
     "xox",
     "AI" + "za",
 )
@@ -121,7 +150,16 @@ _AUTH_SCHEME_WORDS = frozenset(
         "token",
         "apikey",
         "oauth",
+        "bot",
         "aws4-hmac-sha256",
+    }
+)
+_REDACTED_ATOMS = frozenset(
+    {
+        "[redacted]",
+        "[redacted_jwt]",
+        "[[redacted]]",
+        "[[redacted_jwt]]",
     }
 )
 _CUSTOM_AUTH_HEADER_PARTS = (
@@ -138,82 +176,182 @@ _CUSTOM_AUTH_HEADER_PARTS = (
 )
 _SECRET_PARAM_NAMES = frozenset(
     {
-        "accesstoken",
+        "accesscode",
         "accesskey",
         "accesskeyid",
+        "accesstok",
+        "accesstoken",
         "apikey",
+        "apisecret",
+        "apisig",
+        "apitok",
         "appkey",
         "applicationkey",
         "applicationsecret",
         "appsecret",
         "auth",
-        "authorization",
+        "authcode",
         "authkey",
+        "authorization",
+        "authsig",
+        "authtok",
         "authtoken",
         "awsaccesskeyid",
         "awssecretaccesskey",
         "awssessiontoken",
         "bearer",
+        "bearerauth",
+        "bearertok",
+        "clientassertion",
+        "clientkey",
         "clientsecret",
         "code",
+        "codeverifier",
         "consumerkey",
+        "consumersecret",
         "cookie",
+        "cred",
         "credential",
         "credentials",
+        "csrf",
         "csrftoken",
+        "dbpass",
+        "dbpasswd",
+        "dbpwd",
+        "decryptionkey",
+        "deploykey",
+        "encryptionkey",
+        "hmac",
+        "hmacsig",
+        "idtok",
         "idtoken",
+        "invitecode",
         "jsessionid",
         "jwt",
         "key",
+        "kmskey",
+        "licensekey",
+        "masterkey",
+        "mfacode",
+        "mfatoken",
         "oauthconsumerkey",
         "oauthsignature",
         "oauthtoken",
+        "oauthtokensecret",
         "oauthverifier",
+        "otp",
         "pass",
+        "passcode",
+        "passphrase",
         "passwd",
         "password",
         "pat",
+        "pgpkey",
         "phpsessid",
+        "pin",
         "privatekey",
         "privatetoken",
         "proxyauthorization",
         "pwd",
+        "refreshtok",
         "refreshtoken",
+        "resetcode",
+        "resettoken",
+        "s3key",
         "sas",
+        "sastoken",
         "secret",
         "secretkey",
+        "secrettoken",
+        "securitytoken",
+        "servicekey",
         "sess",
         "sessid",
         "session",
         "sessionid",
+        "sessionkey",
+        "sessiontok",
+        "sessiontoken",
         "setcookie",
+        "sharedkey",
+        "sharedsecret",
         "sid",
         "sig",
         "signature",
+        "signingkey",
+        "signingsecret",
+        "sshkey",
         "tok",
         "token",
+        "tokensecret",
+        "totp",
+        "urlsig",
+        "userkey",
+        "userpass",
+        "webhooksecret",
         "xamzcredential",
         "xamzsecuritytoken",
+        "xamzsig",
         "xamzsignature",
         "xapikey",
+        "xapitoken",
+        "xauth",
+        "xauthkey",
         "xauthtoken",
+        "xcookie",
+        "xcred",
+        "xcsrf",
+        "xcsrftoken",
+        "xgoogapikey",
         "xgoogcredential",
+        "xgoogsig",
         "xgoogsignature",
+        "xkey",
+        "xsecret",
+        "xsession",
+        "xsessionid",
+        "xsig",
+        "xsrf",
         "xsrftoken",
+        "xxsrf",
+        "xxsrftoken",
     }
 )
 _SECRET_PARAM_SUFFIXES = (
     "apikey",
+    "apisecret",
+    "apitoken",
+    "authcode",
     "authkey",
+    "authsig",
     "authtoken",
+    "clientkey",
+    "clientsecret",
+    "codeverifier",
+    "csrftoken",
+    "hmacsig",
+    "idtoken",
     "jsessionid",
+    "licensekey",
+    "masterkey",
     "passwd",
     "password",
     "privatekey",
+    "privatetoken",
+    "refreshtoken",
+    "sastoken",
     "secret",
+    "secretkey",
+    "securitytoken",
     "sessionid",
+    "sessionkey",
+    "sessiontoken",
     "signature",
+    "signingkey",
+    "signingsecret",
+    "sshkey",
     "token",
+    "xsrftoken",
 )
 
 
@@ -235,10 +373,23 @@ def _has_control_or_unsafe_char(text: str) -> bool:
     return any(_is_control_or_unsafe_char(ch) for ch in text)
 
 
+_ASCII_CTRL_TRANS_NL = {
+    code: ("\n" if code == 0x0A else (" " if code in (0x0D, 0x09) else None))
+    for code in (*range(0x20), 0x7F)
+}
+_ASCII_CTRL_TRANS_SP = {
+    code: (" " if code in (0x0A, 0x0D, 0x09) else None)
+    for code in (*range(0x20), 0x7F)
+}
+
+
 def _strip_ansi_and_controls(text: str, *, allow_newlines: bool = False) -> str:
     """Single-pass O(N) ANSI escape and control-character scrubber."""
-    if text.isascii() and text.isprintable():
-        return text
+    if text.isascii():
+        if text.isprintable():
+            return text
+        if "\x1b" not in text:
+            return text.translate(_ASCII_CTRL_TRANS_NL if allow_newlines else _ASCII_CTRL_TRANS_SP)
     has_ansi = _HAS_ANSI_RE.search(text) is not None
     if not has_ansi:
         out_fast: list[str] = []
@@ -433,18 +584,20 @@ def _normalize_key(raw_key: str) -> str:
     key = raw_key.strip()
     if "%" in key:
         key = _bounded_unquote_replace(key)
+    if key.isascii() and key.islower() and key.isalnum():
+        return key
     return _KEY_SEP_RE.sub("", key.lower())
 
 
-def _is_secret_key(raw_key: str) -> bool:
-    norm = _normalize_key(raw_key)
+def _is_secret_norm(norm: str) -> bool:
     if not norm:
         return False
-    return norm in _SECRET_PARAM_NAMES or norm.endswith(_SECRET_PARAM_SUFFIXES)
+    return norm in _SECRET_PARAM_NAMES or (
+        len(norm) >= 5 and norm.endswith(_SECRET_PARAM_SUFFIXES)
+    )
 
 
-def _is_auth_header_name(raw_key: str) -> bool:
-    norm = _normalize_key(raw_key)
+def _is_auth_norm(norm: str) -> bool:
     if not norm:
         return False
     if norm in _EXACT_AUTH_HEADERS:
@@ -452,10 +605,48 @@ def _is_auth_header_name(raw_key: str) -> bool:
     return bool(norm.startswith("x") and any(part in norm for part in _CUSTOM_AUTH_HEADER_PARTS))
 
 
+def _is_secret_key(raw_key: str) -> bool:
+    return _is_secret_norm(_normalize_key(raw_key))
+
+
+def _is_auth_header_name(raw_key: str) -> bool:
+    return _is_auth_norm(_normalize_key(raw_key))
+
+
 def _skip_hws(text: str, i: int, n: int) -> int:
     while i < n and text[i] in (" ", "\t"):
         i += 1
     return i
+
+
+def _skip_hws_or_fold(text: str, i: int, n: int) -> int:
+    j = _skip_hws(text, i, n)
+    if j < n and text[j] == "\r" and j + 1 < n and text[j + 1] == "\n":
+        k = _skip_hws(text, j + 2, n)
+        if k > j + 2:
+            return k
+    elif j < n and text[j] == "\n":
+        k = _skip_hws(text, j + 1, n)
+        if k > j + 1:
+            return k
+    return j
+
+
+def _unwrap_atom_lower(raw: str) -> str:
+    tok = raw.strip()
+    while len(tok) >= 2:
+        if tok.startswith(('\\"', "\\'")) and tok.endswith(('\\"', "\\'")) and len(tok) >= 4:
+            tok = tok[2:-2].strip()
+        elif tok[0] in ('"', "'") and tok[-1] == tok[0]:
+            tok = tok[1:-1].strip()
+        else:
+            break
+    return tok.lower()
+
+
+def _is_scheme_or_redacted_atom(raw: str) -> bool:
+    low = _unwrap_atom_lower(raw)
+    return low in _AUTH_SCHEME_WORDS or low in _REDACTED_ATOMS
 
 
 def _consume_quoted(text: str, start: int, quote_ch: str, n: int) -> int:
@@ -554,22 +745,27 @@ def _consume_auth_value(
             has_close = end_q > i and text[end_q - 1] == quote_ch
         if end_q < n and text[end_q] not in " \t\r\n,;)}]>":
             end_q = _consume_unquoted_token_with_smug_quotes(text, end_q, n, " \t\r\n,;<>")
-            return end_q, ""
-        # Handle quoted scheme followed by quoted/unquoted credential:
-        # e.g. Authorization: "Bearer" "secret_tok"
+            return end_q, open_q
+        # Handle quoted scheme or [REDACTED] followed by quoted/unquoted credential:
+        # e.g. Authorization: "Bearer" "secret_tok" or "Bearer [REDACTED]" "secret_tok"
         if has_close:
-            inner = text[i : end_q - len(open_q)].strip().lower()
-            if inner in _AUTH_SCHEME_WORDS:
-                j = _skip_hws(text, end_q, n)
+            inner = text[i : end_q - len(open_q)].strip()
+            parts = inner.split() if inner else []
+            if parts and all(_is_scheme_or_redacted_atom(p) for p in parts):
+                j = _skip_hws_or_fold(text, end_q, n)
                 if (
                     j > end_q
                     and j < n
                     and text[j] not in ("\r", "\n", ",", ";", "}", "]")
                     and _HEADER_NAME_RE.match(text, j) is None
+                    and (
+                        _unwrap_atom_lower(parts[-1]) not in _REDACTED_ATOMS
+                        or _AUTH_KV_START_RE.match(text, j) is None
+                    )
                 ):
                     end_more = _consume_auth_params_tail(text, j, n)
-                    return end_more, ""
-        return end_q, open_q if has_close else ""
+                    return end_more, open_q
+        return end_q, open_q
 
     if i >= n or text[i] in ("\r", "\n"):
         return i, ""
@@ -596,6 +792,8 @@ def _consume_auth_value(
 
 def _consume_auth_params_tail(text: str, i: int, n: int) -> int:
     start = i
+    if _HEADER_NAME_RE.match(text, i) is not None:
+        return i
     pm = _AUTH_PARAM_KEY_RE.match(text, i)
     if pm is not None:
         i = _consume_value_atom(text, pm.end(), n, " \t\r\n,;<>{}")
@@ -603,21 +801,34 @@ def _consume_auth_params_tail(text: str, i: int, n: int) -> int:
         i = _consume_value_atom(text, i, n, " \t\r\n,;<>{}")
     if i == start:
         return i
-    j = _skip_hws(text, i, n)
-    if (
-        j > i
-        and j < n
-        and text[j] not in ("\r", "\n", ",", ";", "}", "]")
-        and _AUTH_KV_START_RE.match(text, j) is None
-        and _HEADER_NAME_RE.match(text, j) is None
-    ):
-        pm2 = _AUTH_PARAM_KEY_RE.match(text, j)
-        if pm2 is not None:
-            i = _consume_value_atom(text, pm2.end(), n, " \t\r\n,;<>{}")
+    prev_atom = text[start:i]
+    while _is_scheme_or_redacted_atom(prev_atom):
+        j = _skip_hws_or_fold(text, i, n)
+        if (
+            j <= i
+            or j >= n
+            or text[j] in ("\r", "\n", ",", ";", "}", "]")
+            or _HEADER_NAME_RE.match(text, j) is not None
+        ):
+            break
+        prev_is_redacted = _unwrap_atom_lower(prev_atom) in _REDACTED_ATOMS
+        if _AUTH_KV_START_RE.match(text, j) is not None:
+            if prev_is_redacted:
+                break
+            pm2 = _AUTH_PARAM_KEY_RE.match(text, j)
+            if pm2 is None or _is_auth_header_name(pm2.group(0).rstrip("= \t")):
+                break
+            next_start = j
+            next_i = _consume_value_atom(text, pm2.end(), n, " \t\r\n,;<>{}")
         else:
-            k = _consume_value_atom(text, j, n, " \t\r\n,;<>{}")
-            if k > j:
-                i = k
+            next_start = j
+            next_i = _consume_value_atom(text, j, n, " \t\r\n,;<>{}")
+        if next_i <= j:
+            break
+        i = next_i
+        prev_atom = text[next_start:next_i]
+        if _AUTH_PARAM_KEY_RE.match(text, next_start) is not None:
+            break
     while i < n:
         j = _skip_hws(text, i, n)
         if j < n and text[j] in (",", ";"):
@@ -638,7 +849,85 @@ def _consume_auth_params_tail(text: str, i: int, n: int) -> int:
     return i
 
 
-def _redact_auth_and_kv(text: str) -> str:
+def _is_cli_secret_flag(flag_name: str) -> bool:
+    norm = _normalize_key(flag_name)
+    if not norm or norm == "code":
+        return False
+    return _is_secret_norm(norm) or _is_auth_norm(norm)
+
+
+def _has_cli_secret_flag(text: str) -> bool:
+    if "-" not in text:
+        return False
+    for m in _CLI_FLAG_RE.finditer(text):
+        if m.group(3) != "=" and m.group(1) != "--":
+            continue
+        if _is_cli_secret_flag(m.group(2)):
+            return True
+    return False
+
+
+def _consume_kv_value(
+    text: str, i: int, n: int, sep: str, open_q: str, *, promoted_kv: bool
+) -> tuple[str, int]:
+    """Consume a generic secret KV or CLI-flag value and return ``(replacement, end_idx)``."""
+    stop_chars = (
+        "\r\n&;#,<>{}"
+        if (sep == "=" and promoted_kv)
+        else (" \t\r\n&;#,<>{}" if sep == "=" else " \t\r\n,;<>}")
+    )
+    if open_q:
+        quote_ch = open_q[-1]
+        if len(open_q) == 2:
+            end_q = _consume_json_esc_quoted(text, i - 2, quote_ch, n)
+        else:
+            end_q = _consume_quoted(text, i - 1, quote_ch, n)
+        if end_q < n and text[end_q] not in " \t\r\n&;,)}]>":
+            end_q = _consume_unquoted_token_with_smug_quotes(text, end_q, n, stop_chars)
+        return "[REDACTED]" + open_q, end_q
+    if i >= n or text[i] in ("\r", "\n"):
+        return "", i
+    end_i = _consume_unquoted_token_with_smug_quotes(text, i, n, stop_chars)
+    if end_i == i:
+        return "", i
+    return "[REDACTED]", end_i
+
+
+def _redact_cli_flags(text: str) -> str:
+    if "-" not in text:
+        return text
+    n = len(text)
+    out: list[str] = []
+    pos = 0
+    while pos < n:
+        m = _CLI_FLAG_RE.search(text, pos)
+        if m is None:
+            out.append(text[pos:])
+            break
+        dashes = m.group(1)
+        flag_name = m.group(2)
+        sep = m.group(3)
+        open_q = m.group(4) or ""
+        if (sep != "=" and dashes != "--") or not _is_cli_secret_flag(flag_name):
+            out.append(text[pos : m.end()])
+            pos = m.end()
+            continue
+        i = m.end()
+        if sep != "=" and not open_q and i < n and text[i : i + 2] == "--":
+            out.append(text[pos:i])
+            pos = i
+            continue
+        out.append(text[pos : m.end()])
+        repl, end_i = _consume_kv_value(text, i, n, sep, open_q, promoted_kv=False)
+        if not repl:
+            pos = i
+            continue
+        out.append(repl)
+        pos = end_i
+    return "".join(out)
+
+
+def _redact_auth_and_kv(text: str, *, promoted_kv: bool = False) -> str:
     if ":" not in text and "=" not in text:
         return text
     n = len(text)
@@ -652,60 +941,44 @@ def _redact_auth_and_kv(text: str) -> str:
         name = m.group(1)
         sep = m.group(3)
         open_q = m.group(4) or ""
-        is_auth_hdr = _is_auth_header_name(name)
-        is_secret = is_auth_hdr or _is_secret_key(name)
+        norm = _normalize_key(name)
+        is_auth_hdr = _is_auth_norm(norm)
+        is_secret = is_auth_hdr or _is_secret_norm(norm)
         if not is_secret:
             out.append(text[pos : m.end()])
             pos = m.end()
             continue
         out.append(text[pos : m.end()])
         i = m.end()
-        norm = _normalize_key(name)
         if is_auth_hdr and (
             sep == ":" or norm in ("authorization", "proxyauthorization")
         ):
+            val_start = i
+            folded_prefix = ""
+            if not open_q and i < n and text[i] in ("\r", "\n"):
+                j = _skip_hws_or_fold(text, i, n)
+                if j > i and j < n and _HEADER_NAME_RE.match(text, j) is None:
+                    folded_prefix = text[i:j]
+                    val_start = j
             end_i, close_q = _consume_auth_value(
-                text, i, n, open_q, is_cookie=norm in ("cookie", "setcookie")
+                text, val_start, n, open_q, is_cookie=norm in ("cookie", "setcookie")
             )
-            if end_i == i and not open_q:
+            if end_i == val_start and not open_q:
                 pos = i
                 continue
+            if folded_prefix:
+                out.append(folded_prefix)
             out.append("[REDACTED]")
             if close_q:
                 out.append(close_q)
             pos = end_i
             continue
 
-        if open_q:
-            quote_ch = open_q[-1]
-            if len(open_q) == 2:
-                end_q = _consume_json_esc_quoted(text, i - 2, quote_ch, n)
-                has_close = end_q >= i + 2 and text[end_q - 2 : end_q] == open_q
-            else:
-                end_q = _consume_quoted(text, i - 1, quote_ch, n)
-                has_close = end_q > i and text[end_q - 1] == quote_ch
-            if end_q < n and text[end_q] not in " \t\r\n&;,)}]>":
-                end_q = _consume_unquoted_token_with_smug_quotes(
-                    text, end_q, n, " \t\r\n&;#,<>{}"
-                )
-                out.append("[REDACTED]")
-                pos = end_q
-                continue
-            out.append("[REDACTED]")
-            if has_close:
-                out.append(open_q)
-            pos = end_q
-            continue
-
-        if i >= n or text[i] in ("\r", "\n"):
+        repl, end_i = _consume_kv_value(text, i, n, sep, open_q, promoted_kv=promoted_kv)
+        if not repl:
             pos = i
             continue
-        stop_chars = " \t\r\n&;#,<>{}" if sep == "=" else " \t\r\n,;<>}"
-        end_i = _consume_unquoted_token_with_smug_quotes(text, i, n, stop_chars)
-        if end_i == i:
-            pos = i
-            continue
-        out.append("[REDACTED]")
+        out.append(repl)
         pos = end_i
     return "".join(out)
 
@@ -730,23 +1003,46 @@ def _redact_standalone_schemes(text: str) -> str:
             break
         scheme = m.group(1).lower()
         i = m.end()
-        if i >= n or text[i] in ("\r", "\n"):
+        if i >= n:
             out.append(text[pos:i])
             pos = i
             continue
+        if text[i] in ("\r", "\n"):
+            j = _skip_hws_or_fold(text, i, n)
+            if j <= i or j >= n:
+                out.append(text[pos:i])
+                pos = i
+                continue
+            out.append(text[pos:j])
+            i = j
+        else:
+            out.append(text[pos:i])
         if scheme in ("digest", "hawk", "aws4-hmac-sha256"):
             if _AUTH_PARAM_KEY_RE.match(text, i) is None and text[i] not in ('"', "'", "\\"):
-                out.append(text[pos:i])
                 pos = i
                 continue
             end_i = _consume_auth_params_tail(text, i, n)
         else:
             end_i = _consume_value_atom(text, i, n, " \t\r\n,;<>{}")
+            prev_atom = text[i:end_i]
+            while end_i > i and _is_scheme_or_redacted_atom(prev_atom):
+                j = _skip_hws_or_fold(text, end_i, n)
+                if (
+                    j <= end_i
+                    or j >= n
+                    or text[j] in ("\r", "\n", ",", ";", "}", "]")
+                    or _HEADER_NAME_RE.match(text, j) is not None
+                    or _AUTH_KV_START_RE.match(text, j) is not None
+                ):
+                    break
+                next_end = _consume_value_atom(text, j, n, " \t\r\n,;<>{}")
+                if next_end <= j:
+                    break
+                prev_atom = text[j:next_end]
+                end_i = next_end
         if end_i <= i:
-            out.append(text[pos:i])
             pos = i
             continue
-        out.append(text[pos:i])
         out.append("[REDACTED]")
         pos = end_i
     return "".join(out)
@@ -821,7 +1117,7 @@ def _has_bare_secret_query(text: str) -> bool:
     return any(_is_secret_key(m.group(2)) for m in _QUERY_KV_RE.finditer(text, q_start))
 
 
-def _redact_bare_query_secrets(text: str) -> str:
+def _redact_bare_query_secrets(text: str, *, promoted: bool = False) -> str:
     if "?" not in text or "=" not in text:
         return text
     q_start = text.find("?")
@@ -834,7 +1130,8 @@ def _redact_bare_query_secrets(text: str) -> str:
     else:
         q_part = q_and_rest
         f_part = ""
-    q_part = _QUERY_KV_RE.sub(
+    kv_re = _QUERY_KV_PROMOTED_RE if promoted else _QUERY_KV_RE
+    q_part = kv_re.sub(
         lambda m: f"{m.group(1)}{m.group(2)}=[REDACTED]"
         if _is_secret_key(m.group(2))
         else m.group(0),
@@ -957,14 +1254,40 @@ def _split_before_qf(body: str) -> tuple[str, str]:
     return body[:split_idx], body[split_idx:]
 
 
-def _redact_single_url_body(body: str) -> str:
+def _redact_single_url_body(
+    body: str, *, promoted: bool = False, kv_scanned: bool = False
+) -> str:
     before_qf, qf = _split_before_qf(body)
     redacted_before = _redact_matrix_secrets(_analyze_url_authority(before_qf))
     if not qf:
         return redacted_before
     if qf.startswith("?"):
-        return redacted_before + "?[REDACTED]"
-    return redacted_before + "#[REDACTED]"
+        f_idx = qf.find("#")
+        if f_idx != -1:
+            q_part = qf[:f_idx]
+            f_part = qf[f_idx:]
+        else:
+            q_part = qf
+            f_part = ""
+        if (
+            kv_scanned
+            and not promoted
+            and "%" not in q_part
+            and "?-" not in q_part
+            and "&-" not in q_part
+            and ";-" not in q_part
+        ):
+            redacted_q = q_part
+        else:
+            redacted_q = _redact_bare_query_secrets(q_part, promoted=promoted)
+        if f_part and "=" in f_part:
+            frag_re = _BARE_FRAG_PROMOTED_RE if promoted else _BARE_FRAG_RE
+            f_part = frag_re.sub(r"#\1=[REDACTED]", f_part)
+        return redacted_before + redacted_q + f_part
+    if "=" in qf:
+        frag_re = _BARE_FRAG_PROMOTED_RE if promoted else _BARE_FRAG_RE
+        return redacted_before + frag_re.sub(r"#\1=[REDACTED]", qf)
+    return redacted_before + qf
 
 
 def _find_url_starts(tok: str) -> list[tuple[int, int]]:
@@ -988,11 +1311,15 @@ def _find_url_starts(tok: str) -> list[tuple[int, int]]:
             scheme_start = _find_scheme_start(tok, sep, 0)
             if scheme_start is not None:
                 hits.append((scheme_start, sep + 3))
+            else:
+                hits.append((sep, sep + 3))
             pos = sep + 3
     return hits
 
 
-def _redact_urls_in_token(tok: str) -> str:
+def _redact_urls_in_token(
+    tok: str, *, promoted: bool = False, kv_scanned: bool = False
+) -> str:
     if ":\\/\\/" in tok or "=\\/\\/" in tok:
         tok = tok.replace("\\/", "/")
     hits = _find_url_starts(tok)
@@ -1023,7 +1350,7 @@ def _redact_urls_in_token(tok: str) -> str:
                 body = tok[body_start:body_end]
         else:
             body = tok[body_start:body_end]
-        out.append(_redact_single_url_body(body))
+        out.append(_redact_single_url_body(body, promoted=promoted, kv_scanned=kv_scanned))
         if trailing_sep:
             out.append(trailing_sep)
         pos = body_end
@@ -1067,11 +1394,17 @@ def _has_standalone_scheme(text: str) -> bool:
         and "aws4-hmac-sha256" not in low
     ):
         return False
+    n = len(text)
     for m in _STANDALONE_SCHEME_RE.finditer(text):
         scheme = m.group(1).lower()
         i = m.end()
-        if i >= len(text) or text[i] in ("\r", "\n"):
+        if i >= n:
             continue
+        if text[i] in ("\r", "\n"):
+            j = _skip_hws_or_fold(text, i, n)
+            if j <= i or j >= n:
+                continue
+            i = j
         if scheme in ("digest", "hawk", "aws4-hmac-sha256"):
             if _AUTH_PARAM_KEY_RE.match(text, i) is not None or text[i] in ('"', "'", "\\"):
                 return True
@@ -1089,10 +1422,12 @@ def _needs_percent_promotion(dec: str) -> bool:
         or (dec.startswith("/") and "?" in dec and "=" in dec)
         or _has_bare_secret_query(dec)
         or _has_matrix_secret(dec)
+        or _has_cli_secret_flag(dec)
         or _has_auth_or_secret_kv(dec)
         or _has_standalone_scheme(dec)
         or ("eyJ" in dec and _JWT_RE.search(dec) is not None)
         or _KNOWN_SECRET_RE.search(dec) is not None
+        or ("." in dec and _DISCORD_TOKEN_RE.search(dec) is not None)
     )
 
 
@@ -1101,12 +1436,16 @@ def _redact_jwt_and_known_keys(text: str) -> str:
         text = _JWT_RE.sub("[REDACTED_JWT]", text)
     if any(hint in text for hint in _KNOWN_SECRET_HINTS):
         text = _KNOWN_SECRET_RE.sub("[REDACTED]", text)
+    if "." in text:
+        text = _DISCORD_TOKEN_RE.sub("[REDACTED]", text)
     if _SLACK_WEBHOOK_MARKER in text.lower():
         text = _SLACK_WEBHOOK_RE.sub(r"\1[REDACTED]", text)
     return text
 
 
-def _redact_urls_and_tokens(text: str, *, allow_newlines: bool) -> str:
+def _redact_urls_and_tokens(
+    text: str, *, allow_newlines: bool, kv_scanned: bool = False
+) -> str:
     parts = _TOKEN_SPLIT_RE.split(text)
     for idx in range(0, len(parts), 2):
         tok = parts[idx]
@@ -1121,21 +1460,38 @@ def _redact_urls_and_tokens(text: str, *, allow_newlines: bool) -> str:
                 promoted = True
         if promoted:
             cand = _redact_pem_blocks(cand)
-            cand = _redact_auth_and_kv(cand)
+            cand = _redact_cli_flags(cand)
+            cand = _redact_auth_and_kv(
+                cand,
+                promoted_kv=(":" not in cand and "://" not in cand and "=//" not in cand),
+            )
             cand = _redact_standalone_schemes(cand)
-        if "://" in cand or "=//" in cand or ":\\/\\/" in cand or "=\\/\\/" in cand:
-            cand = _redact_urls_in_token(cand)
+        is_url = "://" in cand or "=//" in cand or ":\\/\\/" in cand or "=\\/\\/" in cand
+        handled_url_q = False
+        if is_url:
+            cand = _redact_urls_in_token(
+                cand, promoted=promoted, kv_scanned=(kv_scanned or promoted)
+            )
+            sep_idx = cand.find("://")
+            eq_idx = cand.find("=//")
+            if sep_idx == -1 or (eq_idx != -1 and eq_idx < sep_idx):
+                first_idx = eq_idx
+            else:
+                first_idx = sep_idx
+            if first_idx != -1:
+                prefix = cand[:first_idx]
+                handled_url_q = "?" not in prefix and "#" not in prefix and ";" not in prefix
         else:
             cand = _redact_bare_at_creds(cand)
-        if "#" in cand and "=" in cand:
+        if not handled_url_q and "#" in cand and "=" in cand:
             frag_re = _BARE_FRAG_PROMOTED_RE if promoted else _BARE_FRAG_RE
             cand = frag_re.sub(r"#\1=[REDACTED]", cand)
         if cand.startswith("/") and "?" in cand and "=" in cand:
             q_idx = cand.find("?")
             cand = cand[:q_idx] + "?[REDACTED]"
-        elif "?" in cand and "=" in cand:
-            cand = _redact_bare_query_secrets(cand)
-        if ";" in cand and "=" in cand:
+        elif not handled_url_q and "?" in cand and "=" in cand:
+            cand = _redact_bare_query_secrets(cand, promoted=promoted)
+        if not handled_url_q and ";" in cand and "=" in cand:
             cand = _redact_matrix_secrets(cand)
         if promoted:
             cand = _redact_jwt_and_known_keys(cand)
@@ -1163,12 +1519,22 @@ def _sanitize_diagnostic(
     capped = _truncate_for_scan(text, MAX_ERROR_SCAN_CHARS)
     cleaned = _strip_ansi_and_controls(capped, allow_newlines=True)
     cleaned = _redact_pem_blocks(cleaned)
+    cleaned = _redact_cli_flags(cleaned)
+    needs_post_collapse = (
+        not allow_newlines
+        and "\n" in cleaned
+        and _POST_COLLAPSE_CHECK_RE.search(cleaned) is not None
+    )
     cleaned = _redact_auth_and_kv(cleaned)
     cleaned = _redact_standalone_schemes(cleaned)
-    cleaned = _redact_urls_and_tokens(cleaned, allow_newlines=allow_newlines)
+    cleaned = _redact_urls_and_tokens(cleaned, allow_newlines=allow_newlines, kv_scanned=True)
     cleaned = _redact_jwt_and_known_keys(cleaned)
     if not allow_newlines:
         cleaned = " ".join(cleaned.split())
+        if needs_post_collapse:
+            cleaned = _redact_cli_flags(cleaned)
+            cleaned = _redact_auth_and_kv(cleaned)
+            cleaned = _redact_standalone_schemes(cleaned)
     if max_len >= 0 and len(cleaned) > max_len:
         if max_len <= 3:
             return cleaned[:max_len]
@@ -1185,10 +1551,18 @@ def _validate_text_arg(value: str, label: str, *, max_len: int = MAX_PATH_LEN) -
         raise ValueError(f"{label} contains control or ANSI characters")
 
 
-def _validate_environment() -> None:
-    home = os.environ.get("HOME")
-    if home is not None:
-        _validate_text_arg(home, "HOME")
+def _validate_environment(env: Mapping[str, object] | None = None) -> None:
+    environ: Mapping[str, object] = os.environ if env is None else env
+    if "HOME" not in environ:
+        return
+    home = environ["HOME"]
+    if type(home) is not str:
+        raise ValueError("HOME must be an exact str")
+    if not home:
+        raise ValueError("HOME must not be empty")
+    _validate_text_arg(home, "HOME")
+    if not os.path.isabs(home):
+        raise ValueError("HOME must be an absolute path")
 
 
 def _validate_filepath(filepath: str) -> tuple[str, str]:
