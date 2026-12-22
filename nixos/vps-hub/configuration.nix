@@ -177,7 +177,7 @@
         AllowAgentForwarding no
         PermitTunnel no
         AllowTcpForwarding local
-        PermitOpen 127.0.0.1:143 127.0.0.1:8088 [::1]:143 [::1]:8088
+        PermitOpen 127.0.0.1:143 127.0.0.1:8088 127.0.0.1:8089 [::1]:143 [::1]:8088 [::1]:8089
     '';
   };
 

@@ -33,6 +33,7 @@
 let
   webRoot = "/srv/maynardchess";
   webPort = 8088;
+  prodWebPort = 8089;
   devHost = "dev.maynardchess.club";
   prodHosts = [
     "maynardchess.club"
@@ -141,6 +142,27 @@ in
     virtualHosts = {
       ${devHost} = staticHost "dev";
     }
-    // lib.genAttrs prodHosts (_: staticHost "prod");
+    // lib.genAttrs prodHosts (_: staticHost "prod")
+    // {
+      # Bare loopback URLs (no Host header, no /etc/hosts): 127.0.0.1:8088 is the dev site and
+      # 127.0.0.1:8089 the prod site, each the default server on its port. The Host-based names
+      # above stay on 8088 for a later public subdomain or tunnel.
+      "maynardchess-dev-loopback" = staticHost "dev" // {
+        default = true;
+      };
+      "maynardchess-prod-loopback" = staticHost "prod" // {
+        default = true;
+        listen = [
+          {
+            addr = "127.0.0.1";
+            port = prodWebPort;
+          }
+          {
+            addr = "[::1]";
+            port = prodWebPort;
+          }
+        ];
+      };
+    };
   };
 }
