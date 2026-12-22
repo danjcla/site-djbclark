@@ -1,0 +1,3 @@
+### Added
+
+- vps-hub: prep for Zak DonGia's Maynard Chess imap2blog site: user `zak` (key-only SSH, no sudo), Dovecot 2.4 IMAP on loopback with Maildir (`mail_path = ~/Maildir`, `mailbox_list_layout = fs`, `maildir_broken_filename_sizes = yes`), per-user build tools for `zak` (boost, gcc, gnumake, pkg-config, git), and loopback-only nginx on 127.0.0.1:8088 serving placeholder static sites from `/srv/maynardchess/dev` (`dev.maynardchess.club`) and `/srv/maynardchess/prod` (`maynardchess.club`, `www.maynardchess.club`) (`nixos/vps-hub/zak-imap2blog.nix`). No SMTP, no DNS change. Not deployed while `upgrade.hold` is set.

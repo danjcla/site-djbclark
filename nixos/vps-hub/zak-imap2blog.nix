@@ -1,0 +1,137 @@
+# Zak DonGia's imap2blog hosting prep on vps-hub (2026-12-21, Daniel-approved non-blocked prep).
+#
+# - User zak: key-only SSH login with the ed25519 key Zak sent on 2026-11-29; no wheel/sudo.
+#   services.openssh.settings.AllowUsers in ./configuration.nix also lists "zak".
+# - Dovecot 2.4 (nixpkgs 26.05 default; the locked nixpkgs has 2.4.5) with the Maildir settings
+#   imap2blog expects: mail_driver = maildir, mail_path = ~/Maildir, mailbox_list_layout = fs,
+#   maildir_broken_filename_sizes = yes (Zak's notes for /etc/dovecot/conf.d/10-mail).
+#   IMAP listens on loopback only (127.0.0.1/::1 port 143) and is reached through an SSH tunnel.
+#   No public or tailnet IMAP/IMAPS port is opened and the firewall is untouched: maynardchess.club
+#   DNS is not pointed here, and whether the pipeline needs SMTP (and so mail DNS) is still open.
+#   No SMTP/Postfix here (the Mailman branch adds Postfix on TCP 25 separately).
+#   Login uses system users through PAM (services.dovecot2.enablePAM). zak has no password, so IMAP
+#   login stays impossible until a password is set for zak by hand after deploy.
+# - Build tools for zak's instamp/zakmake flow: boost (boost_program_options), gcc, gnumake,
+#   pkg-config and git, in a per-user profile /etc/profiles/per-user/zak, not system-wide.
+# - Static web targets: loopback-only nginx on 127.0.0.1:8088, the same listener the Mailman branch
+#   uses (nixos/vps-hub/mailman.nix); the listen settings use lib.mkDefault so both branches merge.
+#   Placeholder pages are served from /srv/maynardchess/dev (dev.maynardchess.club) and
+#   /srv/maynardchess/prod (maynardchess.club and www.maynardchess.club, placeholder names until the
+#   production name is settled). Reach them with ssh -L 8088:127.0.0.1:8088. No DNS change and no
+#   Cloudflare Tunnel hostname is added here.
+# - instamp.cpp is not in git (Zak's own source, license not stated); copy it after deploy:
+#     scp /workspace/zak-hosting/instamp.cpp zak@vps-hub:instamp.cpp
+# Not deployed while /var/lib/hermes-migration/upgrade.hold is set.
+{
+  pkgs,
+  lib,
+  ...
+}:
+
+let
+  webRoot = "/srv/maynardchess";
+  webPort = 8088;
+  devHost = "dev.maynardchess.club";
+  prodHosts = [
+    "maynardchess.club"
+    "www.maynardchess.club"
+  ];
+
+  placeholder =
+    name:
+    pkgs.writeText "maynardchess-${name}-index.html" ''
+      <!doctype html>
+      <html lang="en">
+      <head><meta charset="utf-8"><title>Maynard Chess (${name})</title></head>
+      <body><h1>Maynard Chess (${name})</h1><p>Placeholder for the imap2blog site.</p></body>
+      </html>
+    '';
+
+  staticHost = root: {
+    root = "${webRoot}/${root}";
+    locations."/".tryFiles = "$uri $uri/ =404";
+  };
+
+  # Per-user build tools: only zak's login profile gets them.
+  zakTools = pkgs.buildEnv {
+    name = "zak-build-tools";
+    paths = [
+      pkgs.boost.dev
+      pkgs.gcc
+      pkgs.gnumake
+      pkgs.pkg-config
+      pkgs.git
+    ];
+    pathsToLink = [
+      "/bin"
+      "/include"
+      "/lib"
+      "/share/pkgconfig"
+    ];
+  };
+in
+{
+  users.users.zak = {
+    isNormalUser = true;
+    createHome = true;
+    description = "Zak DonGia (Maynard Chess imap2blog)";
+    openssh.authorizedKeys.keys = [
+      "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIH+DMxBk8Q2dx7dSG/NaxFgbfzpt6QDlbeYc/7uL+cxm 3375034+Esekla@users.noreply.github.com"
+    ];
+  };
+
+  systemd.tmpfiles.rules = [
+    "d /etc/profiles/per-user 0755 root root -"
+    "L+ /etc/profiles/per-user/zak - - - - ${zakTools}"
+    # Static site dirs owned by zak; placeholder pages only when missing, so zak's later edits stay.
+    "d ${webRoot} 0755 zak users -"
+    "d ${webRoot}/dev 0755 zak users -"
+    "d ${webRoot}/prod 0755 zak users -"
+    "C ${webRoot}/dev/index.html 0644 zak users - ${placeholder "dev"}"
+    "C ${webRoot}/prod/index.html 0644 zak users - ${placeholder "prod"}"
+  ];
+
+  environment.etc."profile.d/zak-build-tools.sh".text = ''
+    if [ "$(id -un)" = zak ] && [ -d /etc/profiles/per-user/zak/bin ]; then
+      export PATH="/etc/profiles/per-user/zak/bin:$PATH"
+    fi
+  '';
+
+  services.dovecot2 = {
+    enable = true;
+    enablePAM = true;
+    settings = {
+      # Required explicitly by the NixOS Dovecot 2.4 module.
+      dovecot_config_version = "2.4.5";
+      dovecot_storage_version = "2.4.5";
+      protocols.imap = true;
+      # Loopback only; IMAP clients connect through an SSH tunnel.
+      listen = [
+        "127.0.0.1"
+        "::1"
+      ];
+      # Zak's Maildir settings for imap2blog.
+      mail_driver = "maildir";
+      mail_path = "~/Maildir";
+      mailbox_list_layout = "fs";
+      maildir_broken_filename_sizes = true;
+      # Plain IMAP on loopback only, so no certificate is needed yet.
+      ssl = "no";
+      auth_allow_cleartext = true;
+    };
+  };
+
+  # Loopback only, same listener as the Mailman branch (lib.mkDefault so the two merge cleanly).
+  services.nginx = {
+    enable = true;
+    defaultListenAddresses = lib.mkDefault [
+      "127.0.0.1"
+      "[::1]"
+    ];
+    defaultHTTPListenPort = lib.mkDefault webPort;
+    virtualHosts = {
+      ${devHost} = staticHost "dev";
+    }
+    // lib.genAttrs prodHosts (_: staticHost "prod");
+  };
+}

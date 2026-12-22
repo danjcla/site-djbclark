@@ -21,6 +21,7 @@
     ./ade-nats.nix
     ./ade-nats-cloud.nix
     ./hermes.nix
+    ./zak-imap2blog.nix
     ../modules/google-proxy.nix
   ];
 
@@ -122,6 +123,7 @@
       AllowUsers = [
         "root"
         "djbclark"
+        "zak"
       ];
       MaxAuthTries = 3;
       LoginGraceTime = 30;
