@@ -1,7 +1,7 @@
 # Zak DonGia's imap2blog hosting prep on vps-hub (2026-12-21, Daniel-approved non-blocked prep).
 #
-# - User zak: key-only SSH login with the ed25519 key Zak sent on 2026-11-29; no wheel/sudo.
-#   services.openssh.settings.AllowUsers in ./configuration.nix also lists "zak".
+# - User esekla: key-only SSH login with the ed25519 key Zak sent on 2026-11-29; no wheel/sudo.
+#   services.openssh.settings.AllowUsers in ./configuration.nix also lists "esekla".
 # - Dovecot 2.4 (nixpkgs 26.05 default; the locked nixpkgs has 2.4.5) with the Maildir settings
 #   imap2blog expects: mail_driver = maildir, mail_path = ~/Maildir, mailbox_list_layout = fs,
 #   maildir_broken_filename_sizes = yes (Zak's notes for /etc/dovecot/conf.d/10-mail).
@@ -9,10 +9,10 @@
 #   No public or tailnet IMAP/IMAPS port is opened and the firewall is untouched: maynardchess.club
 #   DNS is not pointed here, and whether the pipeline needs SMTP (and so mail DNS) is still open.
 #   No SMTP/Postfix here (the Mailman branch adds Postfix on TCP 25 separately).
-#   Login uses system users through PAM (services.dovecot2.enablePAM). zak has no password, so IMAP
-#   login stays impossible until a password is set for zak by hand after deploy.
-# - Build tools for zak's instamp/zakmake flow: boost (boost_program_options), gcc, gnumake,
-#   pkg-config and git, in a per-user profile /etc/profiles/per-user/zak, not system-wide.
+#   Login uses system users through PAM (services.dovecot2.enablePAM). esekla has no password, so IMAP
+#   login stays impossible until a password is set for esekla by hand after deploy.
+# - Build tools for esekla's instamp/zakmake flow: boost (boost_program_options), gcc, gnumake,
+#   pkg-config and git, in a per-user profile /etc/profiles/per-user/esekla, not system-wide.
 # - Static web targets: loopback-only nginx on 127.0.0.1:8088, the same listener the Mailman branch
 #   uses (nixos/vps-hub/mailman.nix); the listen settings use lib.mkDefault so both branches merge.
 #   Placeholder pages are served from /srv/maynardchess/dev (dev.maynardchess.club) and
@@ -20,7 +20,7 @@
 #   production name is settled). Reach them with ssh -L 8088:127.0.0.1:8088. No DNS change and no
 #   Cloudflare Tunnel hostname is added here.
 # - instamp.cpp is not in git (Zak's own source, license not stated); copy it after deploy:
-#     scp /workspace/zak-hosting/instamp.cpp zak@vps-hub:instamp.cpp
+#     scp /workspace/zak-hosting/instamp.cpp esekla@vps-hub:instamp.cpp
 # Not deployed while /var/lib/hermes-migration/upgrade.hold is set.
 {
   pkgs,
@@ -52,9 +52,9 @@ let
     locations."/".tryFiles = "$uri $uri/ =404";
   };
 
-  # Per-user build tools: only zak's login profile gets them.
-  zakTools = pkgs.buildEnv {
-    name = "zak-build-tools";
+  # Per-user build tools: only esekla's login profile gets them.
+  eseklaTools = pkgs.buildEnv {
+    name = "esekla-build-tools";
     paths = [
       pkgs.boost.dev
       pkgs.gcc
@@ -71,7 +71,7 @@ let
   };
 in
 {
-  users.users.zak = {
+  users.users.esekla = {
     isNormalUser = true;
     createHome = true;
     description = "Zak DonGia (Maynard Chess imap2blog)";
@@ -82,18 +82,18 @@ in
 
   systemd.tmpfiles.rules = [
     "d /etc/profiles/per-user 0755 root root -"
-    "L+ /etc/profiles/per-user/zak - - - - ${zakTools}"
-    # Static site dirs owned by zak; placeholder pages only when missing, so zak's later edits stay.
-    "d ${webRoot} 0755 zak users -"
-    "d ${webRoot}/dev 0755 zak users -"
-    "d ${webRoot}/prod 0755 zak users -"
-    "C ${webRoot}/dev/index.html 0644 zak users - ${placeholder "dev"}"
-    "C ${webRoot}/prod/index.html 0644 zak users - ${placeholder "prod"}"
+    "L+ /etc/profiles/per-user/esekla - - - - ${eseklaTools}"
+    # Static site dirs owned by esekla; placeholder pages only when missing, so esekla's later edits stay.
+    "d ${webRoot} 0755 esekla users -"
+    "d ${webRoot}/dev 0755 esekla users -"
+    "d ${webRoot}/prod 0755 esekla users -"
+    "C ${webRoot}/dev/index.html 0644 esekla users - ${placeholder "dev"}"
+    "C ${webRoot}/prod/index.html 0644 esekla users - ${placeholder "prod"}"
   ];
 
-  environment.etc."profile.d/zak-build-tools.sh".text = ''
-    if [ "$(id -un)" = zak ] && [ -d /etc/profiles/per-user/zak/bin ]; then
-      export PATH="/etc/profiles/per-user/zak/bin:$PATH"
+  environment.etc."profile.d/esekla-build-tools.sh".text = ''
+    if [ "$(id -un)" = esekla ] && [ -d /etc/profiles/per-user/esekla/bin ]; then
+      export PATH="/etc/profiles/per-user/esekla/bin:$PATH"
     fi
   '';
 

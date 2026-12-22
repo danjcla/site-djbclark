@@ -123,7 +123,7 @@
       AllowUsers = [
         "root"
         "djbclark"
-        "zak"
+        "esekla"
       ];
       MaxAuthTries = 3;
       LoginGraceTime = 30;
