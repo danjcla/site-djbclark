@@ -13,6 +13,8 @@
 #   login stays impossible until a password is set for esekla by hand after deploy.
 # - Build tools for esekla's instamp/zakmake flow: boost (boost_program_options), gcc, gnumake,
 #   pkg-config and git, in a per-user profile /etc/profiles/per-user/esekla, not system-wide.
+#   Boost headers (boost.dev) and libraries (boost.out) are found without -I/-L through CPATH and
+#   NIX_LDFLAGS set for esekla only in environment.shellInit.
 # - Static web targets: loopback-only nginx on 127.0.0.1:8088, the same listener the Mailman branch
 #   uses (nixos/vps-hub/mailman.nix); the listen settings use lib.mkDefault so both branches merge.
 #   Placeholder pages are served from /srv/maynardchess/dev (dev.maynardchess.club) and
@@ -57,6 +59,7 @@ let
     name = "esekla-build-tools";
     paths = [
       pkgs.boost.dev
+      pkgs.boost.out # libboost_program_options.so, which boost.dev does not carry
       pkgs.gcc
       pkgs.gnumake
       pkgs.pkg-config
@@ -91,9 +94,15 @@ in
     "C ${webRoot}/prod/index.html 0644 esekla users - ${placeholder "prod"}"
   ];
 
-  environment.etc."profile.d/esekla-build-tools.sh".text = ''
-    if [ "$(id -un)" = esekla ] && [ -d /etc/profiles/per-user/esekla/bin ]; then
-      export PATH="/etc/profiles/per-user/esekla/bin:$PATH"
+  # NixOS does not source /etc/profile.d, so this goes into /etc/set-environment, which login
+  # shells and ssh commands read. Only esekla gets these. The gcc wrapper turns CPATH into
+  # -isystem and NIX_LDFLAGS into -L and -rpath, so plain "g++ x.cpp -lboost_program_options"
+  # finds the Boost headers and library, and the binary runs without LD_LIBRARY_PATH.
+  environment.shellInit = ''
+    if [ "$(id -un)" = esekla ] && [ -d /etc/profiles/per-user/esekla/include ]; then
+      export CPATH="/etc/profiles/per-user/esekla/include''${CPATH:+:$CPATH}"
+      export NIX_LDFLAGS="-L/etc/profiles/per-user/esekla/lib -rpath /etc/profiles/per-user/esekla/lib''${NIX_LDFLAGS:+ $NIX_LDFLAGS}"
+      export PKG_CONFIG_PATH="/etc/profiles/per-user/esekla/lib/pkgconfig''${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
     fi
   '';
 
