@@ -1,0 +1,331 @@
+# Maynard Chess mailing list on vps-hub (2026-12-20, Daniel-approved architecture):
+# Mailman 3 (Postorius + HyperKitty) for maynard-chess@lists.maynardchess.club, migrated from MIT Mailman 2.1.
+#
+# - Mail: Postfix on public TCP 25 as mx.maynardchess.club, accepting lists.maynardchess.club through
+#   Mailman's generated relay_domains/transport_maps (LMTP to Mailman). The apex maynardchess.club keeps
+#   Cloudflare Email Routing; nothing here touches it.
+# - DKIM: OpenDKIM signs lists.maynardchess.club with selector "lists", RSA 2048, key generated on the host
+#   in /var/lib/opendkim/keys (outside the Nix store). Print the DNS TXT with: mailman-dkim-dns
+# - STARTTLS: a self-signed certificate generated on the host in /var/lib/postfix-tls. The only ACME setup on
+#   vps-hub is ade-nats-cloud's DNS-01 for cloud-nats.fiefd.com, whose Cloudflare token covers fiefd.com, not
+#   maynardchess.club, and inbound port 80 is closed, so no ACME certificate is requested here.
+# - Web UI (Daniel, 2026-12-20): https://mail.maynardchess.club/ has a landing page whose only link is
+#   /mailman/ (Postorius, accounts and admin, served under /mailman/); https://forums.maynardchess.club/
+#   redirects to HyperKitty at /archives/. Both names are Cloudflare Tunnel public hostnames to the same
+#   loopback nginx + uwsgi on 127.0.0.1:8088 (public 443 stays with ade-nats-cloud/nats-server).
+#   uwsgi keeps the app at / (virtualRoot "/"), so Mailman's internal archiver
+#   http://localhost:18507/archives/ is unaffected; nginx strips the /mailman prefix on the mail host and
+#   passes SCRIPT_NAME=/mailman so Django builds /mailman/... links there.
+#   The tunnel runs from a token in
+#   /etc/credstore/cloudflared-mailman-token (root 0600, placed by hand, never in git); until that file
+#   exists the unit is skipped by ConditionPathExists and a path unit starts it when the file appears.
+# - List privacy (hidden roster, members-only archives) and the MIT settings/members are applied after deploy
+#   by ./mailman/mailman-import-mit.py, not declaratively.
+{
+  config,
+  pkgs,
+  lib,
+  ...
+}:
+
+let
+  listDomain = "lists.maynardchess.club";
+  # SMTP name (MX target, SPF, PTR): never proxied, so Cloudflare cannot intercept port 25.
+  mailHost = "mx.maynardchess.club";
+  # Public web names, both proxied through the Cloudflare Tunnel to loopback nginx.
+  mailWebHost = "mail.maynardchess.club";
+  forumsWebHost = "forums.maynardchess.club";
+  webPort = 8088;
+  dkimSelector = "lists";
+  dkimDir = "/var/lib/opendkim/keys";
+  milterPort = 8891;
+  tlsDir = "/var/lib/postfix-tls";
+  tunnelToken = "/etc/credstore/cloudflared-mailman-token";
+
+  # Landing page for https://mail.maynardchess.club/: its only link goes to /mailman/.
+  landingPage = pkgs.writeTextDir "index.html" ''
+    <!DOCTYPE html>
+    <html lang="en">
+    <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Maynard Chess Mail</title>
+    <style>
+      body { font-family: system-ui, sans-serif; margin: 4rem auto; max-width: 32rem; padding: 0 1rem; text-align: center; }
+      a.button { display: inline-block; padding: 0.75rem 1.5rem; border-radius: 0.5rem; background: #2b5d34; color: #fff; text-decoration: none; font-size: 1.25rem; }
+    </style>
+    </head>
+    <body>
+    <h1>Maynard Chess Mail</h1>
+    <p><a class="button" href="/mailman/">Mailman</a></p>
+    </body>
+    </html>
+  '';
+
+  uwsgiSocket = "unix:/run/mailman-web.socket";
+  dkimDns = pkgs.writeShellApplication {
+    name = "mailman-dkim-dns";
+    runtimeInputs = [
+      pkgs.openssl
+      pkgs.coreutils
+    ];
+    text = ''
+      key="${dkimDir}/${dkimSelector}.private"
+      if [ ! -r "$key" ]; then
+        echo "mailman-dkim-dns: $key not readable (run as root after opendkim has started)" >&2
+        exit 1
+      fi
+      p=$(openssl rsa -in "$key" -pubout -outform DER 2>/dev/null | openssl base64 -A)
+      bits=$(openssl rsa -in "$key" -noout -text 2>/dev/null | sed -n 's/.*(\([0-9]*\) bit.*/\1/p' | head -n1)
+      echo "# ${dkimSelector}._domainkey.${listDomain} (RSA $bits-bit)"
+      echo '${dkimSelector}._domainkey.${listDomain}. IN TXT "v=DKIM1; k=rsa; p='"$p"'"'
+      echo "# Cloudflare: type TXT, name ${dkimSelector}._domainkey.lists, content:"
+      echo "v=DKIM1; k=rsa; p=$p"
+    '';
+  };
+in
+{
+  services.postfix = {
+    enable = true;
+    settings.main = {
+      myhostname = mailHost;
+      mydomain = "maynardchess.club";
+      # Only local system mail is delivered locally; list mail goes to Mailman through relay_domains.
+      mydestination = [
+        "$myhostname"
+        "localhost.$mydomain"
+        "localhost"
+      ];
+      inet_interfaces = "all";
+      # Required by the Mailman module (nixpkgs nixos/modules/services/mail/mailman.nix assertions).
+      relay_domains = [ "hash:/var/lib/mailman/data/postfix_domains" ];
+      transport_maps = [ "hash:/var/lib/mailman/data/postfix_lmtp" ];
+      local_recipient_maps = [
+        "hash:/var/lib/mailman/data/postfix_lmtp"
+        "proxy:unix:passwd.byname"
+        "$alias_maps"
+      ];
+      # Inbound STARTTLS (opportunistic) with the host-generated self-signed certificate.
+      smtpd_tls_chain_files = [
+        "${tlsDir}/mail.key"
+        "${tlsDir}/mail.crt"
+      ];
+      smtpd_tls_security_level = "may";
+      smtpd_tls_loglevel = 1;
+      # DKIM signing of outbound and locally generated mail.
+      smtpd_milters = [ "inet:127.0.0.1:${toString milterPort}" ];
+      non_smtpd_milters = [ "inet:127.0.0.1:${toString milterPort}" ];
+      milter_default_action = "accept";
+    };
+  };
+
+  systemd.services.postfix-tls-cert = {
+    description = "Generate the self-signed STARTTLS certificate for ${mailHost}";
+    before = [
+      "postfix-setup.service"
+      "postfix.service"
+    ];
+    requiredBy = [ "postfix-setup.service" ];
+    path = [ pkgs.openssl ];
+    serviceConfig = {
+      Type = "oneshot";
+      RemainAfterExit = true;
+    };
+    script = ''
+      install -d -m 0750 -o root -g postfix ${tlsDir}
+      if [ ! -s ${tlsDir}/mail.key ] || [ ! -s ${tlsDir}/mail.crt ]; then
+        umask 027
+        openssl req -x509 -newkey rsa:2048 -nodes -days 3650 \
+          -subj "/CN=${mailHost}" -addext "subjectAltName=DNS:${mailHost}" \
+          -keyout ${tlsDir}/mail.key -out ${tlsDir}/mail.crt
+      fi
+      chown root:postfix ${tlsDir}/mail.key ${tlsDir}/mail.crt
+      chmod 0640 ${tlsDir}/mail.key
+      chmod 0644 ${tlsDir}/mail.crt
+    '';
+  };
+
+  services.opendkim = {
+    enable = true;
+    selector = dkimSelector;
+    domains = "csl:${listDomain}";
+    keyPath = dkimDir;
+    socket = "inet:${toString milterPort}@127.0.0.1";
+    settings = {
+      Mode = "s";
+      Canonicalization = "relaxed/simple";
+      OversignHeaders = "From";
+    };
+  };
+
+  # OpenDKIM's own preStart generates a 1024-bit key; create a 2048-bit key first so it keeps ours.
+  systemd.services.opendkim-key-2048 = {
+    description = "Generate the RSA 2048-bit DKIM key for ${listDomain}";
+    before = [ "opendkim.service" ];
+    requiredBy = [ "opendkim.service" ];
+    path = [
+      pkgs.opendkim
+      pkgs.openssl
+    ];
+    serviceConfig = {
+      Type = "oneshot";
+      RemainAfterExit = true;
+    };
+    script = ''
+      install -d -m 0700 -o opendkim -g opendkim ${dkimDir}
+      if [ ! -s ${dkimDir}/${dkimSelector}.private ]; then
+        ( cd ${dkimDir} && umask 077 && opendkim-genkey --bits=2048 -s ${dkimSelector} -d ${listDomain} )
+        chown opendkim:opendkim ${dkimDir}/${dkimSelector}.private ${dkimDir}/${dkimSelector}.txt
+      fi
+    '';
+  };
+
+  services.mailman = {
+    enable = true;
+    siteOwner = "djbclark@gmail.com";
+    webHosts = [
+      mailWebHost
+      forumsWebHost
+    ];
+    serve.enable = true;
+    hyperkitty.enable = true;
+    webSettings = {
+      # cloudflared -> loopback nginx is plain HTTP; trust the tunnel's forwarded scheme so Django
+      # builds https:// links and accepts the https origin on form posts.
+      SECURE_PROXY_SSL_HEADER = [
+        "HTTP_X_FORWARDED_PROTO"
+        "https"
+      ];
+      CSRF_TRUSTED_ORIGINS = [
+        "https://${mailWebHost}"
+        "https://${forumsWebHost}"
+      ];
+      ACCOUNT_DEFAULT_HTTP_PROTOCOL = "https";
+      DEFAULT_FROM_EMAIL = "noreply@${listDomain}";
+    };
+  };
+
+  # mail.maynardchess.club: landing page at /, Mailman web UI under /mailman/.
+  services.nginx.virtualHosts.${mailWebHost}.locations = {
+    "= /" = {
+      root = landingPage;
+      extraConfig = "try_files /index.html =404;";
+    };
+    # Everything else outside /mailman/ and /static/ goes back to the landing page.
+    "/" = {
+      uwsgiPass = lib.mkForce null;
+      return = "302 /";
+    };
+    "= /mailman" = {
+      return = "301 /mailman/";
+    };
+    "/mailman/" = {
+      uwsgiPass = uwsgiSocket;
+      # A location that sets any uwsgi_param drops the http-level uwsgi_params (REQUEST_METHOD,
+      # PATH_INFO, ...), so include them again here.
+      extraConfig = ''
+        include ${pkgs.nginx}/conf/uwsgi_params;
+        rewrite ^/mailman(/.*)$ $1 break;
+        uwsgi_param SCRIPT_NAME /mailman;
+        uwsgi_param HTTP_X_FORWARDED_PROTO https;
+      '';
+    };
+    # Django's STATIC_URL is /static/ on both hosts (not prefixed by SCRIPT_NAME).
+    "/static/".alias = "/var/lib/mailman-web-static/";
+    # Harmless alias in case a page ever refers to static files under the prefix.
+    "/mailman/static/".alias = "/var/lib/mailman-web-static/";
+  };
+
+  # forums.maynardchess.club: HyperKitty forum interface; / goes to /archives/.
+  services.nginx.virtualHosts.${forumsWebHost}.locations = {
+    "= /" = {
+      return = "302 /archives/";
+    };
+    # Same uwsgi_params re-include as above (location-level uwsgi_param drops inherited ones).
+    "/".extraConfig = ''
+      include ${pkgs.nginx}/conf/uwsgi_params;
+      uwsgi_param HTTP_X_FORWARDED_PROTO https;
+    '';
+  };
+
+  # Keep Django's Site (used for absolute archive links in mail) on the forums host, and map the
+  # lists.maynardchess.club mail domain to it. Idempotent.
+  systemd.services.mailman-web-site = {
+    description = "Point the mailman-web Django Site at ${forumsWebHost}";
+    after = [ "mailman-web-setup.service" ];
+    requires = [ "mailman-web-setup.service" ];
+    before = [
+      "mailman-uwsgi.service"
+      "hyperkitty.service"
+    ];
+    wantedBy = [ "multi-user.target" ];
+    serviceConfig = {
+      Type = "oneshot";
+      RemainAfterExit = true;
+      User = config.services.mailman.webUser;
+      Group = "mailman";
+      WorkingDirectory = "/var/lib/mailman-web";
+    };
+    path = [
+      (config.services.mailman.packageSet.buildEnvs { withHyperkitty = true; }).webEnv
+      pkgs.coreutils
+    ];
+    script = ''
+      mailman-web shell -c '
+      from django.contrib.sites.models import Site
+      from django_mailman3.models import MailDomain
+      site, _ = Site.objects.update_or_create(id=1, defaults={"domain": "${forumsWebHost}", "name": "Maynard Chess forums"})
+      MailDomain.objects.update_or_create(mail_domain="${listDomain}", defaults={"site": site})
+      print("site", site.domain)
+      '
+    '';
+  };
+
+  # Loopback only: never bind nginx on public or tailnet addresses (public 443 is ade-nats-cloud).
+  services.nginx = {
+    defaultListenAddresses = [
+      "127.0.0.1"
+      "[::1]"
+    ];
+    defaultHTTPListenPort = webPort;
+    # nginx listens on 8088 behind the tunnel; keep its own redirects (e.g. /mailman -> /mailman/)
+    # relative so they never expose :8088 or http:// to browsers.
+    appendHttpConfig = ''
+      absolute_redirect off;
+    '';
+  };
+
+  systemd.services.cloudflared-mailman = {
+    description = "Cloudflare Tunnel for https://${mailWebHost} and https://${forumsWebHost} -> 127.0.0.1:${toString webPort}";
+    after = [
+      "network-online.target"
+      "nginx.service"
+    ];
+    wants = [ "network-online.target" ];
+    wantedBy = [ "multi-user.target" ];
+    unitConfig.ConditionPathExists = tunnelToken;
+    serviceConfig = {
+      LoadCredential = [ "tunnel-token:${tunnelToken}" ];
+      ExecStart = "${pkgs.cloudflared}/bin/cloudflared tunnel --no-autoupdate run --token-file %d/tunnel-token";
+      Restart = "on-failure";
+      RestartSec = "10s";
+      DynamicUser = true;
+      NoNewPrivileges = true;
+      ProtectSystem = "strict";
+      ProtectHome = true;
+      PrivateTmp = true;
+    };
+  };
+  # Start the tunnel as soon as the token file is placed (no reboot needed).
+  systemd.paths.cloudflared-mailman = {
+    wantedBy = [ "multi-user.target" ];
+    pathConfig.PathExists = tunnelToken;
+  };
+
+  networking.firewall.allowedTCPPorts = [ 25 ];
+
+  environment.systemPackages = [
+    dkimDns
+    pkgs.opendkim
+  ];
+}

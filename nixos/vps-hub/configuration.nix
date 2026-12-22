@@ -22,6 +22,7 @@
     ./ade-nats-cloud.nix
     ./hermes.nix
     ./zak-imap2blog.nix
+    ./mailman.nix
     ../modules/google-proxy.nix
   ];
 

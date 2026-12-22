@@ -368,6 +368,16 @@ hosts:
          note: "S9 air-gapped cloud-agent NATS standard listener over Tailscale only (Mac BRIDGE/SYS intake); disjoint from ade-nats 4222; data /var/lib/ade-nats-cloud."}
       - {port: 8223, bind: "127.0.0.1", owner: site, service: ade-nats-cloud-monitor, status: active,
          note: "Local S9 cloud-agent NATS health/monitoring endpoint; loopback only."}
+      - {port: 25, bind: "*", owner: site, service: postfix-smtp, status: planned,
+         note: "Maynard Chess Mailman 3 inbound SMTP (lists.maynardchess.club), nixos/vps-hub/mailman.nix. Planned until upgrade.hold clears and vps-hub is deployed."}
+      - {port: 8024, bind: "127.0.0.1", owner: site, service: mailman-lmtp, status: planned,
+         note: "Mailman 3 LMTP from Postfix. Loopback only."}
+      - {port: 8088, bind: "127.0.0.1", owner: site, service: mailman-web, status: planned,
+         note: "Postorius/HyperKitty via nginx on 127.0.0.1:8088 and [::1]:8088, reached only through the cloudflared-mailman Cloudflare Tunnel (https://mail.maynardchess.club/mailman/ and https://forums.maynardchess.club/)."}
+      - {port: 8891, bind: "127.0.0.1", owner: site, service: opendkim-milter, status: planned,
+         note: "OpenDKIM milter for lists.maynardchess.club (selector lists). Loopback only."}
+      - {port: 18507, bind: "127.0.0.1", owner: site, service: mailman-uwsgi-http, status: planned,
+         note: "mailman-uwsgi default HTTP listener (HyperKitty internal archiver API). Loopback only; nginx uses /run/mailman-web.socket."}
 
 # ── Fleet device ports (android; stayturgid product defaults, for reference)
 fleet_defaults:
