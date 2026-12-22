@@ -15,7 +15,6 @@ freeze	gui	com.apple.sharingd	AirDrop, Handoff, Universal Clipboard; KeepAlive
 freeze	gui	com.apple.duetexpertd	CoreDuet suggestions, suggestd's sibling
 freeze	gui	com.apple.mediaanalysisd	Visual Look Up, Live Text, Photos object search
 freeze	gui	com.apple.campo	Siri AI.app; KeepAlive; wakes generativeexperiencesd
-freeze	gui	com.apple.visualintelligenced	Visual Intelligence
 freeze	gui	com.apple.siriknowledged	Siri knowledge
 freeze	gui	com.apple.intelligenceplatformd	On-device knowledge platform
 # Keep chronod runnable. Notification Center waits synchronously for its widget service.
@@ -42,6 +41,7 @@ term	gui	com.apple.triald	Apple experiment treatments; short one-shot
 term	gui	com.apple.helpd	In-app Help Viewer content; short one-shot
 term	gui	com.apple.sirittsd	Siri voices for Spoken Content; idle-exits
 term	gui	com.apple.knowledgeconstructiond	Nightly on-device knowledge pipeline; one-shot
+term	gui	com.apple.visualintelligenced	Visual Intelligence; not frozen: WebKit's Live Text waits on it synchronously when the mouse rests on a picture
 flag	gui	com.apple.generativeexperiencesd	Writing Tools runtime; clients respawn it immediately
 flag	gui	com.apple.intelligencecontextd	Apple Intelligence context; clients respawn it immediately
 flag	gui	com.apple.intelligenceflowd	Left running: a freeze hangs clients such as sudo's password sheet
