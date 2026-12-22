@@ -14,7 +14,7 @@
 # - Build tools for esekla's instamp/zakmake flow: boost (boost_program_options), gcc, gnumake,
 #   pkg-config and git, in a per-user profile /etc/profiles/per-user/esekla, not system-wide.
 #   Boost headers (boost.dev) and libraries (boost.out) are found without -I/-L through CPATH and
-#   NIX_LDFLAGS set for esekla only in environment.shellInit.
+#   LIBRARY_PATH set for esekla only in environment.shellInit.
 # - Static web targets: loopback-only nginx on 127.0.0.1:8088, the same listener the Mailman branch
 #   uses (nixos/vps-hub/mailman.nix); the listen settings use lib.mkDefault so both branches merge.
 #   Placeholder pages are served from /srv/maynardchess/dev (dev.maynardchess.club) and
@@ -94,14 +94,14 @@ in
     "C ${webRoot}/prod/index.html 0644 esekla users - ${placeholder "prod"}"
   ];
 
-  # NixOS does not source /etc/profile.d, so this goes into /etc/set-environment, which login
-  # shells and ssh commands read. Only esekla gets these. The gcc wrapper turns CPATH into
-  # -isystem and NIX_LDFLAGS into -L and -rpath, so plain "g++ x.cpp -lboost_program_options"
+  # NixOS does not source /etc/profile.d, so this goes into /etc/profile and /etc/zshenv, which login shells read. Only esekla gets these. gcc reads CPATH for headers and LIBRARY_PATH for libraries, so plain "g++ x.cpp -lboost_program_options"
   # finds the Boost headers and library, and the binary runs without LD_LIBRARY_PATH.
   environment.shellInit = ''
     if [ "$(id -un)" = esekla ] && [ -d /etc/profiles/per-user/esekla/include ]; then
       export CPATH="/etc/profiles/per-user/esekla/include''${CPATH:+:$CPATH}"
-      export NIX_LDFLAGS="-L/etc/profiles/per-user/esekla/lib -rpath /etc/profiles/per-user/esekla/lib''${NIX_LDFLAGS:+ $NIX_LDFLAGS}"
+      # LIBRARY_PATH, not NIX_LDFLAGS: this gcc wrapper only reads NIX_LDFLAGS when it is built
+      # for a cross role. gcc honours LIBRARY_PATH, and the ld wrapper records it in RUNPATH.
+      export LIBRARY_PATH="/etc/profiles/per-user/esekla/lib''${LIBRARY_PATH:+:$LIBRARY_PATH}"
       export PKG_CONFIG_PATH="/etc/profiles/per-user/esekla/lib/pkgconfig''${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
     fi
   '';
