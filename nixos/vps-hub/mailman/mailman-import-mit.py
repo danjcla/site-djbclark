@@ -96,7 +96,7 @@ def run_mm(cmd, **kw):
                           capture_output=True, **kw)
 
 
-lists = run_mm([mailman, "lists", "--bare"]).stdout.split()
+lists = run_mm([mailman, "lists"]).stdout.split()
 if args.list not in [x.strip().lower() for x in lists]:
     run_mm([mailman, "create", "-no-notify", args.list])
     print(f"created {args.list}")

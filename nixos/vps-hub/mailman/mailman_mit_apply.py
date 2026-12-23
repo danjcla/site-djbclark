@@ -50,7 +50,7 @@ def _ensure_role(mlist, email, role, display_name=""):
     roster = mlist.get_roster(role)
     member = roster.get_member(email.lower())
     if member is None:
-        member = mlist.subscribe(_addr(email, display_name), role)
+        member = mlist.subscribe(_addr(email, display_name), role, send_welcome_message=False)
         return member, True
     return member, False
 
