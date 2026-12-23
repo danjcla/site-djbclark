@@ -582,6 +582,8 @@ LOOPBACK_ONLY_PORTS = {
 }
 LOOPBACK_ADDRS = {"127.0.0.1", "::1"}
 STAGED_REQUIRED_PORTS = {"9119", "18790", "18791", "4000", "5433", "8890", "18796", "18800", "18802", "18805"}
+LITELLM_WAIVED_PORTS = frozenset({"4000", "5433"})
+VPS_HUB_LITELLM_UNITS = ("litellm.service", "litellm-postgres.service")
 HELD_PRE_CUTOVER_PORTS = {"14011", "14012", "18765"}
 
 REQUIRED_PRESERVED_SERVE_ROUTES = {
@@ -898,6 +900,9 @@ def check_parity(
     pre_release_target: dict[str, Any] | None = None,
     shortwave_receipts: dict[str, Any] | None = None,
     shortwave_receipt_root: Path | None = None,
+    waive_litellm: str | None = None,
+    waive_bot_screen: str | None = None,
+    litellm_gate_evidence: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     gaps: list[str] = []
     unverifiable: list[str] = []
@@ -926,7 +931,10 @@ def check_parity(
         "external_skills": bool((baseline.get("external_skills") or {}).get("present")),
         "bailian": bool((baseline.get("bailian") or {}).get("present")),
     }
+    effective_pg_parity = require_pg_parity and not waive_litellm
     if require_source_surfaces is not None:
+        if waive_litellm:
+            require_source_surfaces = set(require_source_surfaces) - {"litellm_pg"}
         for sname in sorted(require_source_surfaces):
             if sname in surface_present and not surface_present[sname]:
                 unverifiable.append(f"required source surface '{sname}' absent/unreachable in baseline (refusing vacuous parity)")
@@ -1418,6 +1426,20 @@ def check_parity(
             if ust.get("result") == "failed":
                 gaps.append(f"oneshot unit {oneshot} last Result=failed post-cutover")
 
+    if not waive_litellm and target.get("platform") == "nixos" and stage in ("staged", "pre-release", "post-cutover"):
+        for u in VPS_HUB_LITELLM_UNITS:
+            ust = t_svcs.get(u) or {}
+            if not ust.get("probe_ok", False):
+                unverifiable.append(f"target systemd unit {u} status unverifiable")
+            elif not ust.get("running") and str(ust.get("active_state") or "").strip().lower() != "active":
+                gaps.append(f"vps-hub LiteLLM unit {u} MUST be active/running (stage={stage})")
+
+    if not waive_litellm and stage == "post-cutover":
+        if not isinstance(litellm_gate_evidence, dict):
+            gaps.append("post-cutover parity REQUIRES litellm-gate evidence (--litellm-gate-json) when LiteLLM is not waived")
+        elif not litellm_gate_evidence.get("ok"):
+            gaps.append(f"litellm-gate evidence failed on vps-hub cutover path: {litellm_gate_evidence!r}")
+
     if target.get("platform") == "nixos":
         tgt_host_tz = target.get("host_timezone")
         if not tgt_host_tz:
@@ -1441,6 +1463,8 @@ def check_parity(
     else:
         listeners = (target.get("listeners_meta") or {}).get("ports", {})
         required_ports = set(STAGED_REQUIRED_PORTS)
+        if waive_litellm:
+            required_ports -= set(LITELLM_WAIVED_PORTS)
         if stage == "post-cutover":
             required_ports |= HELD_PRE_CUTOVER_PORTS
         for p in sorted(required_ports, key=int):
@@ -1500,7 +1524,7 @@ def check_parity(
         gaps.append("signal-cli-hermes.service MUST be running on 127.0.0.1:18765 post-cutover")
 
     # 14. LiteLLM PostgreSQL :5433 — dump_sha256 binding + exact all-table & selected-table snapshot parity (repro #5 & supp A3)
-    if require_pg_parity:
+    if effective_pg_parity:
         b_pg = baseline.get("litellm_pg", {})
         t_pg = target.get("litellm_pg", {})
         if b_pg.get("reachable"):
@@ -1777,10 +1801,29 @@ def check_parity(
             gaps.append(f"S1 Hermes checkpoint {s1_post_checkpoint_id} did not advance past cutover baseline {s1_min_checkpoint_id}")
 
     # 16. Path (a) Linux Bot Screen + MCP tool counts (MANDATORY post-cutover!)
-    if require_bot_screen or stage == "post-cutover":
+    if not waive_bot_screen and (require_bot_screen or stage == "post-cutover"):
         bs = target.get("bot_screen", {})
         if not bs.get("ok"):
             gaps.append(f"vps-hub Bot Screen / computer_use missing binaries: {', '.join(bs.get('missing', ['unknown']))}")
+
+    recorded_waivers: dict[str, Any] = {}
+    if waive_litellm:
+        recorded_waivers["litellm"] = {
+            "host": "vps-hub",
+            "reason": waive_litellm,
+            "relaxed": [
+                "listener_ports_4000_5433",
+                "litellm_pg_snapshot_parity",
+                "vps_hub_litellm_unit_active",
+                "post_cutover_litellm_gate_evidence",
+            ],
+        }
+    if waive_bot_screen:
+        recorded_waivers["bot_screen"] = {
+            "host": "vps-hub",
+            "reason": waive_bot_screen,
+            "relaxed": ["linux_bot_screen_cua_driver"],
+        }
 
     if stage == "post-cutover" and mcp_tool_counts is None:
         gaps.append("post-cutover parity REQUIRES hermes mcp test tool-count evidence (--mcp-test-output)")
@@ -1792,7 +1835,7 @@ def check_parity(
             elif got < min_tools:
                 gaps.append(f"MCP server {srv} returned {got} tools (< baseline {min_tools})")
 
-    return {
+    out: dict[str, Any] = {
         "ok": len(gaps) == 0 and len(unverifiable) == 0,
         "unverifiable": unverifiable,
         "baseline_host": baseline.get("hostname"),
@@ -1808,6 +1851,17 @@ def check_parity(
             "sqlite_dbs": len(b_dbs),
         },
     }
+    if recorded_waivers:
+        out["waivers"] = recorded_waivers
+        out["waivers_receipt"] = seal_receipt(
+            {
+                "schema_version": 1,
+                "stage": stage,
+                "run_id": target.get("run_id") or baseline.get("run_id"),
+                "waivers": recorded_waivers,
+            }
+        )
+    return out
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1844,7 +1898,32 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--pre-release-target", type=Path, help="Sealed target capture from pre-release parity")
     parser.add_argument("--allow-absent-source-surface", action="append", default=[], help="Explicitly waive a required source surface")
     parser.add_argument("--skip-external-inventory-check", action="store_true", help="Waive mandatory external-state.json v2 input in offline fixtures")
+    parser.add_argument(
+        "--waive-litellm",
+        metavar="REASON",
+        default=None,
+        help="Operator-recorded non-gating LiteLLM waiver on vps-hub (pre-release/post-cutover/staged); emitted in result JSON + sealed receipt",
+    )
+    parser.add_argument(
+        "--waive-bot-screen",
+        metavar="REASON",
+        default=None,
+        help="Operator-recorded non-gating Bot Screen / cua-driver waiver on vps-hub; emitted in result JSON + sealed receipt",
+    )
+    parser.add_argument(
+        "--litellm-gate-json",
+        type=Path,
+        default=None,
+        help="Sealed litellm-gate-check JSON artifact required at post-cutover when LiteLLM is not waived",
+    )
     args = parser.parse_args(argv)
+
+    if args.waive_litellm is not None and not str(args.waive_litellm).strip():
+        print(json.dumps({"ok": False, "unverifiable": ["--waive-litellm REASON must be non-empty"], "gaps": []}))
+        return 2
+    if args.waive_bot_screen is not None and not str(args.waive_bot_screen).strip():
+        print(json.dumps({"ok": False, "unverifiable": ["--waive-bot-screen REASON must be non-empty"], "gaps": []}))
+        return 2
 
     # M-c & N3: Final stages (pre-release, post-cutover) MUST reject any bypass/skip/cap-weakening flag with exit 2!
     if args.stage in ("pre-release", "post-cutover"):
@@ -1979,6 +2058,14 @@ def main(argv: list[str] | None = None) -> int:
                 print(json.dumps({"ok": False, "unverifiable": [f"cannot read {label}: {exc}"], "gaps": []}))
                 return 2
 
+    litellm_gate_evidence = None
+    if args.litellm_gate_json is not None:
+        try:
+            litellm_gate_evidence = json.loads(args.litellm_gate_json.read_text(encoding="utf-8"))
+        except Exception as exc:
+            print(json.dumps({"ok": False, "unverifiable": [f"cannot read litellm-gate-json: {exc}"], "gaps": []}))
+            return 2
+
     req_surfaces = {"signal_state", "litellm_pg", "basic_memory", "arxiv_papers", "external_skills", "bailian"} - set(args.allow_absent_source_surface)
     try:
         result = check_parity(
@@ -2010,6 +2097,9 @@ def main(argv: list[str] | None = None) -> int:
             require_external_inventory=not args.skip_external_inventory_check,
             cron_receipts=cron_rec,
             cutover_started_at_utc=args.cutover_started_at_utc,
+            waive_litellm=(str(args.waive_litellm).strip() if args.waive_litellm else None),
+            waive_bot_screen=(str(args.waive_bot_screen).strip() if args.waive_bot_screen else None),
+            litellm_gate_evidence=litellm_gate_evidence,
             **evidence,
         )
     except Exception as exc:

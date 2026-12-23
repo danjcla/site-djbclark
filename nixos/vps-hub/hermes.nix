@@ -15,6 +15,23 @@ let
   python = pkgs.python314;
   loopback = "127.0.0.1";
   address = cfg.tailnetAddress;
+  # Pip-wheel entrypoints under ${runtimeBin} need host libc helpers outside their venv.
+  pipWheelLdLibraryPath = lib.makeLibraryPath [
+    pkgs.stdenv.cc.cc.lib
+    pkgs.zlib
+    pkgs.zstd
+    pkgs.openssl
+  ];
+  prismaQueryEngine = "${migration}/prisma-engines/query-engine";
+  prismaSchemaEngine = "${migration}/prisma-engines/schema-engine";
+  prismaEngineExports = ''
+    if [ ! -x ${prismaQueryEngine} ] || [ ! -x ${prismaSchemaEngine} ]; then
+      echo 'Staged Prisma engines missing; need executable query-engine and schema-engine under ${migration}/prisma-engines/' >&2
+      exit 1
+    fi
+    export PRISMA_QUERY_ENGINE_BINARY=${prismaQueryEngine}
+    export PRISMA_SCHEMA_ENGINE_BINARY=${prismaSchemaEngine}
+  '';
   tailscale = config.services.tailscale.package;
   funnel = pkgs.writeShellScriptBin "hermes-funnel" ''
     exec ${python}/bin/python3 ${./hermes-funnel.py} ${tailscale}/bin/tailscale "$@"
@@ -97,6 +114,7 @@ let
         DBUS_SESSION_BUS_ADDRESS = "unix:path=/run/agent-session-bus/bus";
         TZ = "America/New_York";
         SSL_CERT_FILE = "/etc/ssl/certs/ca-certificates.crt";
+        LD_LIBRARY_PATH = pipWheelLdLibraryPath;
       } // environment;
       serviceConfig = {
         ExecStart = start;
@@ -270,7 +288,6 @@ in
         conditions = activation ++ [ "${hermesHome}/config.yaml" ];
         dependencies = [ "agent-session-bus.service" "litellm.service" "hermes-bot-screen.service" ];
         environment = {
-          LD_LIBRARY_PATH = lib.makeLibraryPath [ pkgs.zstd ];
           DISPLAY = ":90";
           XAUTHORITY = "/run/hermes-bot-screen/Xauthority";
         };
@@ -290,6 +307,7 @@ in
           (runtime "mcp-proxy") "--host" loopback "--port" "18790" "--pass-environment"
           "--" (runtime "hermes-mcp-plus")
         ];
+        environment.HERMES_BIN = runtime "hermes";
       };
       hermes-mcp-auth = service {
         name = "mcp-auth";
@@ -375,8 +393,13 @@ in
           + ''
             export DATABASE_URL="$LITELLM_DATABASE_URL"
           ''
+          + prismaEngineExports
           + command [ (runtime "litellm") "--config" "${home}/.litellm/config.yaml" "--host" loopback "--port" "4000" ];
-        conditions = staging ++ [ "${home}/.litellm/config.yaml" ];
+        conditions = staging ++ [
+          "${home}/.litellm/config.yaml"
+          prismaQueryEngine
+          prismaSchemaEngine
+        ];
         dependencies = [ "litellm-postgres.service" ];
       };
       basic-memory-mcp = service {
@@ -439,7 +462,6 @@ in
         command = command [ "${python}/bin/python3" "${casProbe}" ];
         conditions = [ ];
         autoStart = false;
-        environment.LD_LIBRARY_PATH = lib.makeLibraryPath [ pkgs.zstd ];
         configOverrides = {
           Type = "oneshot";
           Restart = "no";

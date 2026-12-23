@@ -876,6 +876,7 @@ def test_full_parity_blocks_every_adversary_candidate(tmp_path: Path):
         cutover_started_at_utc=cutover_ts, activation_evidence=ready,
         pre_release_target=pre_target, enforce_freshness=True,
         post_external_inventory=external_inventory(env_ts),
+        litellm_gate_evidence={"ok": True},
     )
 
     def post_check(baseline=post_src, target=post_tgt, **overrides):
@@ -1096,6 +1097,106 @@ def test_baseline_compare_only_non_vacuous():
     probe_fail["services"]["com.djbclark.saner-mcp-auth"]["probe_ok"] = False
     assert mod.compare_baselines(good, probe_fail, ["saner-mcp"])[0] == 2
     assert mod.compare_baselines(good, good, ["typo-group"])[0] == 2
+
+
+def test_operator_recorded_litellm_and_bot_screen_waivers(tmp_path: Path):
+    parity_mod = _load_script("hermes-migrate-parity")
+    sha = "a" * 64
+    file_entry = {"sha256": sha, "mode": "0600", "type": "file"}
+    transforms = dict(parity_mod.DEFAULT_PLATFORM_TRANSFORMS)
+    services = {
+        u: {
+            "probe_ok": True,
+            "load_state": "loaded",
+            "user": "djbclark",
+            "running": u not in parity_mod.STAGED_HELD_NIXOS_UNITS,
+            "active_state": "inactive" if u in parity_mod.STAGED_HELD_NIXOS_UNITS else "active",
+            "tz": "America/New_York",
+            "tz_source": "proc_environ",
+        }
+        for u in parity_mod.REQUIRED_LOADED_NIXOS_UNITS
+    }
+    listeners = {
+        p: (["100.82.208.87"] if p == "9119" else ["127.0.0.1"])
+        for p in ("9119", "18790", "18791", "5433", "8890", "18796", "18800", "18802", "18805")
+    }
+
+    def _snap(host: str, platform: str, pg_dump: str) -> dict:
+        return {
+            "schema": 4,
+            "hostname": host,
+            "platform": platform,
+            "run_id": "waiver-test-run",
+            "tree_manifest": {"only.txt": dict(file_entry)},
+            "git_worktree": {"present": False, "error": None},
+            "auth": {"parse_error": None},
+            "config": {"parse_error": None},
+            "cron": {"parse_error": None, "jobs": {}},
+            "sqlite_dbs": {},
+            "sensitive_file_modes": {},
+            "services": dict(services),
+            "listeners_probe_ok": True,
+            "listeners_meta": {"ports": dict(listeners)},
+            "tailscale_serve": {"ok": True, "routes": {"443": {"/": "http://127.0.0.1:8642"}, "7263": {"/": "http://127.0.0.1:7263"}}},
+            "paseo_hermes_provider": {"explicit_enabled": False},
+            "host_timezone": "UTC" if platform == "nixos" else "America/New_York",
+            "bot_screen": {"ok": False, "missing": ["cua-driver"]},
+            "litellm_pg": {
+                "reachable": True,
+                "dump_sha256": pg_dump,
+                "public_table_count": 1,
+                "public_tables_sha256": sha,
+                "selected_row_counts": {"t": 1},
+                "all_table_row_counts": {"t": 1},
+            },
+            "signal_state": {"present": True, "files": {}},
+            "basic_memory": {"present": True},
+            "arxiv_papers": {"present": True},
+            "external_skills": {"present": True},
+            "bailian": {"present": True},
+        }
+
+    base = _snap("bigmac", "macos", "pg-dump-base")
+    tgt = _snap("vps-hub", "nixos", "pg-dump-other")
+    waive_litellm = "operator ruling 2026-12-21: LiteLLM on vps-hub NON-GATING for this cutover"
+    waive_bot = "operator ruling 2026-12-21: Bot Screen / cua-driver NON-GATING"
+
+    strict = parity_mod.check_parity(
+        base,
+        tgt,
+        manifest_keys=set(),
+        platform_transforms=transforms,
+        stage="staged",
+        require_external_parity=False,
+        require_external_inventory=False,
+        waive_litellm=None,
+        waive_bot_screen=None,
+    )
+    assert strict["ok"] is False
+    assert any("4000" in g or "LiteLLM PG" in g or "litellm.service" in g or "Bot Screen" in g for g in strict["gaps"])
+
+    waived = parity_mod.check_parity(
+        base,
+        tgt,
+        manifest_keys=set(),
+        platform_transforms=transforms,
+        stage="staged",
+        require_external_parity=False,
+        require_external_inventory=False,
+        waive_litellm=waive_litellm,
+        waive_bot_screen=waive_bot,
+    )
+    assert waived["waivers"]["litellm"]["reason"] == waive_litellm
+    assert waived["waivers"]["bot_screen"]["reason"] == waive_bot
+    assert waived["waivers_receipt"]["receipt_sha256"] == parity_mod.compute_receipt_sha256(waived["waivers_receipt"])
+    assert not any("4000" in g or "LiteLLM PG" in g or "litellm.service" in g or "Bot Screen" in g for g in waived["gaps"])
+
+    b_path = tmp_path / "b.json"
+    t_path = tmp_path / "t.json"
+    b_path.write_text(json.dumps(base))
+    t_path.write_text(json.dumps(tgt))
+    assert parity_mod.main(["--baseline", str(b_path), "--target", str(t_path), "--waive-litellm", "   "]) == 2
+    assert parity_mod.main(["--baseline", str(b_path), "--target", str(t_path), "--stage", "pre-release", "--skip-pg-parity"]) == 2
 
 
 def test_endpoints_dashboard_signing_secret_status_and_litellm_gate(tmp_path: Path):
