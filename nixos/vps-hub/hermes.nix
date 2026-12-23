@@ -444,6 +444,11 @@ in
       };
       hermes-bot-screen = service {
         name = "bot-screen";
+        # cua-driver is a staged, reviewed entrypoint (hermes-staging.md). Until it is
+        # supplied, stay inactive instead of crash-looping: the failing restarts made
+        # switch-to-configuration (and so nixos-upgrade) exit 4. Bot Screen / cua-driver
+        # is operator-ruled non-gating for parity (e2868b5).
+        conditions = staging ++ [ (runtime "cua-driver") ];
         command = ''
           export PATH=${runtimeBin}:"$PATH"
           for executable in Xvnc xfwm4 xfce4-panel xfdesktop xfsettingsd dbus-run-session \
