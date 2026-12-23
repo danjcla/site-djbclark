@@ -23,6 +23,7 @@
     ./hermes.nix
     ./zak-imap2blog.nix
     ./mailman.nix
+    ./matrix.nix
     ../modules/google-proxy.nix
   ];
 
