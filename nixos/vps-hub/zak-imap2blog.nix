@@ -5,7 +5,10 @@
 # - Dovecot 2.4 (nixpkgs 26.05 default; the locked nixpkgs has 2.4.5) with the Maildir settings
 #   imap2blog expects: mail_driver = maildir, mail_path = ~/Maildir, mailbox_list_layout = fs,
 #   maildir_broken_filename_sizes = yes (Zak's notes for /etc/dovecot/conf.d/10-mail).
-#   IMAP listens on loopback only (127.0.0.1/::1 port 143) and is reached through an SSH tunnel.
+#   IMAPS listens on loopback only (127.0.0.1/::1 port 993) and is reached through an SSH tunnel;
+#   plaintext IMAP (143) is disabled and TLS is required (Zak, 2026-12-22). The TLS certificate is a
+#   long-lived self-signed one for localhost/127.0.0.1/::1, generated once on the host by
+#   zak-dovecot-imaps-cert.service, because clients connect to 127.0.0.1 through the tunnel.
 #   No public or tailnet IMAP/IMAPS port is opened and the firewall is untouched: maynardchess.club
 #   DNS is not pointed here, and whether the pipeline needs SMTP (and so mail DNS) is still open.
 #   No SMTP/Postfix here (the Mailman branch adds Postfix on TCP 25 separately).
@@ -31,6 +34,7 @@
 }:
 
 let
+  imapsCertDir = "/var/lib/zak-dovecot-imaps";
   webRoot = "/srv/maynardchess";
   webPort = 8088;
   prodWebPort = 8089;
@@ -125,10 +129,55 @@ in
       mail_path = "~/Maildir";
       mailbox_list_layout = "fs";
       maildir_broken_filename_sizes = true;
-      # Plain IMAP on loopback only, so no certificate is needed yet.
-      ssl = "no";
-      auth_allow_cleartext = true;
+      # Encrypted IMAP only (Zak, 2026-12-22): TLS required, IMAPS on 993, plaintext 143 off.
+      ssl = "required";
+      ssl_server_cert_file = "${imapsCertDir}/cert.pem";
+      ssl_server_key_file = "${imapsCertDir}/key.pem";
+      # Passwords only travel inside TLS now.
+      auth_allow_cleartext = false;
+      service = [
+        {
+          _section.name = "imap-login";
+          "inet_listener imap".port = 0;
+          "inet_listener imaps" = {
+            port = 993;
+            ssl = true;
+          };
+        }
+      ];
     };
+  };
+
+  # Self-signed IMAPS certificate, created once and kept across rebuilds so Zak's Thunderbird
+  # exception stays valid. Root-only directory; Dovecot reads the key as root at startup.
+  systemd.services.zak-dovecot-imaps-cert = {
+    description = "Generate the self-signed Dovecot IMAPS certificate for localhost (once)";
+    wantedBy = [ "multi-user.target" ];
+    before = [ "dovecot.service" ];
+    requiredBy = [ "dovecot.service" ];
+    path = [ pkgs.openssl ];
+    serviceConfig = {
+      Type = "oneshot";
+      RemainAfterExit = true;
+      UMask = "0077";
+    };
+    script = ''
+      dir=${imapsCertDir}
+      install -d -m 0700 -o root -g root "$dir"
+      if [ ! -s "$dir/cert.pem" ] || [ ! -s "$dir/key.pem" ]; then
+        openssl req -x509 -newkey rsa:4096 -sha256 -nodes -days 3650 \
+          -subj "/CN=localhost" \
+          -addext "subjectAltName=DNS:localhost,IP:127.0.0.1,IP:::1" \
+          -addext "basicConstraints=critical,CA:FALSE" \
+          -addext "keyUsage=critical,digitalSignature,keyEncipherment" \
+          -addext "extendedKeyUsage=serverAuth" \
+          -keyout "$dir/key.pem.new" -out "$dir/cert.pem.new"
+        chmod 0600 "$dir/key.pem.new"
+        chmod 0644 "$dir/cert.pem.new"
+        mv "$dir/key.pem.new" "$dir/key.pem"
+        mv "$dir/cert.pem.new" "$dir/cert.pem"
+      fi
+    '';
   };
 
   # Loopback only, same listener as the Mailman branch (lib.mkDefault so the two merge cleanly).

@@ -174,12 +174,12 @@
     extraConfig = ''
       PerSourcePenaltyExemptList 100.64.0.0/10,fd7a:115c:a1e0::/48
       # Zak DonGia's account (Daniel approved 2026-12-21): no agent forwarding or tunnels, and
-      # local TCP forwarding only to the loopback IMAP (143) and static site preview (8088).
+      # local TCP forwarding only to the loopback IMAPS (993) and static site preview (8088).
       Match User esekla
         AllowAgentForwarding no
         PermitTunnel no
         AllowTcpForwarding local
-        PermitOpen 127.0.0.1:143 127.0.0.1:8088 127.0.0.1:8089 [::1]:143 [::1]:8088 [::1]:8089
+        PermitOpen 127.0.0.1:993 127.0.0.1:8088 127.0.0.1:8089 [::1]:993 [::1]:8088 [::1]:8089
     '';
   };
 
