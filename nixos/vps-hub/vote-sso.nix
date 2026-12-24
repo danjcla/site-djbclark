@@ -18,19 +18,90 @@ let
   credDir = "/etc/credstore/vote-sso";
   dataDir = "/var/lib/vote-sso";
   tunnelToken = "/etc/credstore/cloudflared-vote-sso-token";
+
+  defaultPostgresqlConf = pkgs.writeText "vote-sso-postgresql.conf" ''
+    # Patroni-ready PostgreSQL 16 settings for the single node on vps-hub.
+    listen_addresses = '*'
+    data_directory = '/var/lib/postgresql/data'
+
+    # --- replication prerequisites (Patroni) ---
+    wal_level = replica
+    max_wal_senders = 10
+    max_replication_slots = 10
+    wal_keep_size = 1GB
+    hot_standby = on
+    wal_log_hints = on
+    max_slot_wal_keep_size = 4GB
+
+    # --- durability: ACID ---
+    fsync = on
+    synchronous_commit = on
+    full_page_writes = on
+
+    # --- sizing for vps-hub (24 GB RAM shared) ---
+    shared_buffers = 512MB
+    effective_cache_size = 1536MB
+    work_mem = 8MB
+    maintenance_work_mem = 128MB
+    max_connections = 200
+  '';
+
+  defaultPgHbaExtraConf = pkgs.writeText "vote-sso-pg_hba.patroni-ready.conf" ''
+    # Appended to pg_hba.conf by postgres/init/00-hba.sh on first start.
+    # Local/container network access
+    host    all             all             10.0.0.0/8              scram-sha-256
+    host    all             all             172.16.0.0/12           scram-sha-256
+    # Future Patroni peers (fill in the tailnet or private IPs of nodes 2 and 3)
+    # host    replication     replicator      <node2-ip>/32           scram-sha-256
+    # host    replication     replicator      <node3-ip>/32           scram-sha-256
+  '';
+
+  defaultInitHbaSh = pkgs.writeText "vote-sso-00-hba.sh" ''
+    #!/bin/sh
+    set -eu
+    cat /etc/postgresql/pg_hba.conf.extra >> "$PGDATA/pg_hba.conf"
+  '';
+
+  defaultInitDatabasesSh = pkgs.writeText "vote-sso-01-databases.sh" ''
+    #!/bin/sh
+    # Creates one role + database per app, plus the future replication role.
+    set -eu
+    psql -v ON_ERROR_STOP=1 --username "$POSTGRES_USER" --dbname postgres \
+      -v ak="$AUTHENTIK_DB_PASSWORD" -v fi="$FIDER_FI_DB_PASSWORD" \
+      -v fd="$FIDER_FIEFD_DB_PASSWORD" -v cw="$CHATWOOT_DB_PASSWORD" -v rp="$REPLICATOR_PASSWORD" <<'SQL'
+    CREATE ROLE authentik   LOGIN PASSWORD :'ak';
+    CREATE ROLE fider_fi    LOGIN PASSWORD :'fi';
+    CREATE ROLE fider_fiefd LOGIN PASSWORD :'fd';
+    CREATE ROLE chatwoot    LOGIN PASSWORD :'cw';
+    CREATE ROLE replicator  LOGIN REPLICATION PASSWORD :'rp';
+    CREATE DATABASE authentik   OWNER authentik;
+    CREATE DATABASE fider_fi    OWNER fider_fi;
+    CREATE DATABASE fider_fiefd OWNER fider_fiefd;
+    CREATE DATABASE chatwoot    OWNER chatwoot;
+    SQL
+    for db in chatwoot; do
+      psql -v ON_ERROR_STOP=1 --username "$POSTGRES_USER" --dbname "$db" -c "CREATE EXTENSION IF NOT EXISTS vector; CREATE EXTENSION IF NOT EXISTS pg_trgm; CREATE EXTENSION IF NOT EXISTS pgcrypto; CREATE EXTENSION IF NOT EXISTS pg_stat_statements;"
+    done
+  '';
 in
 {
   systemd.tmpfiles.rules = [
     "d ${dataDir} 0750 root root -"
     "d ${dataDir}/postgres 0700 999 999 -"
     "d ${dataDir}/authentik 0755 root root -"
-    "d ${dataDir}/authentik/media 0755 1000 1000 -"
+    "d ${dataDir}/authentik/data 0755 1000 1000 -"
+    "d ${dataDir}/authentik/data/media 0755 1000 1000 -"
     "d ${dataDir}/authentik/templates 0755 1000 1000 -"
     "d ${dataDir}/authentik/blueprints 0755 root root -"
     "d ${dataDir}/chatwoot-storage 0755 root root -"
     "d ${dataDir}/chatwoot-redis 0755 root root -"
     "d ${dataDir}/config 0755 root root -"
     "d ${dataDir}/config/init 0755 root root -"
+    # Seed PostgreSQL config and first-boot init scripts only when missing so host edits stay intact.
+    "C ${dataDir}/config/postgresql.conf 0644 root root - ${defaultPostgresqlConf}"
+    "C ${dataDir}/config/pg_hba.patroni-ready.conf 0644 root root - ${defaultPgHbaExtraConf}"
+    "C ${dataDir}/config/init/00-hba.sh 0755 root root - ${defaultInitHbaSh}"
+    "C ${dataDir}/config/init/01-databases.sh 0755 root root - ${defaultInitDatabasesSh}"
   ];
 
   systemd.services.podman-network-vote-sso = {
@@ -77,7 +148,7 @@ in
         cmd = [ "server" ];
         ports = [ "127.0.0.1:9000:9000" ];
         volumes = [
-          "${dataDir}/authentik/media:/media"
+          "${dataDir}/authentik/data:/data"
           "${dataDir}/authentik/templates:/templates"
           "${dataDir}/authentik/blueprints:/blueprints/custom:ro"
         ];
@@ -102,7 +173,7 @@ in
         cmd = [ "worker" ];
         user = "root";
         volumes = [
-          "${dataDir}/authentik/media:/media"
+          "${dataDir}/authentik/data:/data"
           "${dataDir}/authentik/templates:/templates"
           "${dataDir}/authentik/blueprints:/blueprints/custom:ro"
         ];
