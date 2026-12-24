@@ -22,6 +22,9 @@ let
             if "Authorization" in self.headers:
                 self.send_error(500, "frontend passed the authorization header upstream")
                 return
+            if self.path == "/mcp" and not self.headers["Host"].startswith("127.0.0.1:"):
+                self.send_error(421, "Invalid Host header")
+                return
             self.send_response(200)
             self.end_headers()
             self.wfile.write(("synthetic upstream " + self.path).encode())
@@ -220,6 +223,10 @@ pkgs.testers.runNixOSTest {
         machine.succeed(f"journalctl -b -u {unit} | grep -F 'Broker returned an empty value'")
         machine.fail(f"curl -fsS {url}")
         machine.succeed(f"systemctl reset-failed {unit}; rm /run/hermes-ci-empty-broker; systemctl start {unit}")
+
+    # Funnel requests carry the public Host, with or without the mount prefix.
+    for path in ("/", "/mcp", "/hermes-mcp", "/hermes-mcp/mcp"):
+        machine.wait_until_succeeds(f"curl -fsS -H 'Authorization: Bearer ci-hermes-mcp-token' -H 'Host: vps-hub.example.ts.net:8443' http://127.0.0.1:18791{path} | grep -Fx 'synthetic upstream /mcp'")
 
     # Exercise rollback A/B against a persistent synthetic Funnel route.
     machine.succeed("install -d -o djbclark /run/hermes-ci-tailscale")

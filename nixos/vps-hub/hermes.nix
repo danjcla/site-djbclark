@@ -152,11 +152,20 @@ let
           @authorized header Authorization "Bearer {${dollar}${token}}"
           handle @authorized {
             ${lib.optionalString mcp ''
-              @funnel path /hermes-mcp
-              rewrite @funnel /mcp
+              # Tailscale strips the --set-path mount before proxying, so the
+              # public /hermes-mcp arrives as / and /hermes-mcp/mcp as /mcp.
+              # Direct loopback callers may still send the prefix.
+              @bare path / /hermes-mcp
+              rewrite @bare /mcp
+              @prefixed path /hermes-mcp/*
+              uri @prefixed strip_prefix /hermes-mcp
             ''}
             reverse_proxy http://${loopback}:${toString upstream} {
               header_up -Authorization
+              ${lib.optionalString mcp ''
+                # mcp-proxy answers 421 to the public Funnel Host header.
+                header_up Host {upstream_hostport}
+              ''}
               flush_interval -1
             }
           }

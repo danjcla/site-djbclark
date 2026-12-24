@@ -41,8 +41,8 @@ in
     wants = [ "tailscaled.service" ];
     wantedBy = [ "multi-user.target" ];
     serviceConfig = {
+      # No RemainAfterExit: an active oneshot would make the timer's start a no-op.
       Type = "oneshot";
-      RemainAfterExit = true;
       ExecStart = "${applyScript}";
     };
   };
