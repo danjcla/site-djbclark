@@ -24,6 +24,7 @@
     ./zak-imap2blog.nix
     ./mailman.nix
     ./matrix.nix
+    ./vote-sso.nix
     ../modules/google-proxy.nix
   ];
 
