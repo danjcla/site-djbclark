@@ -1199,6 +1199,103 @@ def test_operator_recorded_litellm_and_bot_screen_waivers(tmp_path: Path):
     assert parity_mod.main(["--baseline", str(b_path), "--target", str(t_path), "--stage", "pre-release", "--skip-pg-parity"]) == 2
 
 
+def test_operator_recorded_runtime_churn_waiver(tmp_path: Path):
+    parity_mod = _load_script("hermes-migrate-parity")
+    sha = "a" * 64
+    file_entry = {"sha256": sha, "mode": "0600", "type": "file", "owner_class": "self"}
+    transforms = dict(parity_mod.DEFAULT_PLATFORM_TRANSFORMS)
+    reason = "operator ruling 2026-12-24: RUNTIME-MANAGED paths NON-GATING on vps-hub"
+    common = dict(
+        manifest_keys=set(),
+        platform_transforms=transforms,
+        stage="staged",
+        require_external_parity=False,
+        require_external_inventory=False,
+        waive_litellm=reason,
+        waive_bot_screen=reason,
+    )
+
+    assert parity_mod.is_runtime_churn_managed_path("runtime/provider-plugins/p1/index.js")
+    assert parity_mod.is_runtime_churn_managed_path("profiles/default/cache/plugin-catalog.json")
+    assert parity_mod.is_runtime_churn_managed_path(".hermes-update-in-progress.tmp")
+    assert not parity_mod.is_runtime_churn_managed_path("config.yaml")
+
+    services = {
+        u: {
+            "probe_ok": True,
+            "load_state": "loaded",
+            "user": "djbclark",
+            "running": u not in parity_mod.STAGED_HELD_NIXOS_UNITS,
+            "active_state": "inactive" if u in parity_mod.STAGED_HELD_NIXOS_UNITS else "active",
+            "tz": "America/New_York",
+            "tz_source": "proc_environ",
+        }
+        for u in parity_mod.REQUIRED_LOADED_NIXOS_UNITS
+    }
+    listeners = {
+        p: (["100.82.208.87"] if p == "9119" else ["127.0.0.1"])
+        for p in ("9119", "18790", "18791", "5433", "8890", "18796", "18800", "18802", "18805")
+    }
+
+    def _snap(host: str, platform: str, tree: dict) -> dict:
+        return {
+            "schema": 4,
+            "hostname": host,
+            "platform": platform,
+            "run_id": "runtime-churn-test",
+            "collected_at_utc": "2026-12-24T12:00:00+00:00",
+            "tree_manifest": tree,
+            "git_worktree": {"is_git_repo": False, "present": False},
+            "auth": {"present": False},
+            "config": {"present": False},
+            "cron": {"parse_error": None, "jobs": {}},
+            "sqlite_dbs": {},
+            "sensitive_file_modes": {},
+            "services": dict(services),
+            "listeners_probe_ok": True,
+            "listeners_meta": {"ports": dict(listeners)},
+            "tailscale_serve": {"ok": True, "routes": {"443": {"/": "http://127.0.0.1:8642"}, "7263": {"/": "http://127.0.0.1:7263"}}},
+            "paseo_hermes_provider": {"explicit_enabled": False},
+            "host_timezone": "UTC" if platform == "nixos" else "America/New_York",
+            "bot_screen": {"ok": True},
+            "litellm_pg": {"reachable": False},
+            "signal_state": {"present": True, "files": {}},
+            "basic_memory": {"present": True},
+            "arxiv_papers": {"present": True},
+            "external_skills": {"present": True},
+            "bailian": {"present": True},
+        }
+
+    base_tree = {"only.txt": dict(file_entry)}
+    runtime_path = "runtime/provider-plugins/pack/a.so"
+    base = _snap("bigmac", "macos", dict(base_tree))
+    tgt = _snap("vps-hub", "nixos", {**base_tree, runtime_path: dict(file_entry)})
+
+    strict = parity_mod.check_parity(base, tgt, waive_runtime_churn=None, **common)
+    assert any(runtime_path in g for g in strict["gaps"])
+
+    waived = parity_mod.check_parity(base, tgt, waive_runtime_churn=reason, **common)
+    assert waived["waivers"]["runtime_churn"]["reason"] == reason
+    assert waived["waivers_receipt"]["receipt_sha256"] == parity_mod.compute_receipt_sha256(waived["waivers_receipt"])
+    assert not any(runtime_path in g for g in waived["gaps"])
+
+    missing_base = {**base_tree, "spawn-ledger.json": dict(file_entry)}
+    miss_src = _snap("bigmac", "macos", missing_base)
+    miss_tgt = _snap("vps-hub", "nixos", dict(base_tree))
+    assert any("spawn-ledger.json" in g for g in parity_mod.check_parity(miss_src, miss_tgt, waive_runtime_churn=None, **common)["gaps"])
+    assert not any("spawn-ledger.json" in g for g in parity_mod.check_parity(miss_src, miss_tgt, waive_runtime_churn=reason, **common)["gaps"])
+
+    still_bad = json.loads(json.dumps(tgt))
+    still_bad["tree_manifest"]["migration-only-state.bin"] = dict(file_entry)
+    assert any("migration-only-state.bin" in g for g in parity_mod.check_parity(base, still_bad, waive_runtime_churn=reason, **common)["gaps"])
+
+    b_path = tmp_path / "b.json"
+    t_path = tmp_path / "t.json"
+    b_path.write_text(json.dumps(base))
+    t_path.write_text(json.dumps(tgt))
+    assert parity_mod.main(["--baseline", str(b_path), "--target", str(t_path), "--waive-runtime-churn", "  "]) == 2
+
+
 def test_endpoints_dashboard_signing_secret_status_and_litellm_gate(tmp_path: Path):
     ep_mod = _load_script("hermes-migrate-endpoints")
     gate_mod = _load_script("litellm-gate-check")
