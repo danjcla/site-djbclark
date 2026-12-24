@@ -344,6 +344,9 @@ hosts:
       - {port: 18804, bind: "127.0.0.1", owner: site, service: firecrawl-mcp, status: planned,
          note: "Loopback child behind the local Firecrawl router."}
       - {port: 18805, bind: "127.0.0.1", owner: site, service: firecrawl-router-open, status: planned}
+      - {port: 21114, bind: "127.0.0.1", owner: site, service: rustdesk-api, status: active,
+         tailscale_serve_port: 21114,
+         note: "lejianwen/rustdesk-api in Podman (nixos/vps-hub/rustdesk-api.nix): RustDesk login and address book. Tailnet HTTPS only, never funnel. Data in /var/lib/rustdesk-api."}
       - {port: 5071, bind: "100.82.208.87", owner: site, service: gradle-build-cache, status: active,
          note: "FosterStack cache v0.3.2 in Podman (podman-gradle-cache.service, nixos/vps-hub/gradle-cache.nix). Tailnet only by address binding. Data in /var/lib/gradle-cache. See docs/gradle-remote-cache.md."}
       - {port: 26369, bind: "public-iface", owner: site, service: google-proxy, status: active,

@@ -14,6 +14,7 @@
     ../modules/tailscale-unstable.nix
     ../modules/users.nix
     ./rustdesk.nix
+    ./rustdesk-api.nix
     ./gradle-cache.nix
     ./tailscale-scoped-dns.nix
     ./sudo-secretspec.nix
