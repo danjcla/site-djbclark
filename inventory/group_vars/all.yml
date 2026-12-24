@@ -124,7 +124,7 @@ tailnet_search_domains:
 # bigmac and retires them on mac. site_agents runs against `localhost` on both
 # Macs, so an inventory-name switch would not work. To move Hermes, change this
 # one value and re-apply site_agents and watchdogd on both hosts.
-site_hermes_host: bigmac
+site_hermes_host: vps-hub
 # Tailnet IPv4 per Mac, keyed by lower-cased short hostname (tailscale status).
 site_tailnet_ipv4:
   mac: 100.75.47.12
