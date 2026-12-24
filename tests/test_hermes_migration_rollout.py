@@ -1343,7 +1343,14 @@ def test_endpoints_dashboard_signing_secret_status_and_litellm_gate(tmp_path: Pa
                     self.end_headers()
                     return
                 req = json.loads(raw.decode("utf-8"))
+                # Session-enforcing backend: only initialize may omit the id it hands out.
+                if req["method"] != "initialize" and self.headers.get("mcp-session-id") != "sess-1":
+                    self.send_response(400)
+                    self.end_headers()
+                    return
                 self.send_response(200)
+                if req["method"] == "initialize":
+                    self.send_header("Mcp-Session-Id", "sess-1")
                 self.end_headers()
                 body = {"jsonrpc": "2.0", "id": req["id"], "result": {"serverInfo": {}} if req["method"] == "initialize" else {"tools": [{"name": "ask_hermes"}]}}
                 self.wfile.write(json.dumps(body).encode())
