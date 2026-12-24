@@ -128,14 +128,17 @@ def check_mcp_endpoint(url: str, bearer: str | None, timeout_s: float = 15.0) ->
         }
 
     auth_headers = {**base_headers, "Authorization": f"Bearer {bearer}"}
-    init_code, _, init_body, init_err = _http_request(url, "POST", auth_headers, init_payload, timeout_s)
+    init_code, init_headers, init_body, init_err = _http_request(url, "POST", auth_headers, init_payload, timeout_s)
     if init_code is None and init_err:
         return {"ok": False, "unverifiable": True, "url": url, "init_error": init_err}
     init_obj = _parse_mcp_json_body(init_body) if init_code == 200 else None
     init_ok = init_code == 200 and isinstance(init_obj, dict) and "result" in init_obj
 
     tools_payload = json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}).encode("utf-8")
-    tools_code, _, tools_body, tools_err = _http_request(url, "POST", auth_headers, tools_payload, timeout_s)
+    # Stateful Streamable HTTP servers answer 400 unless the session is echoed back.
+    session_id = init_headers.get("mcp-session-id")
+    tools_headers = {**auth_headers, "mcp-session-id": session_id} if session_id else auth_headers
+    tools_code, _, tools_body, tools_err = _http_request(url, "POST", tools_headers, tools_payload, timeout_s)
     if tools_code is None and tools_err:
         return {"ok": False, "unverifiable": True, "url": url, "tools_error": tools_err}
     tools_obj = _parse_mcp_json_body(tools_body) if tools_code == 200 else None
