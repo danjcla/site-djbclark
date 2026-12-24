@@ -15,6 +15,7 @@
     ../modules/users.nix
     ./rustdesk.nix
     ./gradle-cache.nix
+    ./tailscale-scoped-dns.nix
     ./sudo-secretspec.nix
     ./briefs.nix
     ./rex.nix
