@@ -148,7 +148,12 @@ def verify(record_path: Path, run: str, *, after_rollback: bool) -> dict:
         raise ValueError(
             "the rehearsed generation must have its exact root-owned Nix GC root"
         )
-    for name in ("gateway.hold", "xai-refresher.hold", "upgrade.hold"):
+    # upgrade.hold blocks every update to the host, so it exists only during a
+    # live rollback and only the after-rollback check requires it.
+    holds = ("gateway.hold", "xai-refresher.hold")
+    if after_rollback:
+        holds += ("upgrade.hold",)
+    for name in holds:
         check_hold(name)
     absent = ("cutover.ready", "funnel.ready")
     if after_rollback:
@@ -156,8 +161,10 @@ def verify(record_path: Path, run: str, *, after_rollback: bool) -> dict:
     for name in absent:
         if os.path.lexists(MIGRATION / name):
             raise ValueError(f"the target permit {name} must be absent")
-    for unit in (*HELD, *UPGRADE):
+    for unit in HELD:
         check_unit(unit, stopped=True)
+    for unit in UPGRADE:
+        check_unit(unit, stopped=after_rollback)
     for unit in STAGED:
         check_unit(unit, stopped=after_rollback and unit != "litellm-postgres.service")
     probe = subprocess.run(
@@ -179,7 +186,7 @@ def main() -> int:
     parser.add_argument(
         "--after-rollback",
         action="store_true",
-        help="also require the staging permit absent and the supporting services stopped",
+        help="also require upgrade.hold, stopped upgrade units, no staging permit and stopped supporting services",
     )
     args = parser.parse_args()
     try:
