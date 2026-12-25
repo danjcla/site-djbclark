@@ -28,6 +28,7 @@ Exit codes: 0 full parity, 1 gap(s) (rollback), 2 unverifiable (hold).
 from __future__ import annotations
 
 import argparse
+import collections
 import datetime as dt
 import fnmatch
 import hashlib
@@ -89,6 +90,74 @@ def is_runtime_churn_managed_path(rel: str) -> bool:
     ):
         return True
     return False
+
+
+# Files a running gateway/scheduler rewrites. Post-cutover only, and content only: a missing file,
+# type change, symlink change or loosened mode still fails.
+LIVE_STATE_PATTERNS = (
+    "auth.json",  # covered by the structured auth compare
+    "channel_directory.json",
+    "cron/jobs.json",  # covered by the per-job cron compare
+    "cron/catch_up_occurrences",
+    "cron/deliveries.db",
+    "cron/executions.db",
+    "cron/ticker_heartbeat",
+    "cron/ticker_last_success",
+    "cron/usage_audit.jsonl",
+    "gateway/discord_nonconversational_messages.json",
+    "gateway/lifecycle_notice_loop.json",
+    "gateway_state.json",
+    "memories/.git/index",
+    "plugin-data/command-tray/state.json",
+    "plugin-data/file-tray/state.json",
+    "sessions/sessions.json",
+    "skills/.usage.json",
+    "state.db",
+    "state/gateway.heartbeat",
+    "state/gateway.lifecycle.json",
+    "state/log-digest-last-run",
+    "state/rich_sent_index.json",
+    "telemetry/shared_metrics/metrics.sqlite3",
+    "profiles/*/cron/ticker_heartbeat",
+    "profiles/*/cron/ticker_last_success",
+    "profiles/*/gateway.lock",
+    "profiles/*/logs/update_receipts/latest.json",
+    "profiles/*/state.db",
+)
+# Entries a running gateway creates; allowed as extras post-cutover.
+LIVE_STATE_NEW_PATTERNS = (
+    "cron/output/*",
+    "cron/.fire-*.lock",
+    "cron/external-workers",
+    "profiles/*/logs/update_receipts/*.json",
+)
+
+
+def _matches_live(rel: str, patterns: tuple[str, ...]) -> bool:
+    # Component-wise, so "*" never crosses "/"; "cron/output/*" alone covers the whole subtree.
+    if rel.startswith("cron/output/"):
+        return "cron/output/*" in patterns
+    parts = rel.split("/")
+    return any(
+        len(pat.split("/")) == len(parts) and all(map(fnmatch.fnmatchcase, parts, pat.split("/")))
+        for pat in patterns
+    )
+
+
+def _without_request_count_growth(base: Any, tgt: Any) -> Any:
+    """Copy of `tgt` with grown request_count counters reset to the baseline value."""
+    if isinstance(base, dict) and isinstance(tgt, dict):
+        out = {}
+        for k, v in tgt.items():
+            b = base.get(k)
+            if k == "request_count" and type(b) is int and type(v) is int and v > b:
+                out[k] = b
+            else:
+                out[k] = _without_request_count_growth(b, v)
+        return out
+    if isinstance(base, list) and isinstance(tgt, list) and len(base) == len(tgt):
+        return [_without_request_count_growth(b, t) for b, t in zip(base, tgt)]
+    return tgt
 
 
 def compute_receipt_sha256(obj: dict[str, Any]) -> str:
@@ -1040,16 +1109,35 @@ def check_parity(
     def _waive_tree_churn(rel: str) -> bool:
         return bool(waive_runtime_churn) and is_runtime_churn_managed_path(rel)
 
+    live_churn = bool(waive_runtime_churn) and stage == "post-cutover"
+
+    def _live_content(rel: str) -> bool:
+        return live_churn and _matches_live(rel, LIVE_STATE_PATTERNS)
+
+    def _live_new(rel: str) -> bool:
+        return live_churn and _matches_live(rel, LIVE_STATE_NEW_PATTERNS)
+
     # 1. Whole-tree ~/.hermes manifest parity (A1 + repro #1 & #2)
     b_tree = baseline["tree_manifest"]
     t_tree = target["tree_manifest"]
     b_sens = baseline["sensitive_file_modes"]
     t_sens = target["sensitive_file_modes"]
 
+    # Output retention rotates old files out: a missing one is waived only while its
+    # job directory still holds at least as many files as the source did.
+    def _output_counts(tree: dict[str, Any]) -> collections.Counter:
+        return collections.Counter(r.rsplit("/", 1)[0] for r in tree if r.startswith("cron/output/"))
+
+    b_outputs, t_outputs = _output_counts(b_tree), _output_counts(t_tree)
+
+    def _rotated_output(rel: str) -> bool:
+        parent = rel.rsplit("/", 1)[0]
+        return live_churn and rel.startswith("cron/output/") and t_outputs[parent] >= b_outputs[parent] > 0
+
     for rel, bent in sorted(b_tree.items()):
         tent = t_tree.get(rel)
         if tent is None:
-            if not _waive_tree_churn(rel):
+            if not _waive_tree_churn(rel) and not _rotated_output(rel):
                 gaps.append(f"missing ~/.hermes entry on target: {rel}")
             continue
         if bent.get("type") != tent.get("type"):
@@ -1065,7 +1153,7 @@ def check_parity(
         tspec = transforms.get(rel)
         if bent.get("type") == "file":
             ok_tf, tf_err = _verify_file_transform(rel, bent, tent, tspec)
-            if not ok_tf and tf_err and not _waive_tree_churn(rel):
+            if not ok_tf and tf_err and not _waive_tree_churn(rel) and not _live_content(rel):
                 gaps.append(tf_err)
         elif bent.get("type") == "symlink":
             if bent.get("link_target_sha256") != tent.get("link_target_sha256"):
@@ -1084,7 +1172,7 @@ def check_parity(
 
     # Repro #1: Reject ANY unexpected extra target tree entry not in baseline or an explicit verified 'add' transform!
     for rel in sorted(set(t_tree.keys()) - set(b_tree.keys())):
-        if _waive_tree_churn(rel):
+        if _waive_tree_churn(rel) or _live_new(rel):
             continue
         tspec = transforms.get(rel)
         tent = t_tree[rel]
@@ -1164,11 +1252,11 @@ def check_parity(
             b_porc = {e["path"]: e["status"] for e in b_git.get("porcelain_entries", [])}
             t_porc = {e["path"]: e["status"] for e in t_git.get("porcelain_entries", [])}
             for p, st in sorted(b_porc.items()):
-                if t_porc.get(p) != st and not _waive_tree_churn(p):
+                if t_porc.get(p) != st and not _waive_tree_churn(p) and not _live_content(p):
                     gaps.append(f"~/.hermes git porcelain drift for {p}: baseline={st!r} target={t_porc.get(p)!r}")
             for p, st in sorted(t_porc.items()):
                 if p not in b_porc:
-                    if _waive_tree_churn(p):
+                    if _waive_tree_churn(p) or _live_content(p) or _live_new(p):
                         continue
                     tspec = transforms.get(p)
                     if not (tspec and tspec.get("kind") != "unverified_path_only" and st.strip() == "M"):
@@ -1232,7 +1320,10 @@ def check_parity(
             _diff_recursive(b_auth.get("suppressed_sources", []), t_auth.get("suppressed_sources", []), "auth.suppressed_sources", gaps)
             _diff_recursive(b_auth.get("providers", {}), t_auth.get("providers", {}), "auth.providers", gaps)
             _diff_recursive(b_auth.get("credential_pool_counts", {}), t_auth.get("credential_pool_counts", {}), "auth.credential_pool_counts", gaps)
-            _diff_recursive(b_auth.get("credential_pool", {}), t_auth.get("credential_pool", {}), "auth.credential_pool", gaps)
+            t_pool = t_auth.get("credential_pool", {})
+            if live_churn:
+                t_pool = _without_request_count_growth(b_auth.get("credential_pool", {}), t_pool)
+            _diff_recursive(b_auth.get("credential_pool", {}), t_pool, "auth.credential_pool", gaps)
 
     if stage == "post-cutover" and doctor_green_map is None:
         gaps.append("post-cutover parity REQUIRES doctor provider health evidence (--doctor-json)")
@@ -1303,7 +1394,10 @@ def check_parity(
                 gaps.append(f"portable cron job {jid} enabled mismatch: baseline={bjob.get('enabled')} target={tjob.get('enabled')}")
             if bjob.get("schedule") != tjob.get("schedule"):
                 gaps.append(f"portable cron job {jid} schedule mismatch: baseline={bjob.get('schedule')} target={tjob.get('schedule')}")
-            if bjob.get("canonical_payload_sha256") != tjob.get("canonical_payload_sha256"):
+            key = "canonical_payload_sha256"
+            if live_churn and bjob.get("stable_payload_sha256") and tjob.get("stable_payload_sha256"):
+                key = "stable_payload_sha256"
+            if bjob.get(key) != tjob.get(key):
                 gaps.append(f"portable cron job {jid} payload mismatch on target")
 
         if tjob.get("enabled"):
@@ -1931,6 +2025,16 @@ def check_parity(
             "sqlite_dbs": len(b_dbs),
         },
     }
+    if live_churn:
+        recorded_waivers["runtime_churn"]["live_gateway"] = {
+            "content_drift": list(LIVE_STATE_PATTERNS),
+            "new_entries": list(LIVE_STATE_NEW_PATTERNS),
+            "other": [
+                "cron_output_rotation",
+                "cron_scheduler_owned_fields",
+                "auth_credential_pool_request_count_growth",
+            ],
+        }
     if recorded_waivers:
         out["waivers"] = recorded_waivers
         out["waivers_receipt"] = seal_receipt(
@@ -1994,7 +2098,7 @@ def main(argv: list[str] | None = None) -> int:
         "--waive-runtime-churn",
         metavar="REASON",
         default=None,
-        help="Operator-recorded non-gating waiver for RUNTIME-MANAGED ~/.hermes paths (tree + porcelain); sealed receipt",
+        help="Operator-recorded non-gating waiver for RUNTIME-MANAGED ~/.hermes paths (tree + porcelain); at post-cutover also live-gateway state, cron output rotation, scheduler fields and request_count growth; sealed receipt",
     )
     parser.add_argument(
         "--litellm-gate-json",

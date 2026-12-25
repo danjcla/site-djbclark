@@ -1393,3 +1393,68 @@ def test_endpoints_dashboard_signing_secret_status_and_litellm_gate(tmp_path: Pa
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_runtime_churn_waiver_live_gateway_is_post_cutover_only_and_bounded(tmp_path: Path):
+    parity_mod = _load_script("hermes-migrate-parity")
+    baseline_mod = _load_script("hermes-migrate-baseline")
+
+    def cron_hashes(**job):
+        (tmp_path / "cron").mkdir(exist_ok=True)
+        base = {"id": "j1", "prompt": "p", "schedule": "1 * * * *", "repeat": {"times": None, "completed": 1}}
+        (tmp_path / "cron" / "jobs.json").write_text(json.dumps({"jobs": [{**base, **job}]}))
+        return baseline_mod.inspect_cron_jobs(tmp_path)["jobs"]["j1"]
+
+    before = cron_hashes()
+    ran = cron_hashes(failure_streak=2, last_dispatch="x", repeat={"times": None, "completed": 9})
+    edited = cron_hashes(prompt="other")
+    assert ran["canonical_payload_sha256"] != before["canonical_payload_sha256"]
+    assert ran["stable_payload_sha256"] == before["stable_payload_sha256"]
+    assert edited["stable_payload_sha256"] != before["stable_payload_sha256"]
+
+    def entry(digest="a"):
+        return {"sha256": digest * 64, "mode": "0600", "type": "file", "owner_class": "self"}
+
+    def snap(host, tree, pool, cron):
+        return parity_mod.seal_receipt({
+            "phase": "final-source" if host == "bigmac" else "post-cutover", "bailian": {"present": True},
+            "schema": 4, "hostname": host, "run_id": "live", "platform": "nixos", "tree_manifest": tree, "sensitive_file_modes": {},
+            "git_worktree": {"is_git_repo": False},
+            "auth": {"present": True, "credential_pool": pool}, "config": {"present": False},
+            "cron": {"jobs": {"0b6fed6d562b": cron}}, "sqlite_dbs": {},
+        })
+
+    base = snap(
+        "bigmac",
+        {"state.db": entry(), "config.yaml": entry(), "gateway_state.json": entry(), "cron/output/j/1.md": entry(),
+         "cron/output/lost/1.md": entry()},
+        {"x": [{"request_count": 5, "last_status": "ok"}]}, before,
+    )
+    tgt = snap(
+        "vps-hub",
+        {"state.db": entry("b"), "config.yaml": entry("b"), "cron/output/j/2.md": entry(),
+         "profiles/a/b/state.db": entry()},
+        {"x": [{"request_count": 9, "last_status": None}]}, ran,
+    )
+
+    # Activation evidence has its own tests; stand in a verified boundary here.
+    parity_mod._validated_activation = lambda *_: parity_mod._parse_iso_utc("2026-12-24T12:00:00+00:00")
+
+    def gaps(stage, reason):
+        res = parity_mod.check_parity(
+            base, tgt, manifest_keys=set(), platform_transforms={}, stage=stage,
+            require_external_parity=False, require_external_inventory=False, waive_runtime_churn=reason,
+        )
+        assert res["gaps"], res
+        return "\n".join(res["gaps"])
+
+    strict = gaps("post-cutover", None)
+    waived = gaps("post-cutover", "operator ruling")
+    for allowed in ("mismatch on target: state.db", "cron/output/j/1.md", "cron/output/j/2.md",
+                    "request_count", "payload mismatch"):
+        assert allowed in strict and allowed not in waived, allowed
+        if allowed != "request_count":
+            assert allowed in gaps("staged", "operator ruling"), allowed
+    for still_closed in ("mismatch on target: config.yaml", "missing ~/.hermes entry on target: gateway_state.json",
+                         "cron/output/lost/1.md", "profiles/a/b/state.db", "last_status"):
+        assert still_closed in waived, still_closed
