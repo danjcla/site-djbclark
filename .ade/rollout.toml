@@ -256,7 +256,7 @@ id = "verify-held-rollback-generation"
 phase = "post"
 hosts = ["vps-hub"]
 run = 'bin/hermes-migrate-held-generation --record "$RUN/held-rollback-generation.json" --run-id "$RUN_ID"'
-describe = "Before source shutdown, verify that the separately rehearsed and recorded held staging generation is both selected and running, has an explicit GC root and upgrade hold, contains all reviewed units, keeps the gateway, xAI, Signal, and write timers stopped, and leaves 8443 closed with 443/7263 preserved."
+describe = "Before source shutdown, verify that the separately rehearsed and recorded held staging generation is both selected and running, has an explicit GC root (no upgrade.hold: the host keeps upgrading), contains all reviewed units, keeps the gateway, xAI, Signal, and write timers stopped, and leaves 8443 closed with 443/7263 preserved."
 on_fail = "hold"
 
 [[checks]]
@@ -342,7 +342,7 @@ phase = "rollback"
 hosts = ["vps-hub"]
 mutates = true
 approval = "fresh-dialog"
-describe = "Rollback step A (MUST run before rollback-vps-drain): keep vps-hub Paseo Hermes provider explicitly enabled=false (no daemon restart); remove cutover.ready, funnel.ready, and staging.ready; re-create gateway.hold and xai-refresher.hold; stop hermes-funnel.timer and hermes-funnel.service, then run sudo /run/current-system/sw/bin/hermes-funnel remove; stop hermes-gateway.service, hermes-dashboard.service, hermes-mcp-bridge.service, hermes-mcp-auth.service, xai-oauth-bridge.service, xai-oauth-auth.service, signal-cli-hermes.service, hermes-memory-journal.timer, hermes-memory-journal.service, hermes-gateway-fork-invariants.timer, hermes-gateway-fork-invariants.service, litellm.service, hermes-s1-cas-proof.service, hermes-bot-screen.service, basic-memory-mcp.service, arxiv-mcp.service, paper-search-mcp.service, firecrawl-router-open.service, and sipb-llms-proxy.service. After stopping the units, save their failure evidence and run sudo systemctl reset-failed on the listed units that are failed before the drain. Preserve the PostgreSQL :5433 clone and existing :443/:7263 Serve routes."
+describe = "Rollback step A (MUST run before rollback-vps-drain): keep vps-hub Paseo Hermes provider explicitly enabled=false (no daemon restart); create the root-owned /var/lib/hermes-migration/upgrade.hold and stop nixos-upgrade.timer and nixos-upgrade.service (only a live rollback may do this, because it blocks every update to the host); remove cutover.ready, funnel.ready, and staging.ready; re-create gateway.hold and xai-refresher.hold; stop hermes-funnel.timer and hermes-funnel.service, then run sudo /run/current-system/sw/bin/hermes-funnel remove; stop hermes-gateway.service, hermes-dashboard.service, hermes-mcp-bridge.service, hermes-mcp-auth.service, xai-oauth-bridge.service, xai-oauth-auth.service, signal-cli-hermes.service, hermes-memory-journal.timer, hermes-memory-journal.service, hermes-gateway-fork-invariants.timer, hermes-gateway-fork-invariants.service, litellm.service, hermes-s1-cas-proof.service, hermes-bot-screen.service, basic-memory-mcp.service, arxiv-mcp.service, paper-search-mcp.service, firecrawl-router-open.service, and sipb-llms-proxy.service. After stopping the units, save their failure evidence and run sudo systemctl reset-failed on the listed units that are failed before the drain. Preserve the PostgreSQL :5433 clone and existing :443/:7263 Serve routes."
 on_fail = "stop"
 
 [[checks]]
@@ -359,7 +359,7 @@ phase = "rollback"
 hosts = ["vps-hub"]
 mutates = true
 approval = "fresh-dialog"
-describe = "Rollback step C (after rollback-vps-drain passes): restore the exact held staging generation and deploy revision recorded before source shutdown, using the operator-approved generation restore in docs/nixos-in-git.md. Keep the root-owned upgrade.hold in place and stop nixos-upgrade.timer and nixos-upgrade.service before switching. The mandatory next check verifies restored state and readiness against the recorded revision."
+describe = "Rollback step C (after rollback-vps-drain passes): restore the exact held staging generation and deploy revision recorded before source shutdown, using the operator-approved generation restore in docs/nixos-in-git.md. Confirm the root-owned upgrade.hold from step A is in place and nixos-upgrade.timer and nixos-upgrade.service are stopped before switching. The mandatory next check verifies restored state and readiness against the recorded revision."
 on_fail = "stop"
 
 [[checks]]
@@ -367,7 +367,7 @@ id = "rollback-verify-held-generation"
 phase = "rollback"
 hosts = ["vps-hub"]
 run = 'umask 077; bin/hermes-migrate-held-generation --after-rollback --record "$RUN/held-rollback-generation.json" --run-id "$RUN_ID" > "$RUN/held-rollback-verified.json" && revision=$(jq -er .deploy_revision "$RUN/held-rollback-verified.json") && bin/hermes-wait-ready --platform systemd --unit hermes-gateway.service --mode held-staged --expect-revision "$revision" --hold-file /var/lib/hermes-migration/gateway.hold --xai-hold-file /var/lib/hermes-migration/xai-refresher.hold --require-stopped-unit xai-oauth-bridge.service --require-stopped-unit xai-oauth-auth.service --require-stopped-unit signal-cli-hermes.service --before "$RUN/ready-rollback-before.json" > "$RUN/ready-rollback-after.json"'
-describe = "Mandatory read-only gate after rollback-vps-hub and before any Mac writer restart. Verify the pinned profile, running closure, exact revision, inactive units, cleared permits, upgrade hold, absence of any 8443 route, and preservation of 443/7263."
+describe = "Mandatory read-only gate after rollback-vps-hub and before any Mac writer restart. Verify the pinned profile, running closure, exact revision, inactive units, cleared permits, upgrade hold, absence of any 8443 route, and preservation of 443/7263. Once it passes, reconcile deploy-vps-hub with the approved revision, then remove upgrade.hold and start nixos-upgrade.timer; never leave the hold behind."
 on_fail = "stop"
 
 [[checks]]
