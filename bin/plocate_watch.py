@@ -9,6 +9,9 @@ no-agent cron, so stdout is the alert). Checks:
      long before results look wrong: protected folders silently vanish from the index)
   4. the Full Disk Access grant for ~/.local/bin/plocate-updatedb still satisfies its csreq
      (delegates to tcc_audit.classify)
+
+On Linux (NixOS services.locate) the job is the update-locatedb systemd timer, so the checks are:
+the database it writes is fresh, the timer is active, and the service's last result is success.
 """
 import argparse
 import os
@@ -23,6 +26,8 @@ DB = "/opt/homebrew/var/lib/plocate/plocate.db"
 LABEL = "com.djbclark.plocate-updatedb"
 LOG = HOME / ".local/state/plocate/updatedb.log"
 UPDATEDB = str(HOME / ".local/bin/plocate-updatedb")
+LINUX_DB = "/var/cache/locatedb"  # stat only: root:plocate 0640
+LINUX_UNIT = "update-locatedb"
 
 
 def launchd_info():
@@ -47,15 +52,38 @@ def fda_problem():
     return None if status in ("ok", "unknown") else f"Full Disk Access grant is {status}"
 
 
-def check(max_age_hours, now=None):
-    now = now or time.time()
-    problems = []
+def db_problems(db, max_age_hours, now):
     try:
-        age_h = (now - os.stat(DB).st_mtime) / 3600
-        if age_h > max_age_hours:
-            problems.append(f"database is {age_h:.0f}h old (limit {max_age_hours:.0f}h): {DB}")
+        age_h = (now - os.stat(db).st_mtime) / 3600
     except FileNotFoundError:
-        problems.append(f"database missing: {DB}")
+        return [f"database missing: {db}"]
+    if age_h > max_age_hours:
+        return [f"database is {age_h:.0f}h old (limit {max_age_hours:.0f}h): {db}"]
+    return []
+
+
+def systemd_property(unit, name):
+    p = subprocess.run(["systemctl", "show", unit, f"--property={name}", "--value"],
+                       capture_output=True, text=True)
+    return p.stdout.strip() if p.returncode == 0 else f"unknown ({p.stderr.strip()[:120]})"
+
+
+def linux_problems(max_age_hours, now):
+    problems = db_problems(LINUX_DB, max_age_hours, now)
+    state = systemd_property(f"{LINUX_UNIT}.timer", "ActiveState")
+    if state != "active":
+        problems.append(f"{LINUX_UNIT}.timer is {state or 'unknown'}, not active")
+    result = systemd_property(f"{LINUX_UNIT}.service", "Result")
+    if result != "success":
+        problems.append(f"last reindex result was {result or 'unknown'}; see journalctl -u {LINUX_UNIT}")
+    return problems
+
+
+def check(max_age_hours, now=None, platform=None):
+    now = now or time.time()
+    if (platform or sys.platform).startswith("linux"):
+        return linux_problems(max_age_hours, now)
+    problems = db_problems(DB, max_age_hours, now)
     info = launchd_info()
     if info is None:
         problems.append(f"LaunchAgent {LABEL} is not loaded (launchctl bootstrap gui/{os.getuid()} "

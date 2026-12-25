@@ -64,6 +64,7 @@ let
     pkgs.coreutils
     pkgs.curl
     pkgs.findutils
+    pkgs.gh # cron 61817e4f5f4f (core-6332-probe-watch) calls it
     pkgs.git
     pkgs.gnugrep
     pkgs.gnused
