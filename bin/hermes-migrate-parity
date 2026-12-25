@@ -695,7 +695,7 @@ LOOPBACK_ONLY_PORTS = {
     "4000", "5433", "8890", "14011",
     "18765", "18790", "18791", "18796", "18800", "18802", "18805",
 }
-LOOPBACK_ADDRS = {"127.0.0.1", "::1"}
+LOOPBACK_ADDRS = {"127.0.0.1", "::1", "::ffff:127.0.0.1"}  # last: v4-mapped loopback
 STAGED_REQUIRED_PORTS = {"9119", "18790", "18791", "4000", "5433", "8890", "18796", "18800", "18802", "18805"}
 LITELLM_WAIVED_PORTS = frozenset({"4000", "5433"})
 VPS_HUB_LITELLM_UNITS = ("litellm.service", "litellm-postgres.service")

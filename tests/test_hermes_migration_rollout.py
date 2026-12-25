@@ -1420,6 +1420,8 @@ def test_runtime_churn_waiver_live_gateway_is_post_cutover_only_and_bounded(tmp_
             "phase": "final-source" if host == "bigmac" else "post-cutover", "bailian": {"present": True},
             "schema": 4, "hostname": host, "run_id": "live", "platform": "nixos", "tree_manifest": tree, "sensitive_file_modes": {},
             "git_worktree": {"is_git_repo": False},
+            "listeners_probe_ok": True,
+            "listeners_meta": {"ports": {"18765": ["::ffff:127.0.0.1"], "18790": ["::ffff:10.0.0.1"]}},
             "auth": {"present": True, "credential_pool": pool}, "config": {"present": False},
             "cron": {"jobs": {"0b6fed6d562b": cron}}, "sqlite_dbs": {},
         })
@@ -1449,6 +1451,8 @@ def test_runtime_churn_waiver_live_gateway_is_post_cutover_only_and_bounded(tmp_
         return "\n".join(res["gaps"])
 
     strict = gaps("post-cutover", None)
+    assert "port 18765 must be loopback-only" not in strict
+    assert "port 18790 must be loopback-only" in strict
     waived = gaps("post-cutover", "operator ruling")
     for allowed in ("mismatch on target: state.db", "cron/output/j/1.md", "cron/output/j/2.md",
                     "request_count", "payload mismatch"):
