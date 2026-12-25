@@ -63,6 +63,33 @@ in
     wants = [ "rustdesk-signal.service" ];
   };
 
+  # Nightly consistent copy of the database, 14 days kept. Same disk: covers corruption and mistakes, not disk loss.
+  systemd.services.rustdesk-api-backup = {
+    description = "Back up the RustDesk API database";
+    serviceConfig = {
+      Type = "oneshot";
+      User = "rustdesk-api";
+      Group = "rustdesk-api";
+      StateDirectory = "rustdesk-api-backup";
+      StateDirectoryMode = "0700";
+      UMask = "0077";
+    };
+    script = ''
+      out=/var/lib/rustdesk-api-backup/rustdeskapi-$(${pkgs.coreutils}/bin/date -u +%F).db
+      ${pkgs.sqlite}/bin/sqlite3 /var/lib/rustdesk-api/rustdeskapi.db ".timeout 10000" ".backup $out.tmp"
+      test "$(${pkgs.sqlite}/bin/sqlite3 $out.tmp 'pragma integrity_check')" = ok
+      ${pkgs.coreutils}/bin/mv $out.tmp $out
+      ${pkgs.findutils}/bin/find /var/lib/rustdesk-api-backup -name 'rustdeskapi-*.db' -mtime +14 -delete
+    '';
+  };
+  systemd.timers.rustdesk-api-backup = {
+    wantedBy = [ "timers.target" ];
+    timerConfig = {
+      OnCalendar = "*-*-* 07:45:00";
+      Persistent = true;
+    };
+  };
+
   # Tailnet-only HTTPS 21443 -> 127.0.0.1:21114 (same shape as ./briefs.nix).
   systemd.services.rustdesk-api-tailscale-serve = {
     description = "Serve the RustDesk API on the tailnet over HTTPS 21443";
