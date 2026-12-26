@@ -391,8 +391,7 @@
     after = [ "agent-session-bus.service" ];
   };
 
-  # Generic-glibc binaries that agents download run only with nix-ld: the native Claude Code and
-  # Cursor's bundled node (both installed into /home/djbclark/.local).
+  # Downloaded generic-glibc agent binaries such as native Claude Code use nix-ld.
   programs.nix-ld.enable = true;
 
   nix.settings.experimental-features = [
