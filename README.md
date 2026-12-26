@@ -160,11 +160,13 @@ in named volumes. The bearer gate is the only published container port,
 1. Prepare `firecrawl-searxng-kiri:caabefd` from commit
    `caabefdb9c0165dbed079f4aaa7c08e3d142959c` of the
    [Firecrawl image source](https://forgejo.mit.edu/djbclark/firecrawl-hyades).
-   Build on bigmac with `BG_LOCAL_ONLY=1 BG_OFFLOAD=0 ~/.local/bin/bgrun
+   Build on a Mac with `BG_LOCAL_ONLY=1 BG_OFFLOAD=0 ~/.local/bin/bgrun
    /usr/bin/env SX_OUTPUT=/absolute/path/searxng.tar
-   ~/src/firecrawl-hyades/build-searxng-image`. The local placement and explicit
-   `SX_OUTPUT` argument keep the artifact on the Kiri host. Load the tar with
-   `docker --context kiri load --input /absolute/path/searxng.tar`, then tag
+   ~/src/firecrawl-hyades/build-searxng-image`. Pin the build to the host that
+   owns the output path and pass `SX_OUTPUT` as an explicit command argument.
+   If building away from bigmac, transfer the archive and verify its SHA-256
+   there. Load it on bigmac with `docker --context kiri load --input
+   /absolute/path/searxng.tar`, then tag
    `forgejo.mit.edu/djbclark/firecrawl-searxng:2026.10.15-b00212a83-r26` as
    `firecrawl-searxng-kiri:caabefd` in the same context.
 2. Run `just firecrawl-kiri-up` on bigmac. The managed broker supplies
