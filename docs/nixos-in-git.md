@@ -3,6 +3,80 @@
 The live VPS pulls configuration from the Git promotion branch. The former
 Hetzner host, vps-primary, is retired from active service.
 
+## Stage the private Actions runner pilot
+
+The [pilot module](../nixos/vps-hub/ade-ci-slot-1.nix) defines `ade-ci-slot-1`
+with UID and GID 5181 and subordinate IDs 240000–305535. The manual-start unit
+caps the runner and its processes at one CPU, 1536 MiB RAM, zero swap and 512
+tasks. Its dependency atomically loads a separate UID-scoped nftables table
+alongside the host's existing iptables firewall. The slot can reach public
+services and uses the host's existing public resolver `1.1.1.1`. Host, tailnet,
+private and link-local destinations, including Gradle cache, are denied.
+
+Stage and review the module independently of deployment. Wait for operator
+approval and confirmation of the private `frdminc-self-hosted` runner group or
+the repo-level fallback before promoting the configuration or registering a
+runner. The initial private candidates are `techno-euphora`,
+`ci-image-plektra-ghcr-staging`, `peer-link` and `site-private-dann`.
+[Registration and workflow prerequisites](https://github.com/frdminc/djbclark-ade/blob/master/docs/ci-self-hosted.md#github-access)
+
+### Preload a reviewed runner image
+
+On an approved builder, prepare an Ubuntu 24.04 Linux amd64 image with Git,
+runner dependencies and a reviewed Actions runner release. Verify the runner
+archive against its upstream SHA-256. Install the runner in `/opt/actions-runner`
+and set an unprivileged image user that owns that directory. Save the built
+image as a Podman-compatible archive under a unique release tag. Record its
+archive SHA-256 and full Podman image ID from the trusted build receipt.
+[Podman image load](https://docs.podman.io/en/latest/markdown/podman-load.1.html)
+
+After the approved NixOS deployment, use an authorized root session to preload
+the inactive slot's rootless store. Substitute the absolute archive path, its
+recorded SHA-256, the exact release tag in the archive and the recorded image
+ID. Run the block with Bash. The archive is opened by the operator's root shell
+and streamed into the slot process since the slot need not be allowed to read
+the operator's files.
+
+```bash
+set -euo pipefail
+archive=/absolute/path/runner-image.tar
+archive_sha256='<archive SHA-256>'
+release_tag='<exact release tag>'
+image_id='<64 hexadecimal characters from podman image inspect .Id>'
+slot=ade-ci-slot-1
+
+test "$(id -u "$slot")" = 5181
+test "$(id -g "$slot")" = 5181
+test "$(stat -c '%u:%g:%a' "/run/$slot")" = 5181:5181:700
+test "$(systemctl show -p ActiveState --value "$slot.service")" = inactive
+printf '%s  %s\n' "$archive_sha256" "$archive" | sha256sum --check --status
+
+slot_podman() {
+  runuser -u "$slot" -- env -i HOME="/var/lib/$slot" USER="$slot" LOGNAME="$slot" \
+    XDG_RUNTIME_DIR="/run/$slot" \
+    PATH=/run/wrappers/bin:/run/current-system/sw/bin podman --cgroup-manager=cgroupfs "$@"
+}
+
+slot_podman load < "$archive"
+test "$(slot_podman image inspect --format '{{.Id}}' "$release_tag")" = "$image_id"
+test "$(slot_podman image inspect --format '{{.Os}}/{{.Architecture}}' "$image_id")" = linux/amd64
+runner_uid=$(slot_podman run --rm --pull=never --network=none --cgroups=disabled \
+  --cap-drop=ALL --security-opt=no-new-privileges --entrypoint=/usr/bin/id "$image_id" -u)
+test "$runner_uid" -gt 0
+slot_podman tag "$image_id" localhost/ade-actions-ubuntu-2404:validated
+```
+
+For pilot admission, start the egress unit and read back `inet ade_ci_egress`
+before the first credential-free probe using the preloaded image. As the slot
+user and with the same rootless store, compare `--dns=127.0.0.53` (host stub,
+expected lookup failure) with `--dns=1.1.1.1` (expected public lookup success).
+Use the runner's `pasta` network and verify its processes use the slot UID and
+service cgroup. Confirm no host or tailnet destination is reachable. Pass the
+verified image and a fresh root-only, newline-terminated JIT credential to the
+manual slot only after those checks pass. The JIT input is
+`/run/ade-ci-control/slot-1.jit`. Remove the input after systemd copies it.
+[Podman DNS and pasta options](https://docs.podman.io/en/stable/markdown/podman-run.1.html)
+
 ## How it works
 
 1. `nixos/flake.nix` + `nixos/flake.lock` define `nixosConfigurations.vps-hub`

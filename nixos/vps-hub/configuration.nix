@@ -21,6 +21,7 @@
     ./briefs.nix
     ./rex.nix
     ./ade-nats.nix
+    ./ade-ci-slot-1.nix
     ./ade-nats-cloud.nix
     ./hermes.nix
     ../modules/google-proxy.nix
