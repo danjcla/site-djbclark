@@ -1,0 +1,24 @@
+---
+# Reverse SSH tunnel exposing bigmac's SiYuan (:6806) to Hermes on vps-hub.
+- name: Render hermes-mac-bridge LaunchAgent
+  ansible.builtin.template:
+    src: hermes-mac-bridge.plist.j2
+    dest: "{{ site_agents_hermes_mac_bridge_plist }}"
+    mode: "0644"
+    validate: "/usr/bin/plutil -lint -- %s"
+  register: _hermes_mac_bridge_plist
+  when: site_agents_hermes_mac_bridge_enabled | bool
+  tags: [hermes-mac-bridge]
+
+- name: Manage hermes-mac-bridge LaunchAgent
+  ansible.builtin.include_tasks:
+    file: launchagent.yml
+    apply:
+      tags: [hermes-mac-bridge]
+  vars:
+    _agent_label: "{{ site_agents_hermes_mac_bridge_label }}"
+    _agent_plist_path: "{{ site_agents_hermes_mac_bridge_plist }}"
+    _agent_plist: "{{ _hermes_mac_bridge_plist }}"
+    _agent_script: "{{ site_agents_hermes_mac_bridge_plist }}"
+  when: site_agents_hermes_mac_bridge_enabled | bool
+  tags: [hermes-mac-bridge]

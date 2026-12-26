@@ -428,9 +428,27 @@ def auto_pick(cfg: dict, env: dict[str, str]) -> Option | None:
     return None
 
 
+def _default_ssh_host(host: str, ssh_config: Path | None = None) -> str:
+    """Prefer `<host>-change-hermes` when defined as an exact Host alias in ~/.ssh/config."""
+    candidate = f"{host}-change-hermes"
+    cfg_path = ssh_config if ssh_config is not None else (Path.home() / ".ssh" / "config")
+    try:
+        text = cfg_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return host
+    for raw in text.splitlines():
+        line = raw.split("#", 1)[0].strip()
+        if not line:
+            continue
+        parts = line.split()
+        if parts[0].lower() == "host" and candidate in parts[1:]:
+            return candidate
+    return host
+
+
 def remote(argv: list[str]) -> int:
     """Run on the Hermes host over ssh (forced-command gate there). 75 = unreachable."""
-    host = os.environ.get("CHANGE_HERMES_SSH", hermes_host())
+    host = os.environ.get("CHANGE_HERMES_SSH") or _default_ssh_host(hermes_host())
     try:
         r = subprocess.run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", "--", host, "--", *argv],
                            timeout=900)

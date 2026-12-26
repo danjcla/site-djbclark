@@ -114,10 +114,11 @@ def test_explicit_config_stays_local_off_host(monkeypatch):
     assert rc == 11 and calls == []
 
 
-def test_remote_default_ssh_alias_is_vps_hub_with_option_separator(monkeypatch):
+def test_remote_default_ssh_alias_is_vps_hub_with_option_separator(monkeypatch, tmp_path):
     ch = load()
     monkeypatch.setenv("HERMES_HOST", "vps-hub")
     monkeypatch.delenv("CHANGE_HERMES_SSH", raising=False)
+    monkeypatch.setattr(ch.Path, "home", lambda: tmp_path)
     seen = []
 
     class R:
@@ -126,3 +127,39 @@ def test_remote_default_ssh_alias_is_vps_hub_with_option_separator(monkeypatch):
     monkeypatch.setattr(ch.subprocess, "run", lambda cmd, **kw: seen.append(cmd) or R())
     assert ch.remote(["--check"]) == 0
     assert seen[0][-4:] == ["--", "vps-hub", "--", "--check"]
+
+
+def test_remote_uses_change_hermes_ssh_alias_when_defined_in_ssh_config(monkeypatch, tmp_path):
+    ch = load()
+    monkeypatch.setenv("HERMES_HOST", "vps-hub")
+    monkeypatch.delenv("CHANGE_HERMES_SSH", raising=False)
+    ssh_dir = tmp_path / ".ssh"
+    ssh_dir.mkdir()
+    (ssh_dir / "config").write_text("Host vps-hub-change-hermes\n  HostName example.ts.net\n")
+    monkeypatch.setattr(ch.Path, "home", lambda: tmp_path)
+    seen = []
+
+    class R:
+        returncode = 0
+
+    monkeypatch.setattr(ch.subprocess, "run", lambda cmd, **kw: seen.append(cmd) or R())
+    assert ch.remote(["--check"]) == 0
+    assert seen[0][-4:] == ["--", "vps-hub-change-hermes", "--", "--check"]
+
+
+def test_remote_env_override_beats_ssh_config_alias(monkeypatch, tmp_path):
+    ch = load()
+    monkeypatch.setenv("HERMES_HOST", "vps-hub")
+    monkeypatch.setenv("CHANGE_HERMES_SSH", "custom-alias")
+    ssh_dir = tmp_path / ".ssh"
+    ssh_dir.mkdir()
+    (ssh_dir / "config").write_text("Host vps-hub-change-hermes\n  HostName example.ts.net\n")
+    monkeypatch.setattr(ch.Path, "home", lambda: tmp_path)
+    seen = []
+
+    class R:
+        returncode = 0
+
+    monkeypatch.setattr(ch.subprocess, "run", lambda cmd, **kw: seen.append(cmd) or R())
+    assert ch.remote(["--check"]) == 0
+    assert seen[0][-4:] == ["--", "custom-alias", "--", "--check"]

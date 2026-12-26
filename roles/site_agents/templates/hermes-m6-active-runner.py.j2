@@ -1,0 +1,241 @@
+#!/usr/bin/env python3
+"""Active reboot-safe M6 scheduler runner for Mac-side jobs retired from Hermes cron.
+
+Unlike the staged-only hermes-m6-runner.py.j2, this runner does not bind to a
+single kern.bootsessionuuid or require mutating bigmac's frozen ~/.hermes/cron/jobs.json.
+It records raw stdout, stderr, and an atomic execution-record.json per invocation,
+retaining the most recent 50 run directories per job.
+"""
+
+import argparse
+import datetime as dt
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import signal
+import subprocess
+import sys
+import uuid
+
+HOST = {{ m6_host | to_json }}
+HOME = Path({{ m6_home | to_json }})
+ROOT = Path({{ m6_active_root | to_json }})
+SITE = Path({{ m6_site | to_json }})
+PYTHON = {{ m6_python | to_json }}
+SHORTWAVE_RUN_ID = {{ site_agents_hermes_m6_shortwave_run_id | to_json }}
+SHORTWAVE_JOB = "9d3c911fc0c5"
+STATS_JOBS = {"686a1823ce6d", "9af9aeff6a7f"}
+KEEP_RUNS = 50
+TIMEOUT = 3600
+
+JOBS = {
+{% for job in m6_active_jobs %}
+    {{ job.id | to_json }}: ({{ job.argv | to_json }}, {{ job.route | to_json }}),
+{% endfor %}
+}
+
+ENV = {
+    "HOME": str(HOME),
+    "PATH": f"{HOME}/.local/bin:/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+    "TZ": "America/New_York",
+}
+
+
+def now_utc() -> dt.datetime:
+    return dt.datetime.now(dt.timezone.utc)
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def stop_group(proc: subprocess.Popen) -> None:
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    proc.wait()
+
+
+def capture_child(argv: list[str], out: Path, err: Path) -> tuple[int, str]:
+    with out.open("xb") as stdout, err.open("xb") as stderr:
+        proc = subprocess.Popen(
+            argv,
+            cwd=str(HOME),
+            env=ENV,
+            start_new_session=True,
+            stdin=subprocess.DEVNULL,
+            stdout=stdout,
+            stderr=stderr,
+        )
+        try:
+            return proc.wait(timeout=TIMEOUT), "completed"
+        except subprocess.TimeoutExpired:
+            stop_group(proc)
+            return proc.returncode if proc.returncode is not None else -signal.SIGKILL, "timeout"
+        except InterruptedError:
+            stop_group(proc)
+            return proc.returncode if proc.returncode is not None else -signal.SIGTERM, "interrupted"
+        except BaseException:
+            stop_group(proc)
+            raise
+
+
+def deliver_shortwave(run_dir: Path) -> str:
+    bridge = SITE / "bin" / "hermes_shortwave_bridge.py"
+    snapshot = HOME / ".hermes" / "inbox" / "shortwave-todos" / "latest.json"
+    pkg = subprocess.run(
+        [
+            PYTHON,
+            str(bridge),
+            "package",
+            "--snapshot",
+            str(snapshot),
+            "--run-id",
+            SHORTWAVE_RUN_ID,
+        ],
+        capture_output=True,
+        env=ENV,
+        timeout=60,
+        check=True,
+    ).stdout
+    res = subprocess.run(
+        [
+            "/usr/bin/ssh",
+            "-T",
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "StrictHostKeyChecking=yes",
+            "-o",
+            "ClearAllForwardings=yes",
+            "shortwave-vps-bridge",
+            "hermes-shortwave-delivery",
+        ],
+        input=pkg,
+        capture_output=True,
+        env=ENV,
+        timeout=60,
+        check=True,
+    )
+    resp_path = run_dir / "shortwave-receiver-response.json"
+    resp_path.write_bytes(res.stdout)
+    os.chmod(resp_path, 0o600)
+    return "delivered"
+
+
+def prune_old_runs(job_root: Path) -> None:
+    dirs = sorted(
+        (p for p in job_root.iterdir() if p.is_dir() and not p.is_symlink()),
+        key=lambda p: p.name,
+    )
+    for old in dirs[:-KEEP_RUNS]:
+        shutil.rmtree(old, ignore_errors=True)
+
+
+def execute_job(job_id: str) -> int:
+    if job_id not in JOBS:
+        raise ValueError(f"unknown job: {job_id}")
+    argv, route = JOBS[job_id]
+    locks_dir = ROOT / "locks"
+    locks_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    lock_name = "agent-stats" if job_id in STATS_JOBS else job_id
+    lock_path = locks_dir / lock_name
+    with os.fdopen(
+        os.open(lock_path, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600), "w"
+    ) as lock_file:
+        try:
+            fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print(f"hermes-m6-active: job {job_id} already running; skipped", file=sys.stderr)
+            return 0
+        job_root = ROOT / "runs" / job_id
+        job_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        started = now_utc()
+        stamp = started.strftime("%Y%m%dT%H%M%SZ")
+        run_dir = job_root / f"{stamp}-{uuid.uuid4().hex[:8]}"
+        run_dir.mkdir(mode=0o700)
+        out = run_dir / "stdout"
+        err = run_dir / "stderr"
+        status = "completed"
+        exit_code = None
+        shortwave_status = "not_applicable"
+        transport_error = False
+        try:
+            exit_code, status = capture_child(argv, out, err)
+            os.chmod(out, 0o600)
+            os.chmod(err, 0o600)
+        except (OSError, subprocess.SubprocessError) as exc:
+            status = "spawn_failed"
+            err.write_text(f"{type(exc).__name__}: {exc}\n", encoding="utf-8")
+            os.chmod(err, 0o600)
+
+        if job_id == SHORTWAVE_JOB:
+            try:
+                shortwave_status = deliver_shortwave(run_dir)
+            except (OSError, subprocess.SubprocessError) as exc:
+                shortwave_status = "failed"
+                transport_error = True
+                with err.open("a", encoding="utf-8") as ef:
+                    ef.write(f"shortwave bridge delivery failed: {type(exc).__name__}: {exc}\n")
+
+        finished = now_utc()
+        record = {
+            "host": HOST,
+            "job_id": job_id,
+            "label": f"com.djbclark.hermes-m6.{job_id}",
+            "route": route,
+            "run_id": SHORTWAVE_RUN_ID if job_id == SHORTWAVE_JOB else None,
+            "started_at_utc": started.isoformat(),
+            "timestamp_utc": finished.isoformat(),
+            "exit_code": exit_code if exit_code is not None and exit_code >= 0 else None,
+            "signal": -exit_code if exit_code is not None and exit_code < 0 else None,
+            "execution_status": status,
+            "stdout_sha256": sha256_file(out) if out.is_file() else None,
+            "stderr_sha256": sha256_file(err) if err.is_file() else None,
+            "shortwave_status": shortwave_status,
+            "transport_error": transport_error,
+        }
+        tmp = run_dir / "execution-record.json.tmp"
+        with tmp.open("w", encoding="utf-8") as tf:
+            json.dump(record, tf, sort_keys=True)
+            tf.write("\n")
+            tf.flush()
+            os.fsync(tf.fileno())
+        os.chmod(tmp, 0o600)
+        tmp.replace(run_dir / "execution-record.json")
+
+        latest_tmp = job_root / ".latest.tmp"
+        latest_link = job_root / "latest"
+        latest_tmp.unlink(missing_ok=True)
+        latest_tmp.symlink_to(run_dir.name)
+        latest_tmp.replace(latest_link)
+
+        prune_old_runs(job_root)
+        if transport_error:
+            return 125
+        return exit_code if status == "completed" and exit_code is not None and exit_code >= 0 else 125
+
+
+def interrupted(_signum, _frame):
+    raise InterruptedError
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--job", choices=sorted(JOBS), required=True)
+    args = parser.parse_args()
+    os.umask(0o077)
+    signal.signal(signal.SIGTERM, interrupted)
+    return execute_job(args.job)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
