@@ -73,3 +73,25 @@ and `bin/hermes-migrate-*`):
     and NixOS cron scripts need packaged interpreters (`#!/usr/bin/env bash`),
     Linux ports (`b75bca72f1cf`, `39d3abfde579`), `plocate` hold (`062d7913eeb1`),
     and a recurring Shortwave atomic push bridge (`9d3c911fc0c5`).
+12. **`upgrade.hold` is rollback-only (2026-12-25 ruling)**: Because NixOS
+    upgrades the whole host atomically, `/var/lib/hermes-migration/upgrade.hold`
+    blocks every unrelated update on `vps-hub` via `ConditionPathExists` on
+    `nixos-upgrade.service`. Create it only during a live rollback and remove it
+    immediately after verification (`site-private` `80bbf64`, `site-djbclark`
+    `43a169a`).
+13. **`bin/change-hermes` forced-command alias vs interactive SSH alias**: Macs
+    reach `vps-hub`'s forced-command gate via `Host vps-hub-change-hermes` in
+    `~/.ssh/config`, not bare `vps-hub`. Preferring `<host>-change-hermes` when
+    defined keeps bare `change-hermes --check` working on both Macs without
+    requiring `CHANGE_HERMES_SSH` in every shell.
+14. **Declarative Mac-side M6 schedules & SiYuan reverse tunnel**: Never leave
+    long-lived LaunchAgents executing out of a migration rollout folder or a
+    stale worktree. Run the reboot-safe declarative `hermes-m6-active` schedules
+    and tracked `com.djbclark.hermes-mac-bridge` (`-R 127.0.0.1:6806:127.0.0.1:6806`)
+    via `roles/site_agents` (`--tags hermes-m6-active,hermes-mac-bridge`).
+15. **Imperative `vps-hub` runtime helpers & NixOS portability**: Track
+    `~/.hermes/cron-venv`, the `~/.hermes/logs/gateway.error.log -> errors.log`
+    compatibility symlink, and Linux/NixOS script portability (`PATH` including
+    `~/.local/bin` and `/run/current-system/sw/bin`, `sha256sum` fallback for
+    `shasum`, GNU `stat -c`, `date -d`, and `cron-venv` PyYAML) in follow-up
+    declarative NixOS cleanup rather than leaving manual fixes undocumented.

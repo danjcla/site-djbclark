@@ -303,14 +303,14 @@ hosts:
   # mac clients reach its MCP through the Funnel route https://bigmac.greyhound-sidemirror.ts.net:8443/hermes-mcp (bearer HERMES_MCP_TOKEN).
   bigmac:
     ports:
-      - {port: 18790, bind: "127.0.0.1", owner: unmanaged, service: hermes-mcp-bridge, status: active,
-         note: "mcp-proxy → ~/.local/libexec/hermes-mcp-bridge/hermes_mcp_plus.py (hermes mcp serve + ask_hermes). Also the shared Hermes MCP for local Claude Code sessions since 2026-09-26 (~/.claude.json hermes → http://127.0.0.1:18790/mcp), and for Codex since 2026-10-12 (~/.codex/config.toml [mcp_servers.hermes] url)"}
-      - {port: 18791, bind: "127.0.0.1", owner: unmanaged, service: hermes-mcp-auth, status: active,
-         note: "caddy bearer gate for 18790; funnel path 8443/hermes-mcp"}
-      - {port: 18765, bind: "127.0.0.1", owner: site, service: signal-cli-daemon, status: active,
-         note: "Hermes Signal transport; launchd ai.hermes.signal-cli, signal-cli daemon --http. Linked secondary device (never `signal-cli register` — that seizes the number's Signal account). Deliberately moved off 8080 on 2026-08-07: it collided with caddy-health, which this registry already records as having caused one prior collision. Pick an unusual port and claim it HERE before binding — 'free right now per lsof' is what made 8080 look safe."}
-      - {port: 9119,  bind: "100.97.8.124", owner: site, service: hermes-dashboard, status: active,
-         note: "2026-09-27: com.djbclark.hermes-dashboard launchd (roles/site_agents). hermes dashboard --host Tailscale IP --port 9119 --no-open --skip-build. Auth is local (~/.hermes dashboard.basic_auth + Nous OAuth), never git. Tailnet-only bind, same class as firerpa-mcp :8000. Android companion URL http://100.97.8.124:9119 (bigmac only; mac retired its copy 2026-12-04)"}
+      - {port: 18790, bind: "127.0.0.1", owner: unmanaged, service: hermes-mcp-bridge, status: planned, must_be_up: false,
+         note: "Migrated to vps-hub on 2026-12-24 (disabled on bigmac; kept for rollback until Phase 6). Previously mcp-proxy → hermes_mcp_plus.py."}
+      - {port: 18791, bind: "127.0.0.1", owner: unmanaged, service: hermes-mcp-auth, status: planned, must_be_up: false,
+         note: "Migrated to vps-hub on 2026-12-24 (disabled on bigmac; kept for rollback until Phase 6). Previously caddy bearer gate for 18790; funnel path 8443/hermes-mcp."}
+      - {port: 18765, bind: "127.0.0.1", owner: site, service: signal-cli-daemon, status: planned, must_be_up: false,
+         note: "Migrated to vps-hub on 2026-12-24 (disabled on bigmac; kept for rollback until Phase 6). Previously launchd ai.hermes.signal-cli, moved off 8080 on 2026-08-07 to avoid caddy-health collision."}
+      - {port: 9119,  bind: "100.97.8.124", owner: site, service: hermes-dashboard, status: planned, must_be_up: false,
+         note: "Migrated to vps-hub (http://100.82.208.87:9119, NixOS hermes-dashboard.service) on 2026-12-24; disabled on bigmac as rollback copy until Phase 6 (mac retired its copy 2026-12-04)."}
 
   # E5: Intel Mac mini — same loopback LiteLLM port claim; host offline/unprovisioned
   # on the tailnet as of 2026-07-20. status planned until first successful apply.
