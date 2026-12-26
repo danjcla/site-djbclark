@@ -78,9 +78,34 @@ services:
       - /bin/sh
       - -ec
       - |
+        # Direct egress disables Yandex. Omit the variants that reference its network.
+        /usr/local/searxng/.venv/bin/python3 - <<'PY'
+        from pathlib import Path
+        import yaml
+
+        settings = Path('/etc/searxng/settings.yml')
+        config = yaml.safe_load(settings.read_text())
+        config['use_default_settings'] = {'engines': {'remove': ['yandex images', 'yandex music']}}
+        settings.write_text(yaml.safe_dump(config, sort_keys=False))
+        PY
         SEARXNG_SECRET=$$(head -c 32 /dev/urandom | base64)
         export SEARXNG_SECRET
         exec /usr/local/bin/searxng-entrypoint
+    healthcheck:
+      test:
+        - CMD
+        - /usr/local/searxng/.venv/bin/python3
+        - -c
+        - |
+          from urllib.request import urlopen
+
+          for endpoint in ('http://127.0.0.1:8888/', 'http://127.0.0.1:3010/healthz'):
+              with urlopen(endpoint, timeout=3) as response:
+                  assert response.status == 200
+      interval: 10s
+      timeout: 8s
+      retries: 6
+      start_period: 90s
 
   playwright:
     <<: *service

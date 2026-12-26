@@ -150,12 +150,12 @@ architecture improvement without changing the current route contract.
 
 ## Firecrawl on bigmac
 
-The [Kiri Compose stack](config/firecrawl-kiri/compose.yml) runs the Firecrawl API
+The [Kiri Compose stack](config/firecrawl-kiri/compose.yml) defines the Firecrawl API
 and workers with Playwright, SearXNG, the bundled GitHub developer-search sidecar,
 Redis, RabbitMQ, and NuQ Postgres. Redis, RabbitMQ, and Postgres keep their data
 in named volumes. The bearer gate is the only published container port,
-`127.0.0.1:18814`. Tailscale Serve provides the private HTTPS endpoint at
-`https://bigmac.greyhound-sidemirror.ts.net:8444`. [Tailscale Serve CLI](https://tailscale.com/docs/reference/tailscale-cli/serve)
+`127.0.0.1:18814`. Configure Tailscale Serve to provide the private HTTPS
+endpoint at `https://bigmac.greyhound-sidemirror.ts.net:8444`. [Tailscale Serve CLI](https://tailscale.com/docs/reference/tailscale-cli/serve)
 
 1. Prepare `firecrawl-searxng-kiri:caabefd` from commit
    `caabefdb9c0165dbed079f4aaa7c08e3d142959c` of the

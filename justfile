@@ -243,7 +243,7 @@ _firecrawl-kiri-up:
     ).hexdigest()
     docker = Path.home() / '.kiri/bin/docker'
     os.execve(docker, [str(docker), '--context', 'kiri', 'compose', '-f', 'config/firecrawl-kiri/compose.yml',
-                       'up', '--detach', '--wait', '--wait-timeout', '180'], child_env)
+                       'up', '--detach', '--wait', '--wait-timeout', '240'], child_env)
 
 shared-mcp-status:
     @for s in crawl4ai:18798 arxiv:18800 paper-search:18802 firecrawl:18804 greptile:18808; do n=${s%%:*}; p=${s##*:}; \
