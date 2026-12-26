@@ -160,6 +160,29 @@ def _without_request_count_growth(base: Any, tgt: Any) -> Any:
     return tgt
 
 
+def _without_live_pool_churn(base: Any, tgt: Any, waived: list[str], prefix: str = "auth.credential_pool") -> Any:
+    """Reset grown request_count counters and live last_status transitions under --waive-runtime-churn."""
+    if isinstance(base, dict) and isinstance(tgt, dict):
+        out = {}
+        for k, v in tgt.items():
+            b = base.get(k)
+            path = f"{prefix}.{k}"
+            if k == "request_count" and type(b) is int and type(v) is int and v > b:
+                out[k] = b
+            elif k == "last_status" and b != v:
+                waived.append(path)
+                out[k] = b
+            else:
+                out[k] = _without_live_pool_churn(b, v, waived, path)
+        return out
+    if isinstance(base, list) and isinstance(tgt, list) and len(base) == len(tgt):
+        return [
+            _without_live_pool_churn(b, t, waived, f"{prefix}[{i}]")
+            for i, (b, t) in enumerate(zip(base, tgt))
+        ]
+    return tgt
+
+
 def compute_receipt_sha256(obj: dict[str, Any]) -> str:
     """Canonical SHA-256 over a receipt object excluding its own `receipt_sha256` field."""
     body = {k: v for k, v in obj.items() if k != "receipt_sha256"}
@@ -1311,6 +1334,7 @@ def check_parity(
     # 5. Deep recursive auth.json parity + mandatory post-cutover doctor green/red split (repro #6)
     b_auth = baseline["auth"]
     t_auth = target["auth"]
+    waived_status: list[str] = []
     if b_auth.get("present"):
         if not t_auth.get("present"):
             gaps.append("target auth.json missing")
@@ -1322,7 +1346,9 @@ def check_parity(
             _diff_recursive(b_auth.get("credential_pool_counts", {}), t_auth.get("credential_pool_counts", {}), "auth.credential_pool_counts", gaps)
             t_pool = t_auth.get("credential_pool", {})
             if live_churn:
-                t_pool = _without_request_count_growth(b_auth.get("credential_pool", {}), t_pool)
+                t_pool = _without_live_pool_churn(b_auth.get("credential_pool", {}), t_pool, waived_status)
+                for wpath in waived_status:
+                    warnings.append(f"waived live credential_pool status churn: {wpath}")
             _diff_recursive(b_auth.get("credential_pool", {}), t_pool, "auth.credential_pool", gaps)
 
     if stage == "post-cutover" and doctor_green_map is None:
@@ -1659,6 +1685,7 @@ def check_parity(
     # 13. Signal linked-device state
     b_sig = baseline.get("signal_state", {})
     t_sig = target.get("signal_state", {})
+    waived_signal_files: list[str] = []
     if b_sig.get("present"):
         if not t_sig.get("present"):
             gaps.append("Signal linked-device state ~/.local/share/signal-cli missing on target")
@@ -1668,6 +1695,17 @@ def check_parity(
             for sf, binfo in sorted((b_sig.get("files") or {}).items()):
                 tinfo = (t_sig.get("files") or {}).get(sf)
                 if not tinfo or tinfo.get("sha256") != binfo.get("sha256"):
+                    if (
+                        live_churn
+                        and sf.endswith("/account.db")
+                        and t_sig.get("dir_mode") == "0700"
+                        and isinstance(tinfo, dict)
+                        and int(tinfo.get("size") or 0) > 0
+                        and tinfo.get("mode") == "0600"
+                    ):
+                        warnings.append(f"waived live Signal account.db digest drift (mode 0600, size={tinfo.get('size')}): {sf}")
+                        waived_signal_files.append(sf)
+                        continue
                     gaps.append(f"Signal linked-device file missing or mismatch on target: {sf}")
     sig_svc = t_svcs.get("signal-cli-hermes.service", {})
     if stage in ("staged", "pre-release") and sig_svc.get("running"):
@@ -2033,7 +2071,11 @@ def check_parity(
                 "cron_output_rotation",
                 "cron_scheduler_owned_fields",
                 "auth_credential_pool_request_count_growth",
+                "auth_credential_pool_last_status_transitions",
+                "signal_account_db_live_digest_drift",
             ],
+            "waived_credential_pool_status": waived_status,
+            "waived_signal_account_db": waived_signal_files,
         }
     if recorded_waivers:
         out["waivers"] = recorded_waivers

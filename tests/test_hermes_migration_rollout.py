@@ -1460,5 +1460,53 @@ def test_runtime_churn_waiver_live_gateway_is_post_cutover_only_and_bounded(tmp_
         if allowed != "request_count":
             assert allowed in gaps("staged", "operator ruling"), allowed
     for still_closed in ("mismatch on target: config.yaml", "missing ~/.hermes entry on target: gateway_state.json",
-                         "cron/output/lost/1.md", "profiles/a/b/state.db", "last_status"):
+                         "cron/output/lost/1.md", "profiles/a/b/state.db"):
         assert still_closed in waived, still_closed
+    assert "last_status" not in waived
+    assert "last_status" in strict
+    assert "last_status" in gaps("staged", "operator ruling")
+
+
+def test_post_cutover_live_churn_waives_signal_account_db_only_when_hardened_and_waived():
+    parity_mod = _load_script("hermes-migrate-parity")
+
+    def snap(host, sig, phase=None):
+        return parity_mod.seal_receipt({
+            "phase": phase or ("final-source" if host == "bigmac" else "post-cutover"),
+            "bailian": {"present": True},
+            "schema": 4,
+            "hostname": host,
+            "run_id": "sig-live",
+            "platform": "nixos",
+            "tree_manifest": {"config.yaml": {"sha256": "a" * 64, "mode": "0600", "type": "file", "owner_class": "self"}},
+            "sensitive_file_modes": {},
+            "git_worktree": {"is_git_repo": False},
+            "listeners_probe_ok": True,
+            "listeners_meta": {"ports": {}},
+            "auth": {"present": False},
+            "config": {"present": False},
+            "cron": {"jobs": {}},
+            "sqlite_dbs": {},
+            "signal_state": sig,
+        })
+
+    base = snap("bigmac", {"present": True, "dir_mode": "0700", "files": {"data/611541.d/account.db": {"sha256": "a" * 64, "size": 100, "mode": "0600"}}})
+    tgt_ok = snap("vps-hub", {"present": True, "dir_mode": "0700", "files": {"data/611541.d/account.db": {"sha256": "b" * 64, "size": 120, "mode": "0600"}}})
+    tgt_pre = snap("vps-hub", {"present": True, "dir_mode": "0700", "files": {"data/611541.d/account.db": {"sha256": "b" * 64, "size": 120, "mode": "0600"}}}, phase="pre-release")
+    tgt_bad_mode = snap("vps-hub", {"present": True, "dir_mode": "0700", "files": {"data/611541.d/account.db": {"sha256": "b" * 64, "size": 120, "mode": "0644"}}})
+    tgt_empty = snap("vps-hub", {"present": True, "dir_mode": "0700", "files": {"data/611541.d/account.db": {"sha256": "b" * 64, "size": 0, "mode": "0600"}}})
+    parity_mod._validated_activation = lambda *_: parity_mod._parse_iso_utc("2026-12-24T12:00:00+00:00")
+
+    def run(tgt, stage, reason):
+        return parity_mod.check_parity(
+            base, tgt, manifest_keys=set(), platform_transforms={}, stage=stage,
+            require_external_parity=False, require_external_inventory=False, waive_runtime_churn=reason,
+        )
+
+    waived_res = run(tgt_ok, "post-cutover", "operator ruling")
+    assert "Signal linked-device file missing or mismatch on target: data/611541.d/account.db" not in waived_res["gaps"]
+    assert waived_res["waivers"]["runtime_churn"]["live_gateway"]["waived_signal_account_db"] == ["data/611541.d/account.db"]
+    assert "Signal linked-device file missing or mismatch on target: data/611541.d/account.db" in run(tgt_ok, "post-cutover", None)["gaps"]
+    assert "Signal linked-device file missing or mismatch on target: data/611541.d/account.db" in run(tgt_pre, "pre-release", "operator ruling")["gaps"]
+    assert "Signal linked-device file missing or mismatch on target: data/611541.d/account.db" in run(tgt_bad_mode, "post-cutover", "operator ruling")["gaps"]
+    assert "Signal linked-device file missing or mismatch on target: data/611541.d/account.db" in run(tgt_empty, "post-cutover", "operator ruling")["gaps"]
