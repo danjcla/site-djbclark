@@ -75,7 +75,7 @@ hostnames-audit:
     bin/check_hostnames.py
 
 test:
-    PYTHONPATH=. uv run --with pytest --with pyyaml --with bcrypt pytest -q tests
+    PYTHONPATH=. uv run --with pytest --with pyyaml --with bcrypt --with jinja2 pytest -q tests
 
 # Runs the unittest suite under the same interpreter the `test` recipe uses.
 # `unittest discover` imports every tests/test_*.py, including the pytest-based
@@ -85,7 +85,7 @@ test:
 # and exits 1, failing the recipe.
 lint:
     bin/registry_lint.py
-    PYTHONPATH=. uv run --with pytest --with pyyaml --with bcrypt python -m unittest discover -s tests -v
+    PYTHONPATH=. uv run --with pytest --with pyyaml --with bcrypt --with jinja2 python -m unittest discover -s tests -v
 
 # Regenerate registry/telegram-inbox.env from registry/telegram-inbox.toml,
 # then lint (central-register-design-report.md section A/F). Run after

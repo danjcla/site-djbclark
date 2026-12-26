@@ -16,6 +16,7 @@ import importlib.util
 import json
 import os
 import pathlib
+import pwd
 import re
 import stat
 import subprocess
@@ -45,6 +46,11 @@ REAL_AUDIT_VOLUMES = mod.AUDIT_VOLUMES
 macos_only = unittest.skipUnless(
     sys.platform == "darwin",
     "macOS-only: needs defaults, diskutil, dscl, launchctl, libSystem or the macOS sudo listing",
+)
+
+fhs_system_tools = unittest.skipUnless(
+    os.path.exists("/bin/bash") and os.path.exists("/usr/bin/sudo") and os.path.exists("/bin/ls"),
+    "needs FHS /bin and /usr/bin system tools (macOS or FHS Linux; absent on NixOS)",
 )
 
 
@@ -194,6 +200,7 @@ class GrantFileTests(GrantBase):
         self.assertEqual(list(self.dir.glob(".grant.*")), [])
 
 
+@fhs_system_tools
 class PolicyTests(GrantBase):
     def check(self, argv, cwd=None):
         return mod.evaluate(argv, str(cwd or self.work), PATH)
@@ -914,6 +921,7 @@ class PolicyTests(GrantBase):
         self.assertEqual(mod.EXEC_PATH.split(":")[:4], ["/usr/bin", "/bin", "/usr/sbin", "/sbin"])
 
 
+@fhs_system_tools
 class ModeTests(GrantBase):
     """main() with the boundary patched: no root needed, execve captured."""
 
@@ -1882,6 +1890,7 @@ class ProcInfoTests(unittest.TestCase):
         with mock.patch.object(mod, "_pidpath", return_value=None):
             self.assertIsNone(mod.proc_info(p.pid))
 
+    @fhs_system_tools
     def test_the_real_sudo_binary_looks_like_sudo_to_the_kernel_fields(self) -> None:
         st = os.stat("/usr/bin/sudo")
         self.assertTrue(st.st_mode & 0o4000 and st.st_uid == 0, "sudo must be setuid root for the euid/svuid rule")
@@ -1913,6 +1922,7 @@ class HelperSourceTests(unittest.TestCase):
         self.assertTrue(os.access(HELPER, os.X_OK))
 
 
+@fhs_system_tools
 class SetupScriptTests(unittest.TestCase):
     def run_setup(self, *args):
         return subprocess.run([str(SETUP), *args], capture_output=True, text=True, check=False)
@@ -1946,7 +1956,7 @@ class SetupScriptTests(unittest.TestCase):
     def test_the_drop_in_turns_the_shared_sudo_ticket_off(self) -> None:   # MED-1 fix 3 (operator ruling)
         p = self.run_setup("--print")   # --print runs visudo -cf on the rendered drop-in: rc 0 means it parses
         self.assertEqual(p.returncode, 0, p.stderr)
-        who = subprocess.run(["/usr/bin/id", "-un"], capture_output=True, text=True, check=True).stdout.strip()
+        who = pwd.getpwuid(os.getuid()).pw_name
         lines = [ln for ln in p.stdout.splitlines() if not ln.startswith("#")]
         self.assertIn("Defaults:%s timestamp_timeout=0" % who, lines)
         self.assertIn("10-timestamp-global", p.stdout)                       # the reason is written next to the line
@@ -2068,7 +2078,7 @@ class SetupScriptTests(unittest.TestCase):
         (d / "sudo").chmod(0o755)
         return d
 
-    ME = subprocess.run(["/usr/bin/id", "-un"], capture_output=True, text=True, check=True).stdout.strip()
+    ME = pwd.getpwuid(os.getuid()).pw_name
 
     def real_listing(self, user=("env_reset, timestamp_timeout=0",), runas=(), user_header=True, helper=True,
                      runas_header=None, stray=None, second_runas=False):
@@ -2392,6 +2402,7 @@ class SetupScriptTests(unittest.TestCase):
             self.assertEqual(subprocess.run(["bash", "-n", str(f)], check=False).returncode, 0)
 
 
+@fhs_system_tools
 class ClientTests(unittest.TestCase):
     """bin/sudo-ask as a patched copy driven by fakes (absolute paths, one state dir)."""
 
