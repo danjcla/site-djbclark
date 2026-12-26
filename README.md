@@ -148,6 +148,38 @@ service health and observability ports remain loopback-only and do not receive
 public route names. D7 adopts this scheme as-is; M1 may revisit the naming as an
 architecture improvement without changing the current route contract.
 
+## Firecrawl on bigmac
+
+The [Kiri Compose stack](config/firecrawl-kiri/compose.yml) runs the Firecrawl API
+and workers with Playwright, SearXNG, the bundled GitHub developer-search sidecar,
+Redis, RabbitMQ, and NuQ Postgres. Redis, RabbitMQ, and Postgres keep their data
+in named volumes. The bearer gate is the only published container port,
+`127.0.0.1:18814`. Tailscale Serve provides the private HTTPS endpoint at
+`https://bigmac.greyhound-sidemirror.ts.net:8444`. [Tailscale Serve CLI](https://tailscale.com/docs/reference/tailscale-cli/serve)
+
+1. Prepare `firecrawl-searxng-kiri:caabefd` from commit
+   `caabefdb9c0165dbed079f4aaa7c08e3d142959c` of the
+   [Firecrawl image source](https://forgejo.mit.edu/djbclark/firecrawl-hyades).
+   Build on bigmac with `BG_LOCAL_ONLY=1 BG_OFFLOAD=0 ~/.local/bin/bgrun
+   /usr/bin/env SX_OUTPUT=/absolute/path/searxng.tar
+   ~/src/firecrawl-hyades/build-searxng-image`. The local placement and explicit
+   `SX_OUTPUT` argument keep the artifact on the Kiri host. Load the tar with
+   `docker --context kiri load --input /absolute/path/searxng.tar`, then tag
+   `forgejo.mit.edu/djbclark/firecrawl-searxng:2026.10.15-b00212a83-r26` as
+   `firecrawl-searxng-kiri:caabefd` in the same context.
+2. Run `just firecrawl-kiri-up` on bigmac. The managed broker supplies
+   `FIRECRAWL_SELFHOST_API_KEY`, `FIRECRAWL_GITHUB_PUBLIC_TOKEN`, and
+   `FIRECRAWL_AMQP_PASSWORD`. A database password derived from the internal
+   credential stays stable across container recreation. Plan RabbitMQ and
+   Postgres password changes together when rotating that credential.
+3. Configure `tailscale serve --bg --https=8444 http://127.0.0.1:18814` on
+   bigmac. Confirm the Serve configuration points to the gate and that port
+   8444 has no Funnel entry. `/healthz` should answer 200 over the tailnet and
+   an unauthenticated `/health` should answer 401.
+4. Verify a fresh scrape, web search, and developer search through the client
+   router before retiring any previous backend. Use `docker --context kiri ps
+   --filter label=com.docker.compose.project=firecrawl-kiri` to check stack status.
+
 ## Local MTA / Postfix (System Utilities)
 
 macOS provides a built-in Postfix MTA managed by launchd. It is configured to run on-demand for local mail delivery, supporting system utilities like `cron` and `jobber`. The launchd label is `com.apple.postfix.master` on current macOS (older releases through El Capitan used `org.postfix.master`) — confirmed on this control node via `ls /System/Library/LaunchDaemons/ | ggrep postfix`.

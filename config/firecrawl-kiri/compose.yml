@@ -1,0 +1,151 @@
+name: firecrawl-kiri
+
+x-service: &service
+  restart: unless-stopped
+  init: true
+
+services:
+  gate:
+    <<: *service
+    image: docker.io/library/caddy:2-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
+    ports:
+      - "127.0.0.1:18814:8080"
+    environment:
+      FIRECRAWL_SELFHOST_API_KEY: ${FIRECRAWL_SELFHOST_API_KEY:?load via sudo-secretspec}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+    networks:
+      - ingress
+    depends_on:
+      - api
+
+  api:
+    <<: *service
+    image: ghcr.io/firecrawl/firecrawl:2.11.731@sha256:01a007b9a8a5067671c15a54034a67810b2f94354ed376ce4c95ca989225addd
+    environment:
+      HOST: 0.0.0.0
+      PORT: "3002"
+      ENV: local
+      USE_DB_AUTHENTICATION: "false"
+      REDIS_URL: redis://redis:6379
+      REDIS_RATE_LIMIT_URL: redis://redis:6379
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${FIRECRAWL_KIRI_POSTGRES_PASSWORD:?use just firecrawl-kiri-up}
+      POSTGRES_DB: postgres
+      NUQ_RABBITMQ_URL: amqp://firecrawl:${FIRECRAWL_AMQP_PASSWORD:?load via sudo-secretspec}@rabbitmq:5672
+      PLAYWRIGHT_MICROSERVICE_URL: http://playwright:3000/scrape
+      SEARXNG_ENDPOINT: http://127.0.0.1:8888
+      RESEARCH_PROXY_URL: http://127.0.0.1:3010
+      NUM_WORKERS_PER_QUEUE: "2"
+      CRAWL_CONCURRENT_REQUESTS: "4"
+      MAX_CONCURRENT_JOBS: "3"
+      BROWSER_POOL_SIZE: "3"
+      HARNESS_STARTUP_TIMEOUT_MS: "120000"
+    networks:
+      egress:
+        gw_priority: 1
+      data: {}
+      ingress: {}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      playwright:
+        condition: service_started
+
+  searxng:
+    <<: *service
+    image: firecrawl-searxng-kiri:caabefd
+    platform: linux/amd64
+    pull_policy: never
+    # devsearch accepts only loopback Host headers. Share the API namespace so
+    # the bundled sidecar can keep that check and stay on loopback.
+    network_mode: service:api
+    depends_on:
+      api:
+        condition: service_started
+        restart: true
+    environment:
+      GRANIAN_HOST: 127.0.0.1
+      GRANIAN_PORT: "8888"
+      DEVSEARCH_GITHUB_TOKEN: ${FIRECRAWL_GITHUB_PUBLIC_TOKEN:?load via sudo-secretspec}
+    entrypoint:
+      - /bin/sh
+      - -ec
+      - |
+        SEARXNG_SECRET=$$(head -c 32 /dev/urandom | base64)
+        export SEARXNG_SECRET
+        exec /usr/local/bin/searxng-entrypoint
+
+  playwright:
+    <<: *service
+    image: ghcr.io/firecrawl/playwright-service@sha256:937fd57c1f093a2117d40ce0493bee4c9743ecc37f79564653b67425750903d6
+    environment:
+      PORT: "3000"
+      MAX_CONCURRENT_PAGES: "4"
+    networks:
+      - egress
+
+  redis:
+    <<: *service
+    image: docker.io/library/redis:7-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
+    command: [redis-server, --appendonly, "yes"]
+    volumes:
+      - redis:/data
+    networks:
+      - data
+    healthcheck:
+      test: [CMD, redis-cli, ping]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  rabbitmq:
+    <<: *service
+    image: docker.io/library/rabbitmq:3-alpine@sha256:d7af1c87c5f1eda13fcfca06db452bf3aeab6619fc3358b68535c0c02c4e52bc
+    hostname: rabbitmq
+    environment:
+      RABBITMQ_DEFAULT_USER: firecrawl
+      RABBITMQ_DEFAULT_PASS: ${FIRECRAWL_AMQP_PASSWORD:?load via sudo-secretspec}
+    volumes:
+      - rabbitmq:/var/lib/rabbitmq
+    networks:
+      - data
+    healthcheck:
+      test: [CMD, rabbitmq-diagnostics, -q, check_port_connectivity]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+
+  postgres:
+    <<: *service
+    image: ghcr.io/firecrawl/nuq-postgres@sha256:c2e33ff3b8d462800132cb4d9d00ea0069fb046784a85b471293931386b35fc5
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${FIRECRAWL_KIRI_POSTGRES_PASSWORD:?use just firecrawl-kiri-up}
+      POSTGRES_DB: postgres
+    volumes:
+      - postgres:/var/lib/postgresql/data
+    networks:
+      - data
+    healthcheck:
+      test: [CMD, pg_isready, -h, 127.0.0.1, -U, postgres, -d, postgres]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+networks:
+  data:
+    internal: true
+  ingress: {}
+  egress: {}
+
+volumes:
+  postgres: {}
+  rabbitmq: {}
+  redis: {}

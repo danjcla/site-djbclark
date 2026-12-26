@@ -82,18 +82,29 @@
   loop: "{{ shared_mcp_servers }}"
   loop_control: {label: "{{ item.name }}"}
   register: _shared_mcp_plists
-  # The firecrawl plist holds the Hyades gate token; keep it out of --diff output.
+  # The Firecrawl plist holds the backend bearer token.
   diff: false
 
 - name: Probe shared MCP LaunchAgents
   ansible.builtin.command:
-    argv: [launchctl, print, "gui/{{ ansible_facts.user_uid }}/com.{{ site_ns }}.{{ item.name }}-mcp"]
+    argv:
+      - "{{ ansible_facts.python.executable }}"
+      - -c
+      - |
+        import subprocess
+        import sys
+
+        services = subprocess.check_output(['/bin/launchctl', 'list'], text=True)
+        loaded = any(row.split()[-1:] == [sys.argv[1]] for row in services.splitlines())
+        raise SystemExit(0 if loaded else 1)
+      - "com.{{ site_ns }}.{{ item.name }}-mcp"
   loop: "{{ shared_mcp_servers }}"
   loop_control: {label: "{{ item.name }}"}
   register: _shared_mcp_loaded
   changed_when: false
   failed_when: false
   check_mode: false
+  no_log: true
 
 - name: Boot out changed shared MCP LaunchAgents
   ansible.builtin.command:
@@ -101,6 +112,7 @@
   loop: "{{ shared_mcp_servers | zip(_shared_mcp_plists.results, _shared_mcp_loaded.results) | list }}"
   loop_control: {label: "{{ item.0.name }}"}
   changed_when: true
+  no_log: true
   when:
     - not ansible_check_mode
     - item.1.changed
@@ -114,6 +126,7 @@
   loop_control: {label: "{{ item.0.name }}"}
   register: _shared_mcp_bootstrap
   changed_when: _shared_mcp_bootstrap.rc == 0
+  no_log: true
   failed_when: _shared_mcp_bootstrap.rc != 0
   until: _shared_mcp_bootstrap.rc == 0
   retries: 10

@@ -202,8 +202,8 @@ basic-memory-mcp-check *args:
 shared_mcp_hosts := env_var_or_default("SHARED_MCP_HOSTS", "mac")
 
 # One shared crawl4ai / arxiv / paper-search / firecrawl / greptile MCP server each
-# (roles/shared_mcp). firecrawl needs FIRECRAWL_SELFHOST_API_KEY (the Hyades
-# gate token) and, for its commercial fallback, FIRECRAWL_API_KEY, so apply
+# (roles/shared_mcp). firecrawl needs FIRECRAWL_SELFHOST_API_KEY (the backend
+# bearer token) and, for its commercial fallback, FIRECRAWL_API_KEY, so apply
 # and check through the -secrets / secretspec wrappers.
 shared-mcp-apply *args:
     ANSIBLE_CONFIG="${ANSIBLE_CONFIG:-$PWD/ansible.cfg}" ansible-playbook playbooks/shared_mcp.yml --limit "{{ shared_mcp_hosts }}" {{ args }}
@@ -214,9 +214,40 @@ shared-mcp-apply-secrets *args:
 shared-mcp-check *args:
     sudo-secretspec run --reason "check shared MCP apply (dry run)" -- env ANSIBLE_CONFIG="${ANSIBLE_CONFIG:-$PWD/ansible.cfg}" ansible-playbook --check playbooks/shared_mcp.yml --limit "{{ shared_mcp_hosts }}" {{ args }}
 
+# Deploy the seven-service Firecrawl Compose stack on bigmac's existing Kiri engine.
+firecrawl-kiri-up:
+    @/usr/local/bin/sudo-secretspec run --reason "apply Firecrawl on bigmac Kiri" -- just _firecrawl-kiri-up
+
+[private]
+_firecrawl-kiri-up:
+    #!/usr/bin/env python3
+    import hmac
+    import os
+    from pathlib import Path
+    import re
+    import socket
+
+    if socket.gethostname().split('.')[0] != 'bigmac':
+        raise SystemExit('Firecrawl Kiri is deployed on bigmac only')
+
+    child_env = {name: os.environ[name] for name in ('HOME', 'PATH', 'USER', 'TMPDIR') if name in os.environ}
+    for name in ('FIRECRAWL_SELFHOST_API_KEY', 'FIRECRAWL_GITHUB_PUBLIC_TOKEN', 'FIRECRAWL_AMQP_PASSWORD'):
+        value = os.environ.get(name, '')
+        if not re.fullmatch(r'[A-Za-z0-9_-]{32,}', value):
+            raise SystemExit(f'{name} missing or invalid')
+        child_env[name] = value
+
+    # Keep the database password stable across restarts without sharing AMQP credentials with Postgres.
+    child_env['FIRECRAWL_KIRI_POSTGRES_PASSWORD'] = hmac.new(
+        child_env['FIRECRAWL_AMQP_PASSWORD'].encode(), b'firecrawl-kiri/postgres/v1', 'sha256'
+    ).hexdigest()
+    docker = Path.home() / '.kiri/bin/docker'
+    os.execve(docker, [str(docker), '--context', 'kiri', 'compose', '-f', 'config/firecrawl-kiri/compose.yml',
+                       'up', '--detach', '--wait', '--wait-timeout', '180'], child_env)
+
 shared-mcp-status:
     @for s in crawl4ai:18798 arxiv:18800 paper-search:18802 firecrawl:18804 greptile:18808; do n=${s%%:*}; p=${s##*:}; \
-      l=$(launchctl print "gui/$(id -u)/com.djbclark.$n-mcp" >/dev/null 2>&1 && echo loaded || echo "not loaded"); \
+      l=$(launchctl list | /usr/bin/awk -v label="com.djbclark.$n-mcp" '$3 == label { loaded = 1 } END { print loaded ? "loaded" : "not loaded" }'); \
       c=$(curl -s -o /dev/null --max-time 5 -w '%{http_code}' "http://127.0.0.1:$p/mcp"); \
       echo "$n: launchd $l, http://127.0.0.1:$p/mcp -> $c"; done
 
