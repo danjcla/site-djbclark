@@ -22,7 +22,7 @@ from mailman.model.roster import RosterVisibility
 from mailman.interfaces.mailinglist import ReplyToMunging, SubscriptionPolicy
 from zope.component import getUtility
 
-LIST = "maynard-chess@lists.maynardchess.club"
+LIST = "maynard-chess@maynardchess.club"
 REPLACED = {"djbclark@mit.edu"}
 
 ROSTER = {"list admin only": RosterVisibility.moderators, "list members": RosterVisibility.members,

@@ -1,10 +1,11 @@
-# Maynard Chess mailing list on vps-hub (2026-12-20, Daniel-approved architecture):
-# Mailman 3 (Postorius + HyperKitty) for maynard-chess@lists.maynardchess.club, migrated from MIT Mailman 2.1.
+# Maynard Chess mailing list on vps-hub (2026-12-20, cut over to apex domain 2026-12-25):
+# Mailman 3 (Postorius + HyperKitty) for maynard-chess@maynardchess.club, migrated from MIT Mailman 2.1.
 #
-# - Mail: Postfix on public TCP 25 as mx.maynardchess.club, accepting lists.maynardchess.club through
-#   Mailman's generated relay_domains/transport_maps (LMTP to Mailman). The apex maynardchess.club keeps
-#   Cloudflare Email Routing; nothing here touches it.
-# - DKIM: OpenDKIM signs lists.maynardchess.club with selector "lists", RSA 2048, key generated on the host
+# - Mail: Postfix on public TCP 25 as mx.maynardchess.club, accepting maynardchess.club through
+#   Mailman's generated relay_domains/transport_maps (LMTP to Mailman). Non-list addresses on
+#   maynardchess.club (including djbclark@maynardchess.club) are forwarded via a PCRE virtual_alias_maps
+#   catch-all to djbclark@gmail.com, replacing Cloudflare Email Routing on the apex.
+# - DKIM: OpenDKIM signs maynardchess.club with selector "lists", RSA 2048, key generated on the host
 #   in /var/lib/opendkim/keys (outside the Nix store). Print the DNS TXT with: mailman-dkim-dns
 # - STARTTLS: a self-signed certificate generated on the host in /var/lib/postfix-tls. The only ACME setup on
 #   vps-hub is ade-nats-cloud's DNS-01 for cloud-nats.fiefd.com, whose Cloudflare token covers fiefd.com, not
@@ -29,7 +30,7 @@
 }:
 
 let
-  listDomain = "lists.maynardchess.club";
+  listDomain = "maynardchess.club";
   # SMTP name (MX target, SPF, PTR): never proxied, so Cloudflare cannot intercept port 25.
   mailHost = "mx.maynardchess.club";
   # Public web names, both proxied through the Cloudflare Tunnel to loopback nginx.
@@ -41,6 +42,15 @@ let
   milterPort = 8891;
   tlsDir = "/var/lib/postfix-tls";
   tunnelToken = "/etc/credstore/cloudflared-mailman-token";
+
+  # Catch-all for maynardchess.club: keep all maynard-chess* Mailman addresses (including +VERP/+confirm)
+  # unchanged so transport_maps delivers them to LMTP, and forward djbclark@maynardchess.club and any other
+  # non-list address on maynardchess.club to djbclark@gmail.com.
+  virtualCatchall = pkgs.writeText "postfix-virtual-maynardchess-catchall" ''
+    /^(maynard-chess(-(bounces|confirm|join|leave|owner|request|subscribe|unsubscribe))?(\+[^@]*)?@maynardchess\.club)$/ $1
+    /^djbclark(\+[^@]*)?@maynardchess\.club$/ djbclark@gmail.com
+    /^.+@maynardchess\.club$/ djbclark@gmail.com
+  '';
 
   # Landing page for https://mail.maynardchess.club/: its only link goes to /mailman/.
   landingPage = pkgs.writeTextDir "index.html" ''
@@ -79,7 +89,7 @@ let
       bits=$(openssl rsa -in "$key" -noout -text 2>/dev/null | sed -n 's/.*(\([0-9]*\) bit.*/\1/p' | head -n1)
       echo "# ${dkimSelector}._domainkey.${listDomain} (RSA $bits-bit)"
       echo '${dkimSelector}._domainkey.${listDomain}. IN TXT "v=DKIM1; k=rsa; p='"$p"'"'
-      echo "# Cloudflare: type TXT, name ${dkimSelector}._domainkey.lists, content:"
+      echo "# Cloudflare: type TXT, name ${dkimSelector}._domainkey, content:"
       echo "v=DKIM1; k=rsa; p=$p"
     '';
   };
@@ -105,6 +115,7 @@ in
         "proxy:unix:passwd.byname"
         "$alias_maps"
       ];
+      virtual_alias_maps = [ "pcre:${virtualCatchall}" ];
       # Inbound STARTTLS (opportunistic) with the host-generated self-signed certificate.
       smtpd_tls_chain_files = [
         "${tlsDir}/mail.key"

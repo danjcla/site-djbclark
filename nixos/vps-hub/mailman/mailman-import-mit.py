@@ -27,7 +27,7 @@ import subprocess
 import sys
 import tempfile
 
-LIST = "maynard-chess@lists.maynardchess.club"
+LIST = "maynard-chess@maynardchess.club"
 NEW_OWNER = "djbclark@gmail.com"
 REPLACED_OWNERS = {"djbclark@mit.edu"}
 
