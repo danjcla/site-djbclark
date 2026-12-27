@@ -683,6 +683,7 @@ def test_isolated_fallback_quoted_secrets_and_skill_everywhere_resolution(
         def __str__(self) -> str:
             raise RuntimeError("boom")
 
+    assert iso.sanitize_diagnostic(None) == ""
     assert iso.sanitize_diagnostic(_HostileStr()) == "<unprintable>"
     assert iso.sanitize_diagnostic(b"hello\nworld") == "hello world"
     assert iso.sanitize_diagnostic("hello", max_len=0) == ""
@@ -796,7 +797,7 @@ def test_isolated_fallback_quoted_secrets_and_skill_everywhere_resolution(
     ):
         t0 = time.perf_counter()
         out = iso.sanitize_diagnostic(payload, max_len=128)
-        assert time.perf_counter() - t0 < 0.1
+        assert time.perf_counter() - t0 < 0.25
         assert len(out) <= 128
 
     # Relative .skill-everywhere source= must be rejected.

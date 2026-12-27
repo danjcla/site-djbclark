@@ -196,6 +196,8 @@ def _fallback_sanitize_diagnostic(
         max_bytes is not None and max_bytes <= 0
     ):
         return ""
+    if value is None:
+        return ""
     if isinstance(value, (bytes, bytearray, memoryview)):
         s = bytes(value).decode("utf-8", errors="replace")
     else:
@@ -214,7 +216,7 @@ def _fallback_sanitize_diagnostic(
         s = _FALLBACK_BEARER_RE.sub(_redact_fallback_val, s)
     if "gh" in s or "sk-" in s:
         s = _FALLBACK_TOKEN_RE.sub(_FALLBACK_REDACTED, s)
-    if "--user" in lower or "-u" in s:
+    if ":" in s and ("--user" in lower or "-u" in s):
         s = _FALLBACK_CLI_USER_RE.sub(_redact_fallback_cli_user, s)
     if "--token" in lower or "--password" in lower:
         s = _FALLBACK_CLI_FLAG_RE.sub(_redact_fallback_val, s)
