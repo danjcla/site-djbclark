@@ -306,6 +306,7 @@ def _read_regular_file(path: str) -> tuple[str, os.stat_result]:
         raise ValueError("input contains NUL byte")
     if _has_surrogate(text):
         raise ValueError("input contains invalid Unicode surrogate")
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
     return text, st
 
 

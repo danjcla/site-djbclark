@@ -129,6 +129,34 @@ class CiteSupFunctionalTests(unittest.TestCase):
         )
         self.assertIn("## 12. Evidence table\n", report.read_text(encoding="utf-8"))
 
+    def test_normalizes_crlf_and_cr_line_endings(self) -> None:
+        base = _sample_report(heading="## 12. Evidence table\n")
+        for label, eol in (("crlf", "\r\n"), ("cr", "\r")):
+            report = self.dir / f"{label}.md"
+            report.write_bytes(base.replace("\n", eol).encode("utf-8"))
+            rc, out, err = _run_main([str(report)])
+            self.assertEqual(rc, 0, f"{label}: stdout={out!r} stderr={err!r}")
+            self.assertEqual(err, "")
+            self.assertEqual(
+                out.strip(),
+                "citations numbered: 2; sup runs written: 2; definitions unused: 1",
+            )
+            raw_out = report.read_bytes()
+            self.assertNotIn(b"\r", raw_out)
+            text_out = raw_out.decode("utf-8")
+            self.assertIn("<sup>[1](#E0927)</sup>", text_out)
+            self.assertIn("<sup>[1](#E0927) [2](#E0931)</sup>", text_out)
+            self.assertIn("## 12. Evidence table\n", text_out)
+            self.assertIn(
+                '1. <a id="E0927"></a>E0927 — Claim 1 — Source 1, p.1. <https://example.com/1>\n',
+                text_out,
+            )
+            self.assertIn(
+                '2. <a id="E0931"></a>E0931 — Claim 2 — Source 2, p.2. <https://example.com/2>\n',
+                text_out,
+            )
+            self.assertNotIn("E0999", text_out)
+
     def test_missing_evidence_heading_leaves_file_unchanged(self) -> None:
         report = self.dir / "no-table.md"
         orig = "Body with [^E0927].\n"
