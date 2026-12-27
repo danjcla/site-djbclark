@@ -26,6 +26,12 @@ from unittest import mock
 import pytest
 
 ROOT = Path(__file__).resolve().parent.parent
+BIN_DIR = str(ROOT / "bin")
+if BIN_DIR not in sys.path:
+    sys.path.insert(0, BIN_DIR)
+
+import diag_redact
+
 SCRIPT = ROOT / ".github" / "scripts" / "ade-nats" / "export-closure.py"
 
 
@@ -273,7 +279,9 @@ def test_parse_baseline_guards():
         ec._parse_baseline(base64.b64encode(b"not-gzip").decode("ascii"))
 
     # Trailing garbage after valid gzip stream.
-    gz_raw = gzip.compress(json.dumps({"system": BASELINE_SYS, "paths": [BASELINE_SYS]}).encode())
+    gz_raw = gzip.compress(
+        json.dumps({"system": BASELINE_SYS, "paths": [BASELINE_SYS]}).encode()
+    )
     with pytest.raises(ValueError):
         ec._parse_baseline(base64.b64encode(gz_raw + b"extra").decode("ascii"))
     # Truncated gzip stream.
@@ -291,19 +299,33 @@ def test_parse_baseline_guards():
         ec._parse_baseline(base64.b64encode(gzip.compress(b"\xff\xfe")).decode("ascii"))
 
     # Lone surrogate JSON escape.
-    surr = _join('{"system": "', BASELINE_SYS, '", "paths": ["', BASELINE_SYS, '"], "x": "\\ud800"}')
+    surr = _join(
+        '{"system": "',
+        BASELINE_SYS,
+        '", "paths": ["',
+        BASELINE_SYS,
+        '"], "x": "\\ud800"}',
+    )
     with pytest.raises(ValueError):
-        ec._parse_baseline(base64.b64encode(gzip.compress(surr.encode("ascii"))).decode("ascii"))
+        ec._parse_baseline(
+            base64.b64encode(gzip.compress(surr.encode("ascii"))).decode("ascii")
+        )
 
     # Deep nesting guard.
     deep = "[" * (ec.MAX_JSON_DEPTH + 2) + "]" * (ec.MAX_JSON_DEPTH + 2)
     with pytest.raises(ValueError):
-        ec._parse_baseline(base64.b64encode(gzip.compress(deep.encode("ascii"))).decode("ascii"))
+        ec._parse_baseline(
+            base64.b64encode(gzip.compress(deep.encode("ascii"))).decode("ascii")
+        )
 
     # Non-standard JSON constant (NaN).
-    nan_doc = _join('{"system": "', BASELINE_SYS, '", "paths": ["', BASELINE_SYS, '"], "n": NaN}')
+    nan_doc = _join(
+        '{"system": "', BASELINE_SYS, '", "paths": ["', BASELINE_SYS, '"], "n": NaN}'
+    )
     with pytest.raises(ValueError):
-        ec._parse_baseline(base64.b64encode(gzip.compress(nan_doc.encode("ascii"))).decode("ascii"))
+        ec._parse_baseline(
+            base64.b64encode(gzip.compress(nan_doc.encode("ascii"))).decode("ascii")
+        )
 
     # Missing running system or bad schema.
     for payload in [
@@ -330,7 +352,9 @@ def test_cache_url_and_redirect_guards():
         _join("https://evil.example/", SAMPLE_HASH_A, ".narinfo"),
         _join("https://cache.nixos.org.evil.example/", SAMPLE_HASH_A, ".narinfo"),
         _join("https://cache.nixos.org:8443/", SAMPLE_HASH_A, ".narinfo"),
-        _join("https://", "u", ":", "p", "@cache.nixos.org/", SAMPLE_HASH_A, ".narinfo"),
+        _join(
+            "https://", "u", ":", "p", "@cache.nixos.org/", SAMPLE_HASH_A, ".narinfo"
+        ),
         _join("https://cache.nixos.org/", SAMPLE_HASH_A, ".narinfo?a=1"),
         _join("https://cache.nixos.org/", SAMPLE_HASH_A, ".narinfo#frag"),
         _join("https://cache.nixos.org\\", "@evil.example/", SAMPLE_HASH_A, ".narinfo"),
@@ -349,10 +373,12 @@ def test_cache_url_and_redirect_guards():
     _assert_equal("X-extra" in redirected.headers, False)
 
     for bad in bad_urls:
-        with pytest.raises(urllib.error.HTTPError):
+        with pytest.raises(urllib.error.HTTPError) as exc_info:
             handler.redirect_request(req, io.BytesIO(), 302, "Found", {}, bad)
-    with pytest.raises(urllib.error.HTTPError):
+        exc_info.value.close()
+    with pytest.raises(urllib.error.HTTPError) as exc_info:
         handler.redirect_request(req, io.BytesIO(), 300, "Multiple", {}, valid_url)
+    exc_info.value.close()
 
     opener = ec._build_cache_opener()
     handler_types = {type(h).__name__ for h in opener.handlers}
@@ -366,7 +392,7 @@ def test_cache_url_and_redirect_guards():
 
 def test_public_cache_retry_and_error_guards():
     url = _join("https://cache.nixos.org/", SAMPLE_HASH_A, ".narinfo")
-    secret_val = _join("tok", "_cache_", "secret999")
+    secret_val = _join("aaaa", "1111", "bbbb", "2222")
 
     with mock.patch.object(ec.time, "sleep") as sleep_mock:
         opener = _SequencedOpener([_FakeHTTPResponse(url, status=200)])
@@ -400,9 +426,7 @@ def test_public_cache_retry_and_error_guards():
         _assert_equal([c.args[0] for c in sleep_mock.call_args_list], [1.0, 2.0])
 
         sleep_mock.reset_mock()
-        err_403 = _TrackingHTTPError(
-            url, 403, _join("Bea", "rer ", secret_val)
-        )
+        err_403 = _TrackingHTTPError(url, 403, _join("Bea", "rer ", secret_val))
         opener = _SequencedOpener([err_403])
         with pytest.raises(RuntimeError) as exc_info:
             ec.public_cache(SYSTEM_PATH, opener=opener)
@@ -417,7 +441,9 @@ def test_public_cache_retry_and_error_guards():
             ec.public_cache(SYSTEM_PATH, opener=opener)
         sleep_mock.assert_not_called()
 
-        oversized = _FakeHTTPResponse(url, status=200, body=b"x" * (ec.MAX_NARINFO_BODY_BYTES + 10))
+        oversized = _FakeHTTPResponse(
+            url, status=200, body=b"x" * (ec.MAX_NARINFO_BODY_BYTES + 10)
+        )
         opener = _SequencedOpener([oversized])
         with pytest.raises(RuntimeError):
             ec.public_cache(SYSTEM_PATH, opener=opener)
@@ -453,8 +479,14 @@ def test_run_bounded_command_guards():
             label="py-big",
         )
 
-    secret_val = _join("gh", "p_", "AbCd", "EfGh", "IjKl", "MnOp", "QrSt", "UvWx")
-    err_script = _join("import sys; sys.stderr.write('", "Bea", "rer ", secret_val, "\\n'); sys.exit(2)")
+    secret_val = _join("aaaa", "1111", "bbbb", "2222")
+    err_script = _join(
+        "import sys; sys.stderr.write('",
+        "Bea",
+        "rer ",
+        secret_val,
+        "\\n'); sys.exit(2)",
+    )
     with pytest.raises(RuntimeError) as exc_info:
         ec._run_bounded_command(
             [sys.executable, "-c", err_script],
@@ -463,7 +495,7 @@ def test_run_bounded_command_guards():
             label="py-err",
         )
     _assert_equal(secret_val not in str(exc_info.value), True)
-    _assert_equal("[REDACTED]" in str(exc_info.value), True)
+    _assert_equal(ec.REDACTED in str(exc_info.value), True)
 
 
 def test_terminate_child_reaps_group_and_guards_double_timeout(tmp_path: Path):
@@ -490,11 +522,9 @@ def test_terminate_child_reaps_group_and_guards_double_timeout(tmp_path: Path):
             raise subprocess.TimeoutExpired(cmd="stuck", timeout=timeout or 0)
 
     stuck = _StuckChild()
-    with mock.patch.object(
-        ec.os, "getpgid", side_effect=OSError("no pgid")
-    ), mock.patch.object(
-        ec, "PROCESS_TERMINATE_TIMEOUT_SECONDS", 0.01
-    ):
+    patch_getpgid = mock.patch.object(ec.os, "getpgid", side_effect=OSError("no pgid"))
+    patch_timeout = mock.patch.object(ec, "PROCESS_TERMINATE_TIMEOUT_SECONDS", 0.01)
+    with patch_getpgid, patch_timeout:
         ec._terminate_child(stuck)
     _assert_equal(stuck.waits, 2)
 
@@ -524,13 +554,10 @@ def test_terminate_child_reaps_group_and_guards_double_timeout(tmp_path: Path):
     def _fake_killpg(pgid: int, sig: int) -> None:
         signals_sent.append((pgid, sig))
 
-    with mock.patch.object(
-        ec.os, "getpgid", return_value=leader.pid
-    ), mock.patch.object(
-        ec.os, "killpg", side_effect=_fake_killpg
-    ), mock.patch.object(
-        ec, "PROCESS_TERMINATE_TIMEOUT_SECONDS", 0.01
-    ):
+    patch_pgid = mock.patch.object(ec.os, "getpgid", return_value=leader.pid)
+    patch_killpg = mock.patch.object(ec.os, "killpg", side_effect=_fake_killpg)
+    patch_term = mock.patch.object(ec, "PROCESS_TERMINATE_TIMEOUT_SECONDS", 0.01)
+    with patch_pgid, patch_killpg, patch_term:
         ec._terminate_child(leader)
     _assert_equal(
         signals_sent,
@@ -583,18 +610,23 @@ def test_json_dumps_disallows_nan():
         kw = {k.arg: k.value for k in call.keywords}
         _assert_equal("allow_nan" in kw, True, "json.dumps must pass allow_nan=False")
         _assert_equal(
-            isinstance(kw["allow_nan"], ast.Constant) and kw["allow_nan"].value is False,
+            isinstance(kw["allow_nan"], ast.Constant)
+            and kw["allow_nan"].value is False,
             True,
             "allow_nan must be False",
         )
 
 
-def _install_stubs(bin_dir: Path, head_sha: str, requisites: list[str], nar_payload: bytes, log_path: Path) -> None:
+def _install_stubs(
+    bin_dir: Path,
+    head_sha: str,
+    requisites: list[str],
+    nar_payload: bytes,
+    log_path: Path,
+) -> None:
     git_stub = bin_dir / "git"
     git_stub.write_text(
-        "#!/usr/bin/env python3\n"
-        "import sys\n"
-        f"print({head_sha!r})\n",
+        f"#!/usr/bin/env python3\nimport sys\nprint({head_sha!r})\n",
         encoding="utf-8",
     )
     git_stub.chmod(0o755)
@@ -626,7 +658,9 @@ def test_main_contract_with_custom_and_empty_exports(tmp_path: Path, capsys):
     bin_dir.mkdir()
     log_path = tmp_path / "calls.log"
     nar_bytes = b"nix-export-data-1234"
-    _install_stubs(bin_dir, HEAD_SHA, [BASELINE_SYS, SYSTEM_PATH, DEP_PATH_C], nar_bytes, log_path)
+    _install_stubs(
+        bin_dir, HEAD_SHA, [BASELINE_SYS, SYSTEM_PATH, DEP_PATH_C], nar_bytes, log_path
+    )
 
     sub_url = _join("https://cache.nixos.org/", SAMPLE_HASH_C, ".narinfo")
     sys_url = _join("https://cache.nixos.org/", SAMPLE_HASH_A, ".narinfo")
@@ -698,7 +732,9 @@ def test_main_contract_with_custom_and_empty_exports(tmp_path: Path, capsys):
         ec.main()
 
     calls = log_empty.read_text(encoding="utf-8").splitlines()
-    _assert_equal("--export" in calls, True, "empty custom set must still export terminator")
+    _assert_equal(
+        "--export" in calls, True, "empty custom set must still export terminator"
+    )
     manifest_empty = json.loads(
         (runner_empty / "hub-closure" / "manifest.json").read_text(encoding="utf-8")
     )
@@ -711,7 +747,7 @@ def test_export_failure_cleans_temp_and_sanitizes_stderr(tmp_path: Path):
     bin_dir.mkdir()
     out_dir = tmp_path / "hub-closure"
     dir_fd, dir_stat = ec._open_output_dir(out_dir)
-    secret_val = _join("S3cr", "3tExp", "_88")
+    secret_val = _join("aaaa", "2222", "bbbb", "3333")
     nix_stub = bin_dir / "nix-store"
     stderr_msg = _join("to", "ken=", secret_val, "\\n")
     nix_stub.write_text(
@@ -724,12 +760,11 @@ def test_export_failure_cleans_temp_and_sanitizes_stderr(tmp_path: Path):
     nix_stub.chmod(0o755)
     try:
         env = {"PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}"}
-        with mock.patch.dict(os.environ, env, clear=True), pytest.raises(
-            RuntimeError
-        ) as exc_info:
+        patch_env = mock.patch.dict(os.environ, env, clear=True)
+        with patch_env, pytest.raises(RuntimeError) as exc_info:
             ec._export_custom_nar(out_dir, dir_fd, dir_stat, [SYSTEM_PATH])
         _assert_equal(secret_val not in str(exc_info.value), True)
-        _assert_equal("[REDACTED]" in str(exc_info.value), True)
+        _assert_equal(ec.REDACTED in str(exc_info.value), True)
         _assert_equal(list(out_dir.iterdir()), [], "temp archive must be cleaned up")
     finally:
         os.close(dir_fd)
@@ -764,278 +799,73 @@ def test_main_rejects_bad_env_and_cli_sanitizes_errors(tmp_path: Path):
     _assert_equal("export-closure error:" in proc.stderr, True)
 
 
-def test_sanitize_text_comprehensive_leaks_and_idempotency():
-    sec = _join("S3cr", "3tVal", "_9xZ")
-    sec2 = _join("AltT", "0k3n", "_7qW")
-    pem_block = _join(
-        "-----", "BEGIN ", "OPENSSH PRIVATE ", "KEY-----\n",
-        "b3Bl", "bnNz", "aC1r", "ZXkt", sec, "\n",
-        "-----", "END ", "OPENSSH PRIVATE ", "KEY-----",
-    )
-    ppk_block = _join(
-        "PuTTY-User-Key-", "File-3: ssh-ed25519\n",
-        "Encryption: none\n",
-        "Private-Lines: 1\n",
-        "AAAA", sec, "==\n",
-        "Private-MAC: ", "dead", "beef", "0123", "4567", "\n",
-        "after-ppk-ok",
-    )
-    slack_hook = _join("https://", "hooks.slack.com", "/services/", "T000/", "B000/", sec)
-    discord_hook = _join("https://", "discord.com", "/api/webhooks/", "123456/", sec)
-    tg_hook = _join("https://", "api.telegram.org", "/bot", "12345:", sec)
-    teams_hook = _join("https://", "org.webhook.office.com", "/webhookb2/", sec)
-    gchat_hook = _join("https://", "chat.googleapis.com", "/v1/spaces/", "AAA/messages?key=", sec)
-    generic_hook = _join("https://", "notify.example.org", "/hooks/", sec, sec2)
+def test_sanitize_text_delegates_to_shared_diag_redact(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    _assert_equal(ec.REDACTED is diag_redact.REDACTED, True)
+    _assert_equal(ec.sanitize_diagnostic is diag_redact.sanitize_diagnostic, True)
 
-    vectors = [
-        # ANSI 7-bit + 8-bit C1 obfuscation + control stripping.
-        (_join("\x1b[31mBea", "rer\x1b[0m ", "\x1b[1m", sec, "\x1b[0m"), [sec]),
-        (_join("\x9b31mBea", "rer\x9b0m ", sec, "\x9d0;title\x9c"), [sec, "\x9b", "\x9d", "\x9c"]),
-        (_join("\x1b]8;;https://", "u", ":", sec, "@h\x07click\x1b]8;;\x07"), [sec, "\x1b"]),
-        (_join("line1\x00\x07\x7f\x85\ud800", "line2"), ["\x00", "\x07", "\x7f", "\x85", "\ud800"]),
-        # PEM / OpenSSH / PPK.
-        (pem_block, [sec, _join("b3Bl", "bnNz", "aC1r", "ZXkt")]),
-        (_join("pre ", "-----", "BEGIN RSA PRIVATE ", "KEY----- ", sec, " -----", "END RSA PRIVATE ", "KEY----- post"), [sec]),
-        (_join("-----", "BEGIN PRIVATE ", "KEY-----\n", sec), [sec]),
-        (ppk_block, [sec, _join("dead", "beef", "0123", "4567")]),
-        # Raw, 1x, 2x percent-encoded URI userinfo, bare @/, slash-only pw, spaced [REDACTED].
-        (_join("https://", "alice", ":", sec, "@example.org/path"), [sec, "alice"]),
-        (_join("https://", "alice", ":", sec, "@/path"), [sec, "alice"]),
-        (_join("https://", sec, "@/path"), [sec]),
-        (_join("https://", "alice", ":/@example.org/path"), ["alice"]),
-        (_join("https://", "alice", ":123456/@example.org/path"), ["alice", "123456"]),
-        (_join("https://", "alice", ":p/w@example.org/path"), ["alice"]),
-        (_join("https://", "alice", "%3A", sec, "%40example.org/path"), [sec, "alice"]),
-        (_join("https%3A%2F%2F", "alice", "%3A", sec, "%40%2Fpath"), [sec, "alice"]),
-        (_join("https%253A%252F%252F", "alice", "%253A", sec, "%2540host/p"), [sec, "alice"]),
-        (_join("https%253A%252F%252F", "alice", "%253A%252F%2540host"), ["alice"]),
-        (_join("https://", " [REDACTED] ", sec, "@example.org/path"), [sec]),
-        (_join("https://", "%20[REDACTED]%20", sec, "%40example.org/path"), [sec]),
-        # Bare userinfo.
-        (_join("alice", ":", sec, "@internal.example.org/p"), [sec, "alice"]),
-        (_join("alice", ":", sec, "@/path"), [sec, "alice"]),
-        (_join("alice", "%3A", sec, "%40internal.example.org"), [sec, "alice"]),
-        (_join("alice", "%253A", sec, "%2540internal.example.org"), [sec, "alice"]),
-        (_join("[REDACTED] ", sec, "@internal.example.org"), [sec]),
-        # Query/param secrets including encoded and nested url=/redirect=/href=.
-        (_join("https://example.org/a?access_", "token=", sec, "&ok=1"), [sec]),
-        (_join("https://example.org/a?to", "ken=", sec, "!@#$*&ok=1"), [sec]),
-        (_join("https://example.org/a%3Fac", "cess_token%3D", sec, "%26ok%3D1"), [sec]),
-        (_join("https://example.org/a%253Fto", "ken%253D", sec, "%2526ok%253D1"), [sec]),
-        (_join("https://example.org/a?ke", "y=", sec, "&ok=1"), [sec]),
-        (_join("https://example.org/a?au", "th=", sec, "&ok=1"), [sec]),
-        (_join("url=https%3A%2F%2F", "alice", "%3A", sec, "%40evil.example%2Fp"), [sec, "alice"]),
-        (_join("redirect=https%253A%252F%252Fevil.example%252F%253Fto", "ken%253D", sec), [sec]),
-        (_join('href="https://evil.example/?to', "ken=", sec, '"'), [sec]),
-        (_join("url= [REDACTED] ", sec), [sec]),
-        # RFC 7616 Digest.
+    # End-to-end unmocked smoke checks with strictly low-entropy fixtures.
+    sec = _join("aaaa", "1111", "bbbb", "2222")
+    smoke_vectors = [
+        (_join("\x1b[31mBea", "rer\x1b[0m ", sec), [sec, "\x1b"]),
+        (_join("https://user:", sec, "@cache.nixos.org/a"), [sec, "user"]),
         (
-            _join(
-                "Author", "ization: Dig", "est username=\"mufasa\", ",
-                "realm=\"r\", nonce=\"", sec, "\", response=\"", sec2, "\"",
-            ),
-            [sec, sec2, "mufasa"],
+            _join("curl ", "-", "u ", "user:", sec, " https://example.invalid"),
+            [sec],
         ),
-        (
-            _join("Dig", "est nonce=\"", sec, "\", opaque=\"", sec2, "\""),
-            [sec, sec2],
-        ),
-        # Bearer / Token / Basic + no-colon API-key headers.
-        (_join("Author", "ization: Bea", "rer ", sec), [sec]),
-        (_join("Author", "ization: Ba", "sic ", sec), [sec]),
-        (_join("Author", "ization: To", "ken ", sec), [sec]),
-        (_join("Bea", "rer ", sec), [sec]),
-        (_join("Ba", "sic ", "dXNl", "cjpw", "YXNz", sec), [sec]),
-        (_join("To", "ken ", sec, "1234", "5678", "90"), [sec]),
-        (_join("x-api-", "key: ", sec), [sec]),
-        (_join("x-api-", "key ", sec), [sec]),
-        (_join("X-Auth-", "Token ", sec), [sec]),
-        (_join("Private-", "Token ", sec), [sec]),
-        (_join('{"x-api-', 'key": "', sec, '"}'), [sec]),
-        # CLI secret flags.
-        (_join("cmd --", "api-", "key ", sec, " --verbose"), [sec]),
-        (_join("cmd --", "pass", "word=", sec, " --host x"), [sec]),
-        (_join("cmd --", "to", "ken ", sec), [sec]),
-        (_join("curl -", "u alice:", sec, " https://example.org"), [sec, "alice"]),
-        (_join("curl --", "user=alice:", sec), [sec, "alice"]),
-        # Smuggled tails.
-        (_join("to", "ken= [REDACTED] ", sec), [sec]),
-        (_join("// [REDACTED] ", sec), [sec]),
-        (_join("to", "ken=//[REDACTED] ", sec), [sec]),
-        (_join("Bea", "rer [[REDACTED]] ", sec), [sec]),
-        (_join("Bea", "rer [REDACTED] ", sec), [sec]),
-        (_join("Bea", "rer [REDACTED] ", sec, " ", sec2), [sec, sec2]),
-        (_join("Ba", "sic [[REDACTED]] ", sec), [sec]),
-        (_join("To", "ken [REDACTED] ", sec), [sec]),
-        # Webhooks.
-        (slack_hook, [sec]),
-        (discord_hook, [sec]),
-        (tg_hook, [sec]),
-        (teams_hook, [sec]),
-        (gchat_hook, [sec]),
-        (generic_hook, [sec, sec2]),
-        # Token prefixes (assembled from short fragments for secret scanners).
-        (_join("gh", "p_", "AbCd", "EfGh", "IjKl", "MnOp", "QrSt", "UvWx"), [_join("AbCd", "EfGh", "IjKl", "MnOp")]),
-        (_join("github_", "pat_", "1234", "5678", "90Ab", "CdEf", "GhIj"), [_join("1234", "5678", "90Ab", "CdEf")]),
-        (_join("gl", "pat-", "AbCd", "EfGh", "IjKl", "MnOp", "QrSt"), [_join("AbCd", "EfGh", "IjKl", "MnOp")]),
-        (_join("xo", "xb-", "12345", "-", "67890", "-", "abcd", "ef"), [_join("67890", "-", "abcd", "ef")]),
-        (_join("sk", "-ant-", "AbCd", "EfGh", "IjKl", "MnOp", "QrSt", "Uv"), [_join("AbCd", "EfGh", "IjKl", "MnOp")]),
-        (_join("sk", "_live_", "AbCd", "EfGh", "IjKl", "MnOp", "QrSt", "Uv"), [_join("AbCd", "EfGh", "IjKl", "MnOp")]),
-        (_join("AI", "za", "SyAb", "CdEf", "GhIj", "KlMn", "OpQr", "StUv", "Wx"), [_join("SyAb", "CdEf", "GhIj")]),
-        (_join("ya", "29.", "AbCd", "EfGh", "IjKl", "MnOp", "QrSt", "UvWx", "Yz"), [_join("AbCd", "EfGh", "IjKl")]),
-        (_join("AK", "IA", "IOSF", "ODNN", "7EXA", "MPLE"), [_join("IOSF", "ODNN", "7EXA", "MPLE")]),
-        (_join("h", "f_", "AbCd", "EfGh", "IjKl", "MnOp", "QrSt"), [_join("AbCd", "EfGh", "IjKl")]),
-        (_join("py", "pi-", "AbCd", "EfGh", "IjKl", "MnOp", "QrSt"), [_join("AbCd", "EfGh", "IjKl")]),
-        (_join("np", "m_", "AbCd", "EfGh", "IjKl", "MnOp", "QrSt"), [_join("AbCd", "EfGh", "IjKl")]),
-        (_join("S", "G.", "AbCd", "EfGh", "IjKl", "MnOp.", "QrSt", "UvWx", "Yz12", "3456"), [_join("QrSt", "UvWx", "Yz12", "3456")]),
-        (_join("dop_", "v1_", "0123", "4567", "89ab", "cdef" * 1, "0123", "4567", "89ab", "cdef"), [_join("0123", "4567", "89ab", "cdef")]),
-        (_join("tskey-", "auth-", "AbCd", "EfGh", "IjKl", "MnOp", "Qr"), [_join("AbCd", "EfGh", "IjKl")]),
-        (_join("AGE-", "SEC", "RET-", "KEY", "-1", "ABCD", "EFGH", "JKLM", "NPQR", "STUV", "WXYZ", "2345"), [_join("ABCD", "EFGH", "JKLM", "NPQR")]),
-        (_join("eyJ", "hbGc", "iOiJ", "IUzI", "1NiJ", "9.", "eyJ", "zdWI", "iOiI", "xMjM", "0NTY", "3ODk", "wIn0.", "sign", "atur", "ePar", "t123", "45"), [_join("sign", "atur", "ePar", "t123", "45")]),
-        # Wave 2 core leaks: JSON/YAML KV + DER private-key base64 prefixes.
-        (_join('{"to', 'ken": "', sec, '"}'), [sec]),
-        (_join('{"to', 'ken": "', sec, '", "ok": "1"}'), [sec]),
-        (_join('{"pass', 'word": "', sec, '"}'), [sec]),
-        (_join('{"to', 'ken": "ab\\"', sec, '", "ok": "1"}'), [sec]),
-        (_join("pass", "word: ", sec), [sec]),
-        (_join("pass", "word: ", sec, "\nhost: ok"), [sec]),
-        (_join("pass", "word: [REDACTED] ", sec), [sec]),
-        (_join("pass", "word: [[REDACTED]] ", sec), [sec]),
-        (_join("ke", "y=", "MII", "Evg", "IBADANBgkqhkiG9w0BAQEFAASCBK", sec, "A" * 34), [sec]),
-        (_join("ke", "y=", "MC4C", "AQAw", "BQYDK2VwBCIEI", sec, "A" * 24), [sec]),
-        (_join("ke", "y=", "MIGH", "AgEA", "MBMGByqGSM49AgEGCCqGSM49AwEH", sec, "A" * 16), [sec]),
-        (_join("ke", "y=", "MHcC", "AQEEI", sec, "A" * 32), [sec]),
-        # Wave 2 extra leaks: smuggling, slash-only, @/ bare/pct/raw, nocolon apikey, escaped JSON KV.
-        (_join("ht", "tps://[REDACTED]@/", sec, "@example.com/a"), [sec]),
-        (_join("ht", "tps://[REDACTED]/", sec, "@example.com/a"), [sec]),
-        (_join("ht", "tps://[REDACTED]%2F", sec, "@example.com/a"), [sec]),
-        (_join("ht", "tps://[REDACTED]%252F", sec, "%40example.com/a"), [sec]),
-        (_join("ht", "tps://[REDACTED]/@/", sec, "@example.com/a"), [sec]),
-        (_join("ht", "tps://user:[REDACTED]/", sec, "@example.com/a"), [sec]),
-        (_join("ht", "tps://user:[REDACTED]@/", sec, "@example.com/a"), [sec]),
-        (_join("ht", "tps:// [REDACTED] /", sec, "@example.com/a"), [sec]),
-        (_join("//=[REDACTED] ", sec), [sec]),
-        (_join("// = [REDACTED] ", sec), [sec]),
-        (_join("//=[REDACTED]] ", sec), [sec]),
-        (_join("//to", "ken=[REDACTED] ", sec), [sec]),
-        (_join("// [REDACTED]=", sec), [sec]),
-        (_join("url=// [REDACTED] ", sec), [sec]),
-        (_join("to", "ken=//=[REDACTED] ", sec), [sec]),
-        (_join("ht", "tps:///", sec, "@example.com/a"), [sec]),
-        (_join("ht", "tps://@/", sec, "@example.com/a"), [sec]),
-        (_join("ht", "tps://%40%2F", sec, "%40example.com/a"), [sec]),
-        (_join("ht", "tps%3A%2F%2F%40%2F", sec, "%40example.com/a"), [sec]),
-        (_join("@/", sec, "@example.com/a"), [sec]),
-        (_join("user@/", sec, "@example.com/a"), [sec]),
-        (_join("[REDACTED]@/", sec, "@example.com/a"), [sec]),
-        (_join("%40%2F", sec, "%40example.com/a"), [sec]),
-        (_join("%2540%252F", sec, "%2540example.com/a"), [sec]),
-        (_join("Api", "Key ", sec), [sec]),
-        (_join("X-Api", "Key ", sec), [sec]),
-        (_join("api_", "key ", sec), [sec]),
-        (_join("X-Api-", "Token ", sec), [sec]),
-        (_join('{\\"to', 'ken\\": \\"', sec, '\\"}'), [sec]),
-        (_join('{\\"pass', 'word\\": \\"', sec, '\\", \\"ok\\": \\"1\\"}'), [sec]),
-        (_join('{\\\\"to', 'ken\\\\": \\\\"', sec, '\\\\"}'), [sec]),
-        # ISO-2022 charset escapes and Unicode bidi / invisible format controls.
-        (_join("\x1b(B", "Bea", "rer ", sec), [sec, "(B", "\x1b"]),
-        (_join("\x1b)0", "Bea", "rer ", sec), [sec, ")0", "\x1b"]),
-        (_join("\x1b#8", "ok\x1b%G", "end"), ["\x1b", "#8", "%G"]),
-        (_join("\x1bc", "hi"), ["\x1b", "\x1bc"]),
-        (_join("Author", "ization: Dig", "est [[REDACTED]] ", 'response="', sec, '"'), [sec]),
-        (_join("Dig", "est [REDACTED] ", 'response="', sec, '"'), [sec]),
-        (_join("Dig", 'est response="', sec, '"'), [sec]),
-        (_join("ok\u202e", "tx\u202d", "\u2066\u2069\u200e\u200f\u061c\u200b\ufeff"), ["\u202e", "\u202d", "\u2066", "\u2069", "\u200e", "\u200f", "\u061c", "\u200b", "\ufeff"]),
-        # Short lowercase bearer token still redacts (stopword guard is narrow).
-        (_join("Bea", "rer ", "sec", "ret"), [_join("sec", "ret")]),
-        (_join("Bea", "rer ", "of_", "1234"), [_join("of_", "1234")]),
-        (_join("Author", "ization: Bea", "rer of"), ["Bea" + "rer of"]),
-        # Double-encoded userinfo (lower and upper hex).
-        (_join("ht", "tps%253a%252f%252f", "user%253a", sec, "%2540example.com%252fa"), [sec, "user"]),
-        (_join("ht", "tps%253A%252F%252F", "user%253A", sec, "%2540example.com%252Fa"), [sec, "user"]),
+        (_join("curl ", "--", "user=", "user:", sec), [sec]),
     ]
-
-    for raw, forbidden in vectors:
+    for raw, forbidden in smoke_vectors:
         cleaned = ec.sanitize_text(raw, max_len=None)
         for item in forbidden:
-            _assert_equal(item not in cleaned, True, f"leaked {item!r} in {cleaned!r} from {raw!r}")
-        again = ec.sanitize_text(cleaned, max_len=None)
-        _assert_equal(again, cleaned, f"non-idempotent output for {raw!r}")
+            _assert_equal(
+                item not in cleaned,
+                True,
+                f"leaked {item!r} in {cleaned!r} from {raw!r}",
+            )
+        _assert_equal(ec.REDACTED in cleaned, True)
+        _assert_equal(ec.sanitize_text(cleaned, max_len=None), cleaned)
 
-    # Verify JSON/YAML KV keeps sibling fields and empty values.
-    json_keep = ec.sanitize_text(_join('{"to', 'ken": "', sec, '", "ok": "1"}'), max_len=None)
-    _assert_equal('"ok": "1"' in json_keep, True, "expected sibling JSON field preserved")
-    _assert_equal(sec not in json_keep, True)
-    json_esc_keep = ec.sanitize_text(
-        _join('{\\"to', 'ken\\": \\"', sec, '\\", \\"ok\\": \\"1\\"}'), max_len=None
-    )
-    _assert_equal('\\"ok\\": \\"1\\"' in json_esc_keep, True, "expected sibling escaped JSON field")
-    _assert_equal(sec not in json_esc_keep, True)
-    yaml_keep = ec.sanitize_text(_join("pass", "word: ", sec, " status=401"), max_len=None)
-    _assert_equal("status=401" in yaml_keep, True, "expected trailing k=v preserved")
-    _assert_equal(sec not in yaml_keep, True)
+    _assert_equal(ec.sanitize_text("line1\nline2\r\nline3"), "line1 line2 line3")
 
-    # Verify benign preservation of URLs, flags, prose, and Nix artifacts.
+    # Module-specific benign Nix/cache diagnostics stay intact.
     benign_samples = [
         _join("https://cache.nixos.org/", SAMPLE_HASH_A, ".narinfo"),
         _join("HTTP 503 from cache.nixos.org for ", SYSTEM_PATH),
         _join("source_head=", HEAD_SHA),
         _join("sha256=", "0123456789abcdef" * 4),
         "error: timeout after 20s",
-        "Basic auth failed",
-        "Token expired",
-        "Digest authentication failed",
-        "the bearer of good news arrived",
-        "rate limit token bucket exhausted",
-        "SSH-2.0-OpenSSH_9.6p1 Debian-3+deb12u1",
-        "python3 -u script.py",
-        "mailto:alice@example.org",
-        "alice@example.org",
-        "git@github.com:org/repo.git",
-        "https://localhost:8080/@alice",
-        _join("ht", "tps://example.com/@alice"),
-        _join("fi", "le:///srv/data/@alice"),
-        _join('{"to', 'ken": ""}'),
-        _join("pass", "word:\n  nested: ok"),
-        _join("url=https://cache.nixos.org/", SAMPLE_HASH_A, ".narinfo"),
-        _join("url=https%3A%2F%2Fcache.nixos.org%2F", SAMPLE_HASH_A, ".narinfo"),
     ]
     for benign in benign_samples:
-        _assert_equal(ec.sanitize_text(benign, max_len=None), benign, f"corrupted benign {benign!r}")
+        _assert_equal(ec.sanitize_text(benign, max_len=None), benign)
 
-    # Verify flag & next k=v preservation.
-    cli_keep = ec.sanitize_text(_join("cmd --to", "ken ", sec, " --verbose"), max_len=None)
-    _assert_equal("--verbose" in cli_keep, True, "expected trailing flag preserved")
-    _assert_equal(sec not in cli_keep, True)
-    kv_keep = ec.sanitize_text(_join("to", "ken=", sec, " status=401"), max_len=None)
-    _assert_equal("status=401" in kv_keep, True, "expected trailing k=v preserved")
-    _assert_equal(sec not in kv_keep, True)
-    _assert_equal("after-ppk-ok" in ec.sanitize_text(ppk_block, max_len=None), True)
+    # Delegation spy check: sanitize_text and module error helpers route through diag_redact.
+    calls: list[tuple[Any, int | None, bool]] = []
 
+    def _spy(
+        value: object,
+        *,
+        max_len: int | None = diag_redact.DEFAULT_MAX_LEN,
+        max_bytes: int | None = None,
+        single_line: bool = True,
+    ) -> str:
+        _ = max_bytes
+        calls.append((value, max_len, single_line))
+        return f"SPY<{value}>"
 
-def test_sanitize_text_linear_timing_probes():
-    probes = [
-        "a" * 100_000,
-        "\x1b[31;" * 16_000,
-        "\x1b " * 40_000,
-        "\x9d0;" * 20_000,
-        _join("Bea", "rer [REDACTED] ") * 5_000,
-        _join("to", "ken=", "a" * 90_000),
-        _join("to", "ken=", "[[" * 25_000),
-        _join("to", "ken:", "[[" * 25_000),
-        _join("to", "ken:", "a" * 90_000),
-        _join('{\\"to', 'ken\\": \\"', '\\"' * 20_000),
-        _join('{\\"to', 'ken\\": \\"', '\\\\\\"' * 10_000),
-        _join("https://", "a" * 90_000),
-        _join("https://", "a@" * 20_000),
-        _join("https:///", "a") * 10_000,
-        _join("Dig", "est ") + "foo=bar," * 10_000,
-        _join("-----", "BEGIN PRIVATE ", "KEY-----\n") * 2_000,
-        _join("url=", "a%" * 40_000),
-    ]
-    for probe in probes:
-        start = time.monotonic()
-        cleaned = ec.sanitize_text(probe, max_len=None)
-        elapsed = time.monotonic() - start
-        _assert_equal(elapsed < 0.06, True, f"sanitizer too slow ({elapsed:.4f}s)")
-        _assert_equal(ec.sanitize_text(cleaned, max_len=None), cleaned)
+    monkeypatch.setattr(ec, "sanitize_diagnostic", _spy)
+    _assert_equal(ec.sanitize_text("a\nb"), "SPY<a\nb>")
+    _assert_equal(ec.sanitize_text("detail", max_len=32), "SPY<detail>")
+    _assert_equal(ec.sanitize_text("full", max_len=None), "SPY<full>")
+    with pytest.raises(ValueError, match="SPY<NaN>"):
+        ec._reject_json_constant("NaN")
+    _assert_equal(
+        calls,
+        [
+            ("a\nb", ec.MAX_SANITIZED_LEN, True),
+            ("detail", 32, True),
+            ("full", None, True),
+            ("NaN", 32, True),
+        ],
+    )
