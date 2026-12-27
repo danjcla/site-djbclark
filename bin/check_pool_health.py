@@ -90,7 +90,7 @@ def read_aiuse(ssh_host: str | None = None) -> dict:
             message = "aiuse not on PATH"
         raise RuntimeError(message) from None
     except subprocess.TimeoutExpired:
-        raise RuntimeError(f"aiuse timed out after {AIUSE_TIMEOUT}s")
+        raise RuntimeError(f"aiuse timed out after {AIUSE_TIMEOUT}s") from None
     if ssh_host and proc.returncode == 255:
         raise RuntimeError("SSH could not read aiuse")
     if proc.returncode not in (0, 3):

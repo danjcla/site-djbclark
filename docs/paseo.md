@@ -39,6 +39,20 @@ site-djbclark f919386, get.sipb.cloud at image `ci-eb12788`, Mac app 0.11.4). An
 next `deploy-apks`. t2e has all three hosts. On s24 the app ignores taps (finger and adb alike, even
 after `pm clear`); djbclark will debug it later.
 
+## Agent providers
+
+Use the native `grok` provider for SuperGrok CLI sessions. Cursor CLI and its
+Pi provider are retired from the site. Cursor Bugbot, Grok Build, Grok Bot, and
+the Trail hooks under `~/.cursor` retain their existing setup.
+
+To retire an existing cursor-agent ACP override, remove the `cursor` entry
+from `agents.providers` in the host's `~/.paseo/config.json` with an atomic
+edit, preserving the other providers and file permissions. The deployed CLI
+requires replacing the entire object for dynamic keys, so avoid passing that
+object on the command line. Apply the saved provider map with
+`paseo daemon reload --json`. A daemon restart requires its own maintenance
+window.
+
 ## Pool readiness checks
 
 The fleet watcher checks the enabled Paseo catalog and the aiuse routing report.

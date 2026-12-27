@@ -237,7 +237,7 @@ def parse_entries(raw: bytes, file_tag: str, base: int = 0) -> list[dict]:
         if cur is not None:
             cur["body"].append(text[i])
         i += 1
-    for n, e in enumerate(entries, 1):
+    for _n, e in enumerate(entries, 1):
         e["id"] = "%s@%d" % (file_tag, e["start"])
         e["file"] = file_tag
         e["end"] = min(e["end"], base + len(raw))

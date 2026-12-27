@@ -45,6 +45,7 @@ jobs:
       github.event_name != 'workflow_dispatch' ||
       inputs.send_test_notification != true
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: read
       issues: write
@@ -52,7 +53,9 @@ jobs:
       # inbox-send is a local action (./.github/actions/inbox-send): without
       # a checkout the runner cannot find it and every notification fails.
       - name: Check out (for the local inbox-send action)
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - name: Read current upstream state
         id: upstream
@@ -171,7 +174,7 @@ jobs:
 
       - name: Notify via Hermes Telegram topic
         if: steps.diff.outputs.changed == 'true'
-        uses: ./.github/actions/inbox-send
+        uses: ./.github/actions/inbox-send # zizmor: ignore[self-repository]
         with:
           route: gha.thaw-next-access-request
           message: ${{ steps.compose.outputs.text }}
@@ -220,11 +223,14 @@ jobs:
       github.event_name == 'workflow_dispatch' &&
       inputs.send_test_notification == true
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: read
     steps:
       - name: Check out (for the local inbox-send action)
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - name: Compose test notification text
         id: compose
@@ -241,7 +247,7 @@ jobs:
           } >>"$GITHUB_OUTPUT"
 
       - name: Send test notification to Hermes Telegram topic
-        uses: ./.github/actions/inbox-send
+        uses: ./.github/actions/inbox-send # zizmor: ignore[self-repository]
         with:
           route: gha.thaw-next-access-request
           message: ${{ steps.compose.outputs.text }}

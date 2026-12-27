@@ -143,7 +143,7 @@ def strip(d):
 
 def update(path, fn, label):
     """Apply fn to the JSON file at path and replace it atomically if fn changed anything."""
-    for attempt in range(3):
+    for _attempt in range(3):
         try:
             st = os.stat(path)
             with open(path) as f:
