@@ -64,6 +64,7 @@ let
     pkgs.coreutils
     pkgs.curl
     pkgs.findutils
+    pkgs.gh # cron 61817e4f5f4f (core-6332-probe-watch) calls it
     pkgs.git
     pkgs.gnugrep
     pkgs.gnused
@@ -152,11 +153,20 @@ let
           @authorized header Authorization "Bearer {${dollar}${token}}"
           handle @authorized {
             ${lib.optionalString mcp ''
-              @funnel path /hermes-mcp
-              rewrite @funnel /mcp
+              # Tailscale strips the --set-path mount before proxying, so the
+              # public /hermes-mcp arrives as / and /hermes-mcp/mcp as /mcp.
+              # Direct loopback callers may still send the prefix.
+              @bare path / /hermes-mcp
+              rewrite @bare /mcp
+              @prefixed path /hermes-mcp/*
+              uri @prefixed strip_prefix /hermes-mcp
             ''}
             reverse_proxy http://${loopback}:${toString upstream} {
               header_up -Authorization
+              ${lib.optionalString mcp ''
+                # mcp-proxy answers 421 to the public Funnel Host header.
+                header_up Host {upstream_hostport}
+              ''}
               flush_interval -1
             }
           }
@@ -444,6 +454,11 @@ in
       };
       hermes-bot-screen = service {
         name = "bot-screen";
+        # cua-driver is a staged, reviewed entrypoint (hermes-staging.md). Until it is
+        # supplied, stay inactive instead of crash-looping: the failing restarts made
+        # switch-to-configuration (and so nixos-upgrade) exit 4. Bot Screen / cua-driver
+        # is operator-ruled non-gating for parity (e2868b5).
+        conditions = staging ++ [ (runtime "cua-driver") ];
         command = ''
           export PATH=${runtimeBin}:"$PATH"
           for executable in Xvnc xfwm4 xfce4-panel xfdesktop xfsettingsd dbus-run-session \

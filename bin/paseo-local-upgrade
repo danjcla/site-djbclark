@@ -73,7 +73,7 @@ class Result:
 def run(argv: list[str], timeout: float = 60, input_text=None) -> Result:
     """Run ARGV (a list, never a shell string); never raises on non-zero exit."""
     try:
-        p = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, start_new_session=True, input=input_text)
+        p = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, start_new_session=True, input=input_text, check=False)
     except (OSError, subprocess.TimeoutExpired) as exc:
         return Result(127, "", f"{argv[0]}: {exc}")
     return Result(p.returncode, p.stdout, p.stderr)

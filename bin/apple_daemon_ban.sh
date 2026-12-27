@@ -105,7 +105,6 @@ FREEZE_LABELS=(
   "com.apple.duetexpertd"    # CoreDuet suggestions expert, suggestd's sibling (2026-10-15)
   "com.apple.mediaanalysisd" # Visual Look Up/Live Text/Photos analysis; main ANE client (2026-10-15)
   "com.apple.campo"          # Siri AI.app; KeepAlive+RunAtLoad; reactivates generativeexperiencesd (2026-10-15)
-  "com.apple.visualintelligenced"
   "com.apple.siriknowledged"
   "com.apple.intelligenceplatformd"   # knowledgeconstructiond's parent (2026-10-15)
   # BiomeAgent is intentionally not frozen (2026-11-08). SecurityAgent blocks
@@ -139,6 +138,9 @@ TERM_LABELS=(
   "com.apple.helpd"
   "com.apple.sirittsd"
   "com.apple.knowledgeconstructiond"   # nightly Apple Intelligence FullPipeline, one-shot (2026-10-15)
+  # Not frozen (2026-12-20): WebKit's Live Text starts VKCImageAnalyzer on the app's main thread when the
+  # mouse rests on a picture, and that waits synchronously on this service. Stopped, it hangs the app.
+  "com.apple.visualintelligenced"
 )
 
 FROZEN=""

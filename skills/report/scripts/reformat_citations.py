@@ -61,7 +61,7 @@ def main():
     header_found = False
     table_data = {}
     
-    for i, line in enumerate(lines):
+    for _i, line in enumerate(lines):
         if line.startswith('| ') and line.endswith(' |'):
             inner = line[2:-2]
             cells = inner.split(' | ')

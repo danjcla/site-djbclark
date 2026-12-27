@@ -2,7 +2,6 @@
 auto-approve permission requests (logging each), record every session update,
 and print a JSON summary. Usage: trial_client.py LABEL WORKDIR PROMPT -- CMD..."""
 import asyncio, json, sys, time
-from typing import Any
 from acp import PROTOCOL_VERSION, Client, RequestError, connect_to_agent
 from acp.schema import (AgentMessageChunk, AllowedOutcome, ClientCapabilities,
     DeniedOutcome, Implementation, RequestPermissionResponse, TextContentBlock)

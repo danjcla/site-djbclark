@@ -20,11 +20,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
-      - uses: cachix/install-nix-action@v31
+      - uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086 # v31
       - name: Check packaged Signal and the private RFB socket
         run: nix build --no-link --print-build-logs ./nixos#checks.x86_64-linux.hermes-bot-screen
 
@@ -39,14 +39,14 @@ jobs:
       HERMES_RELEASE_DISTANCE: '96'
       MCP_SERVE_REVISION: a2cd37a61a887b9f82125be046bb7e096e349610
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: NousResearch/hermes-official-plugins
           ref: ${{ env.MCP_SERVE_REVISION }}
           path: hermes-official-plugins
           sparse-checkout: mcp-serve
           persist-credentials: false
-      - uses: cachix/install-nix-action@v31
+      - uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086 # v31
       - name: Build and verify the pinned Hermes release
         run: |
           set -euo pipefail
@@ -108,7 +108,7 @@ jobs:
             '{ref:$ref,package:$package,python:$python,web:$web,base_version:$base,release_distance:$distance}' \
             > "$receipt/runtime.json"
           nix copy --to "file://$RUNNER_TEMP/hermes-cache" "$out"
-      - uses: actions/upload-artifact@v6
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: hermes-linux-closure-and-receipt
           path: |
@@ -123,23 +123,23 @@ jobs:
     env:
       LITELLM_REVISION: 2f0e758cec4d44acad0c89a438d9cb54c4ca07cb
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: frdminc/litellm
           ref: ${{ env.LITELLM_REVISION }}
           path: litellm-source
           persist-credentials: false
-      - uses: actions/setup-python@v7.1.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.13'
-      - uses: actions/setup-node@v7.2.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '22'
-      - uses: astral-sh/setup-uv@v10.4.2
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: '0.11.21'
       - name: Install the pinned Rust toolchain
@@ -149,7 +149,7 @@ jobs:
         run: |
           bash .github/scripts/build-hermes-litellm-artifact \
             "$GITHUB_WORKSPACE/litellm-source" "$RUNNER_TEMP/litellm-artifact" "$LITELLM_REVISION"
-      - uses: actions/upload-artifact@v6
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: litellm-linux-wheels-and-prisma
           path: ${{ runner.temp }}/litellm-artifact/
