@@ -31,6 +31,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from typing import NoReturn
 
 KB_ROOT = Path(os.environ.get("KB_ROOT", Path.home() / "kb")).expanduser()
 VENV = Path(
@@ -51,7 +52,7 @@ SUPPORTED = {
 }
 
 
-def die(msg: str, code: int = 1) -> "NoReturn":  # type: ignore[valid-type]
+def die(msg: str, code: int = 1) -> NoReturn:
     print(f"book-kb: {msg}", file=sys.stderr)
     raise SystemExit(code)
 
@@ -182,7 +183,7 @@ def run_docling(src: Path, out_dir: Path, pages: str | None, ocr: bool,
 
     print(f"  docling: {' '.join(cmd[1:])}", file=sys.stderr)
     t0 = time.monotonic()
-    proc = subprocess.run(cmd, text=True, capture_output=True)
+    proc = subprocess.run(cmd, text=True, capture_output=True, check=False)
     if proc.returncode != 0:
         sys.stderr.write(proc.stdout[-4000:])
         sys.stderr.write(proc.stderr[-4000:])
@@ -646,7 +647,7 @@ def cmd_query(args: argparse.Namespace) -> int:
         if args.ignore_case:
             cmd.append("-i")
         cmd += ["-e", args.pattern, str(target)]
-    return subprocess.run(cmd).returncode
+    return subprocess.run(cmd, check=False).returncode
 
 
 def cmd_toc(args: argparse.Namespace) -> int:

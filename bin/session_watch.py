@@ -32,9 +32,7 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import subprocess
-import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -58,7 +56,7 @@ BUSY_PATTERNS = ("s1_evidence", "s1_claude", "s1_hermes", "mine_sessions", "agen
 def busy() -> list[str]:
     try:
         out = subprocess.run(["ps", "axo", "command"], capture_output=True,
-                             text=True, timeout=30).stdout
+                             text=True, timeout=30, check=False).stdout
     except (OSError, subprocess.SubprocessError):
         return []
     return sorted({p for p in BUSY_PATTERNS if p in out})

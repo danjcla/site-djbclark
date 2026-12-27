@@ -631,6 +631,7 @@ def _resolve_hermes(budget_s: float) -> tuple[str | None, str]:
                     capture_output=True,
                     text=True,
                     timeout=min(5.0, budget_s),
+                    check=False,
                 )
                 if r.returncode == 0 and r.stdout.strip():
                     target = r.stdout.strip().splitlines()[0].strip()
@@ -660,6 +661,7 @@ def _send_ping(message: str, *, deadline_mono: float) -> bool:
             stderr=subprocess.PIPE,
             text=True,
             timeout=min(20.0, rem),
+            check=False,
         )
         return r.returncode == 0
     except (OSError, subprocess.SubprocessError):

@@ -34,7 +34,6 @@ import json
 import os
 import sqlite3
 import subprocess
-import sys
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
 from typing import Any
@@ -237,19 +236,21 @@ def read_cron() -> list[tuple[str, str, str, str, int]]:
     """Inventory Hermes scheduled jobs and whether each spends tokens."""
     try:
         out = subprocess.run(["hermes", "cron", "list"], capture_output=True,
-                             text=True, timeout=120).stdout
+                             text=True, timeout=120, check=False).stdout
     except (OSError, subprocess.SubprocessError):
         return []
     import re
+
+    def _field(text: str, label: str) -> str:
+        m = re.search(rf"{label}:[ \t]+(.+)", text)
+        return m.group(1).strip() if m else ""
+
     rows = []
     for block in re.split(r"\n\s{2}[0-9a-f]{12} \[", out)[1:]:
-        def field(label: str) -> str:
-            m = re.search(rf"{label}:\s+(.+)", block)
-            return m.group(1).strip() if m else ""
-        name, mode = field("Name"), field("Mode")
+        name, mode = _field(block, "Name"), _field(block, "Mode")
         if not name:
             continue
-        rows.append((name, mode, field("Model") or "default", field("Schedule"),
+        rows.append((name, mode, _field(block, "Model") or "default", _field(block, "Schedule"),
                      int("no-agent" not in mode)))
     return rows
 
@@ -593,7 +594,7 @@ def plan_value(days: int = 30) -> tuple[str, bool]:
     scored = [s for s in scored if s[1] not in ("opencode-go",)
               and not (s[3] is not None and s[3] == 0.0)]
     span = db_span(days)
-    lines = [f"💸 PLAN VALUE — cancel-first order"]
+    lines = ["💸 PLAN VALUE — cancel-first order"]
     if not scored:
         lines.append("    no subscription history yet; needs a few days of samples")
         return "\n".join(lines), False
@@ -603,7 +604,7 @@ def plan_value(days: int = 30) -> tuple[str, bool]:
                      "order as provisional until ~14 days have accumulated.")
     else:
         lines.append(f"    based on {span:.0f} days of samples")
-    for i, (score, prov, used, cost, n, uniq, notes) in enumerate(scored, 1):
+    for i, (_score, prov, used, cost, n, uniq, notes) in enumerate(scored, 1):
         price = f"${cost:.2f}/mo" if cost else "cost UNKNOWN"
         lines.append(f"  {i}. {prov:14} peak use {used:5.1f}%   {price:14} "
                      f"({n} samples)")
