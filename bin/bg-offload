@@ -13,8 +13,8 @@
 #
 # What bg offloads (repos recorded `ci` by load-watch ci):
 #   - a build or full suite (not a targeted test run, not a release): at once, before the load gate and without a
-#     slot (djbclark, 2026-11-01: "route builds to github ci for public repo linux and macos builds, or forgejo
-#     for private repo linux builds"; the 16 GB Mac is memory-starved). No route: bg refuses (exit 3) as before;
+#     slot (djbclark, 2026-11-01: "route builds to github ci for public repo linux and macos builds"; former Forgejo
+#     route (3) for private repos is retired). No route: bg refuses (exit 3) as before;
 #   - a targeted test run: only when bg's load gate has held it past BG_OFFLOAD_AFTER seconds (2026-10-23: a 2 s
 #     pytest file sat over an hour in the gate).
 # bg never execs the command after an offload, and exits with the verdict below.
@@ -30,29 +30,9 @@
 #       The OWNER/REPO printed must be the CI remote's own github.com repo (a trailing / is ignored), and this helper
 #       polls that repo for the verdict (below). A repo with a faster route than the whole CI workflow may ship its
 #       own scripts/bg-offload-run with the same contract.
-#   (3) Forgejo: a tracked, executable scripts/forgejo-ci-run opts the repo in; this helper does not run it
-#       (adversary F3, 2026-11-01: herdr's pushes whatever HEAD is when it runs, not the commit checked here). It
-#       notes the newest Actions run id of the Forgejo repo (forgejo-api GET /repos/O/R/actions/runs; a body that is
-#       not a run list is unreadable, r3 F6), pushes the checked commit itself, `git-forgejo push
-#       --force-with-lease=refs/heads/ci-run:<value check (b) saw> --no-follow-tags --no-recurse-submodules forgejo
-#       <sha>:refs/heads/ci-run` (a lease failure means another session moved ci-run: exit 69, nothing overwritten; r3
-#       F3), then polls the run list until every run NEWER than that id, of that commit, on ci-run, has finished (N2:
-#       never another branch's run or an older one). When ci-run already holds the commit, a push would start no run:
-#       if a run of it on ci-run is still going (another session's push), that run is followed; otherwise ci-run is
-#       deleted (with the same lease) and pushed again (N2, r3 F3). The `forgejo` remote must be one url on a Forgejo
-#       host the forgejo skill uses (git-forgejo defaults to forgejo.mit.edu and no other host is configured, so the
-#       list is just forgejo.mit.edu); git-forgejo and forgejo-api must be tracked and unmodified in their checkout,
-#       and jq present; both run with FORGEJO_HOST set to that host and FORGEJO_GIT_USER / FORGEJO_TOKEN_VAR unset
-#       (N6). Because sudo-secretspec may drop GIT_CONFIG_PARAMETERS and GIT_GRAFT_FILE on the way to git-forgejo's
-#       git (F4, N9), a repo whose config sets push.followTags or submodule.recurse true, or push.recurseSubmodules to
-#       anything but `no`, or that has replace refs or a default info/grafts file, is refused. The publish checks below
-#       ask the `forgejo` remote, through git-forgejo (its token reaches a private repo). When Forgejo cannot run the
-#       build (git-forgejo or the API fails, the push fails, no run of the push appears within BG_OFFLOAD_APPEAR, or no
-#       runner takes it within BG_OFFLOAD_APPEAR: every run still waiting/blocked, r3 F4) it prints `bg: FORGEJO
-#       UNREACHABLE: <why>` and the line "fix Forgejo (forgejo / forgejo-ci skills); if you cannot, notify djbclark
-#       (hermes-ping) and keep doing work that is not blocked", and exits 69. A timeout there names the local secret
-#       broker too (git-forgejo and forgejo-api go through sudo-secretspec), and route (3)'s ls-remote gets at least
-#       150 s, past git-forgejo's ~121 s of broker retries (r3 F5).
+#   (3) Forgejo (RETIRED): former Forgejo route (scripts/forgejo-ci-run) has been removed. Private repositories and
+#       non-GitHub remotes no longer offload automatically; they fail closed so they never fall back to GitHub-hosted
+#       runners or local execution.
 #   (4) generic GitHub: no tracked runner, but the CI remote is a github.com repo whose ci/base branch (asked with
 #       `git ls-remote`, then fetched into refs/remotes/<remote>/ci/base when that copy is missing or stale and no
 #       local ci/base exists; a fetch publishes nothing, and one that loses a ref lock to a concurrent bg is fine if
@@ -63,17 +43,13 @@
 #       contract as (2)), which must be tracked and unmodified in that checkout (F5; BG_OFFLOAD_GENERIC_RUNNER
 #       replaces it in tests only).
 # Order, by the CI remote's GitHub visibility (`gh repo view OWNER/REPO --json isPrivate`; djbclark 2026-11-01, herdr
-# included, no exception):
-#   public    (1), else (2), else (4); (3) only when the repo has none of those.
-#   private   (3) ONLY. GitHub is never used for a private repo, Linux or macOS. No forgejo-ci-run, or a route (3) that
-#             fails its checks: no route, reason `private repo has no Forgejo route: <why>`; bg refuses the build
-#             (exit 3) with that as its first line and the fix-Forgejo line above.
+# included, no exception; Forgejo route (3) retired):
+#   public    (1), else (2), else (4).
+#   private   fail closed: no automatic bg-offload route. GitHub is never used for a private repo, Linux or macOS.
+#             Reason: `private repo has no automatic bg-offload CI route: <why>`; bg refuses the build (exit 3) and
+#             points callers to ci-resources private-runner workflows (or `bgrun approve-local`).
 #   unknown   (gh failed) no route for this run; bg does not guess either way.
-#   not on GitHub (the CI remote is not a github.com repo): (3) only.
-#   Two known ways a PUBLIC repo lands on Forgejo outside the letter of the ruling (adversary r3 F8, left as is: neither
-#   publishes anything new, check (b) still asks forgejo): a transient failure inside route (4) (its ls-remote, ci/base
-#   fetch or ADMIN gh call) falls through to (3) for that run; and a github.com remote behind an SSH host alias
-#   (`github-work:o/r`) is not recognised as GitHub, so it gets (3) only.
+#   not on GitHub (the CI remote is not a github.com repo): no automatic bg-offload route.
 #   gh is always asked about github.com: an inherited GH_HOST/GH_REPO is dropped (r3 F1). A CI remote chosen only by
 #   an inherited $GITHUB_CI_REMOTE gets route (4)'s owner/ADMIN check on routes (1) and (2) too (r3 F7).
 # This replaces the round-1 guard that read the workflows for macOS labels: a private repo never reaches GitHub, a
@@ -81,7 +57,7 @@
 # The CI remote of routes (1), (2) and (4): git config bgoffload.remote in the repo, else $GITHUB_CI_REMOTE, else
 # origin (a fork whose origin is upstream sets `git config bgoffload.remote <fork remote>`; upstream never has
 # djbclark's ci/base, so (4) never pushes there). Its (first) fetch url names the GitHub repo whose visibility is
-# asked; check (b) below refuses unless that url is also its one push url. Route (3) always uses `forgejo`.
+# asked; check (b) below refuses unless that url is also its one push url.
 # A linked git worktree (or a submodule: its .git is a file) routes like any repo top (bg-offload-wt, 2026-11-14; it had
 # none before). TOP is the work tree's own top (`git rev-parse --show-toplevel`); the config (bgoffload.remote, remotes,
 # push.*), refs and objects are the shared ones git serves from the common git dir, and nothing here reads $top/.git.
@@ -95,8 +71,8 @@
 # Probe cost (F9, N8): reads of ci/base's workflow blobs never lazy-fetch without a bound (a partial clone's missing
 # blobs are fetched first, within BG_OFFLOAD_FETCH_TIMEOUT); a timeout knob of 0 or junk means its default; and a
 # --probe's answer is cached in ~/.local/state/bg-offload/probe-cache, a route for BG_OFFLOAD_PROBE_TTL seconds (300;
-# 0 = off, the default with BG_OFFLOAD_TESTING=1), "no route" for at most 60 s, keyed on the repo, the CI and forgejo
-# remotes and urls, HEAD, the local ci/base copies, the route scripts, the git dir and common git dir (so each linked
+# 0 = off, the default with BG_OFFLOAD_TESTING=1), "no route" for at most 60 s, keyed on the repo, the CI remote
+# and urls, HEAD, the local ci/base copies, the route scripts, the git dir and common git dir (so each linked
 # worktree has its own entry), the push/submodule config and the hooks in effect. An answer that came from a failed ls-remote, fetch or gh call is not cached. The full offload never uses
 # the cache.
 #
@@ -110,7 +86,7 @@
 #       remote branch deleted by another clone, or a separate pushurl): the remote's fetch url and push url
 #       (`git remote get-url [--push] --all $remote`, remote = the CI remote above, the name the runner pushes to)
 #       must be the same single url, and `git ls-remote --refs $remote` (60 s, BatchMode, no prompt; any
-#       failure refuses; route (3) asks through the forgejo skill's git-forgejo, which supplies the token) lists
+#       failure refuses) lists
 #       the refs there. It is asked by NAME, as the runner's `git push $remote` resolves it:
 #       the url get-url prints is already rewritten by url.*.insteadOf, and handing that string to ls-remote would
 #       rewrite it a second time, to a repository the push never goes to (adversary round 5). Every commit of HEAD
@@ -131,8 +107,8 @@
 # refuses, so a runner that skips what it cannot read never builds a run without the overlay.
 # If any fails: one line per reason (dirty files capped, N unpushed commits, ci/base commits not on the remote, url
 # mismatch, ls-remote failure, grafts, objects missing from a partial clone), nothing is pushed or built, exit 69, and
-# bg refuses a build (exit 3) or keeps waiting at the gate with a targeted run, as before. The dev flow: commit and
-# push, then bg offloads. These checks hold for all four routes, against the remote the route pushes to. The runner is then
+# bg refuses a build (exit 3) or keeps waiting at the gate with a targeted run, as before. These checks hold for all
+# active GitHub routes, against the remote the route pushes to. The runner is then
 # called on HEAD itself with git config forced from the environment (push.followTags=false and
 # push.recurseSubmodules=no appended to GIT_CONFIG_PARAMETERS, which git reads after every config file and after
 # GIT_CONFIG_COUNT/KEY/VALUE, so neither the user's config nor a caller's environment can make its `git push` carry
@@ -145,61 +121,53 @@
 # resolves outside the repo top also exits 69 (pytest/unittest arguments that look like paths: end in .py,
 # contain `/` or `::`, or are directories; a unittest dotted id is not checked).
 #
-# Budget: the offload has its own budget, not BG_MAX_WAIT: up to BG_OFFLOAD_PUSH_TIMEOUT (900 s) for the runner or
-# route (3)'s push, plus BG_OFFLOAD_WAIT (2400 s) for CI, after the hold that triggered it, if any. bg's own ping is
+# Budget: the offload has its own budget, not BG_MAX_WAIT: up to BG_OFFLOAD_PUSH_TIMEOUT (900 s) for the runner,
+# plus BG_OFFLOAD_WAIT (2400 s) for CI, after the hold that triggered it, if any. bg's own ping is
 # not sent for it.
 #
 # The wait is ours, not the runner's (github-ci-run's own wait gives up at 480 s and a full Linux CI run of
 # sudo-secretspec takes longer): for routes (1), (2), (4) the runner is started with --no-wait, then this polls `gh
 # run list -R OWNER/REPO` (always -R: gh in some checkouts resolves to an upstream remote) for the runs whose head is
-# the pushed commit until all are completed, up to BG_OFFLOAD_WAIT seconds (default 2400). Route (3) polls Forgejo's
-# run list the same way (above).
+# the pushed commit until all are completed, up to BG_OFFLOAD_WAIT seconds (default 2400).
 #
 # Artifacts (2026-11-01; F10): after a GitHub verdict of success, each successful run's artifacts are downloaded with
 # `gh run download RUN -R OWNER/REPO` into a temporary directory beside ~/.local/state/bg-offload/artifacts/
 # OWNER__REPO/RUN/, then moved there (replacing an earlier download of the same run), bounded by
 # BG_OFFLOAD_ARTIFACT_TIMEOUT (600 s), and the path is printed. A failed download (or a run with no artifacts) is a
 # warning naming that path; the verdict stays 0. Downloads older than 7 days, and all but the newest 20 per repo, are
-# pruned. BG_OFFLOAD_ARTIFACTS=0 skips it. Route (3) has no download.
+# pruned. BG_OFFLOAD_ARTIFACTS=0 skips it.
 #
 # Exit codes (bg 3 = refused CI-first and 75 = wait budget keep their meaning; neither is used here):
 #   0   at least one CI run concluded success and none failed: "CI's workflow passed on this tree". It does NOT
 #       mean the test the caller named passed on its own: CI ran the repo's whole workflow
-#   1   a CI run concluded failure: the failed-step (GitHub) or job (Forgejo) log tail is printed
-#   69  not offloaded (cheap local check; no route: none tracked, a private repo without a usable Forgejo route, visibility unreadable;
-#       no gh or GNU tool, a tracked change, an unpushed commit, ci/base commits not on the remote, an unverifiable
-#       push target, a named test path CI cannot see, a --no-wait runner that failed: it may have pushed before
-#       failing, but no run is followed; or FORGEJO UNREACHABLE: route (3)'s git-forgejo or API failed, its push
-#       failed, or no run of its push appeared): bg refuses a build (exit 3), or falls back to waiting at the gate
+#   1   a CI run concluded failure: the failed-step log tail is printed
+#   69  not offloaded (cheap local check; no route: none tracked, private repo, visibility unreadable, non-GitHub
+#       remote; no gh or GNU tool, a tracked change, an unpushed commit, ci/base commits not on the remote, an
+#       unverifiable push target, a named test path CI cannot see, or a --no-wait runner that failed: it may have pushed
+#       before failing, but no run is followed): bg refuses a build (exit 3), or falls back to waiting at the gate
 #       with a targeted run
 #   76  CI did not finish within BG_OFFLOAD_WAIT, or a covering exact-SHA run is queued/in progress. The URL is printed.
-#   77  pushed, but no verdict: no GitHub run appeared, gh or the Forgejo API kept failing after a run was seen,
+#   77  pushed, but no verdict: no GitHub run appeared, gh kept failing after a run was seen,
 #       every run was skipped/neutral, a run was cancelled/timed out, or the runner's printed repo is not the CI
 #       remote's
 # Test hooks, honoured ONLY with BG_OFFLOAD_TESTING=1 (an inherited BG_GH or BG_OFFLOAD_RUNNER must not redirect a
 # real run): BG_GH (gh binary), BG_OFFLOAD_RUNNER (route, treated as route (2)), BG_OFFLOAD_TOOLS_EXTRA (more
-# required tools), BG_OFFLOAD_GIT_FORGEJO (git-forgejo), BG_OFFLOAD_FORGEJO_API (forgejo-api),
-# BG_OFFLOAD_GENERIC_RUNNER (route (4)'s runner), BG_OFFLOAD_URL_ALIAS ("LOCAL HTTPS[;LOCAL HTTPS...]": a remote whose
-# url is LOCAL, a local path or file:// url, counts as HTTPS for the github.com / Forgejo host checks, so a local
+# required tools), BG_OFFLOAD_GENERIC_RUNNER (route (4)'s runner), BG_OFFLOAD_URL_ALIAS ("LOCAL HTTPS[;LOCAL HTTPS...]":
+# a remote whose url is LOCAL, a local path or file:// url, counts as HTTPS for the github.com host check, so a local
 # bare repository can stand in). Knobs: BG_OFFLOAD_POLL (poll seconds, default 20), BG_OFFLOAD_APPEAR (seconds to
 # wait for the run to show up, default 240), the timeouts named above, BG_OFFLOAD_PROBE_TTL.
 export PATH="/opt/homebrew/bin:$PATH"
 export GIT_NO_REPLACE_OBJECTS=1  # header: the real history, for the checks and the runner's push
 ade="$HOME/src/djbclark-ade"
-forgejo_skill="$HOME/src/sipb-agent-skills/skills/forgejo"  # the skill's home; djbclark-ade unlinked its copy 2026-11-06
-git_forgejo_default="$forgejo_skill/scripts/git-forgejo"
-fj_api_default="$forgejo_skill/scripts/forgejo-api"
 generic_default="$ade/scripts/github-ci-run"
 if [ "${BG_OFFLOAD_TESTING:-0}" = 1 ]; then
   gh_bin="${BG_GH:-gh}"; runner_override="${BG_OFFLOAD_RUNNER:-}"
-  git_forgejo="${BG_OFFLOAD_GIT_FORGEJO:-$git_forgejo_default}"; fj_api="${BG_OFFLOAD_FORGEJO_API:-$fj_api_default}"
   generic_runner="${BG_OFFLOAD_GENERIC_RUNNER:-$generic_default}"; url_alias="${BG_OFFLOAD_URL_ALIAS:-}"
   probe_ttl_default=0
 else
-  gh_bin=gh; runner_override=""; git_forgejo="$git_forgejo_default"; fj_api="$fj_api_default"
+  gh_bin=gh; runner_override=""
   generic_runner="$generic_default"; url_alias=""; probe_ttl_default=300
 fi
-forgejo_hosts="forgejo.mit.edu"  # header, route (3): the hosts the forgejo skill's git-forgejo is set up for
 poll="${BG_OFFLOAD_POLL:-20}"
 # knob NAME DEFAULT: a positive whole number of seconds; unset, 0 or junk is DEFAULT (gtimeout 0 would be no limit).
 knob() {
@@ -214,11 +182,8 @@ probe_ttl="${BG_OFFLOAD_PROBE_TTL:-$probe_ttl_default}"; case "$probe_ttl" in ""
 # Every git that talks to a remote here (ls-remote, fetch) must fail rather than prompt.
 [ -n "${GIT_SSH_COMMAND:-}" ] || export GIT_SSH_COMMAND="ssh -o BatchMode=yes"
 export GIT_TERMINAL_PROMPT=0
-# The forgejo skill's scripts take their host, user and token variable from the environment (adversary N6): an
-# inherited FORGEJO_HOST would hand another host's token to the checked host's prompt. Route (3) sets the host itself.
-unset FORGEJO_HOST FORGEJO_GIT_USER FORGEJO_TOKEN_VAR
-# The same for gh (adversary r3 F1): an inherited GH_HOST would ask another host whether OWNER/REPO is private, and
-# poll it, while the push goes to github.com. Every gh call here names OWNER/REPO, on github.com.
+# Every gh call here names OWNER/REPO, on github.com: an inherited GH_HOST/GH_REPO would ask another host whether
+# OWNER/REPO is private and poll it while the push goes to github.com (adversary r3 F1).
 unset GH_HOST GH_REPO
 # TOP is the only repo this helper asks about: an inherited git location (from a hook, say) must not redirect it.
 unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES
@@ -425,58 +390,6 @@ prefetch_workflows() {
 # show_blob SPEC OUT: write SPEC (TREEISH:PATH) to OUT without a lazy fetch; fail when it is unreadable.
 show_blob() { GIT_NO_LAZY_FETCH=1 git -C "$top" show "$1" > "$2" 2>/dev/null; }
 
-# forgejo_ok: route (3) (header): the `forgejo` remote exists ($fj_missing=1 if not) on a Forgejo host the skill uses,
-# the push and API helpers are committed code, and the repo's config cannot make the push carry anything else.
-forgejo_ok() {
-  local urls u v st cdir
-  remote=forgejo; fj_missing=0; fj_repo=""; fj_host=""
-  urls=$(git -C "$top" remote get-url --push --all -- forgejo 2>/dev/null) || urls=""
-  if [ -z "$urls" ]; then
-    fj_missing=1
-    route_why="scripts/forgejo-ci-run needs the remote 'forgejo', which $top does not have"
-    return 1
-  fi
-  [ "$(printf '%s\n' "$urls" | gwc -l | gtr -d ' ')" = 1 ] || { route_why="the remote 'forgejo' has more than one push url"; return 1; }
-  u=$(url_alias_of "$urls"); fj_host=$(url_host "$u")
-  case " $forgejo_hosts " in *" $fj_host "*) [ -n "$fj_host" ] ;; *) false ;; esac \
-    && fj_repo=$(url_repo "$urls" "$fj_host") || {
-    route_why="the remote 'forgejo' ($(printf '%s' "$urls" | redact)) is not a repository on a Forgejo host the forgejo skill uses ($forgejo_hosts); not offloading to it"
-    return 1
-  }
-  helper_ok "$git_forgejo" "$git_forgejo_default" \
-    || { route_why="route (3) needs the forgejo skill's git-forgejo ($git_forgejo), committed and unmodified in its checkout"; return 1; }
-  helper_ok "$fj_api" "$fj_api_default" \
-    || { route_why="route (3) needs the forgejo skill's forgejo-api ($fj_api), committed and unmodified in its checkout"; return 1; }
-  command -v jq >/dev/null 2>&1 || { route_why="route (3) needs jq to read Forgejo's run list"; return 1; }
-  # Defence in depth (adversary F4): sudo-secretspec may drop GIT_CONFIG_PARAMETERS on the way to git-forgejo's git,
-  # so the push passes --no-follow-tags --no-recurse-submodules itself, and a repo configured otherwise is refused.
-  v=$(git -C "$top" config --type=bool --get push.followTags 2>/dev/null); st=$?
-  { [ "$st" = 0 ] && [ "$v" = true ]; } || [ "$st" -gt 1 ] && { route_why="push.followTags is set (or unreadable) in $top; route (3) refuses"; return 1; }
-  v=$(git -C "$top" config --type=bool --get submodule.recurse 2>/dev/null); st=$?
-  { [ "$st" = 0 ] && [ "$v" = true ]; } || [ "$st" -gt 1 ] && { route_why="submodule.recurse is set (or unreadable) in $top; route (3) refuses"; return 1; }
-  v=$(git -C "$top" config --get push.recurseSubmodules 2>/dev/null); st=$?
-  { [ "$st" = 0 ] && [ "$v" != no ]; } || [ "$st" -gt 1 ] && { route_why="push.recurseSubmodules is '$v' in $top (not no); route (3) refuses"; return 1; }
-  [ -z "$(git -C "$top" for-each-ref --count=1 refs/replace/ 2>/dev/null)" ] \
-    || { route_why="$top has replace refs (refs/replace/); route (3) refuses"; return 1; }
-  # The graft check below honours an inherited GIT_GRAFT_FILE; git-forgejo's git may run without it (N9), so the
-  # default graft file must not exist either.
-  cdir=$(git -C "$top" rev-parse --path-format=absolute --git-common-dir 2>/dev/null) \
-    && [ ! -e "$cdir/info/grafts" ] && [ ! -L "$cdir/info/grafts" ] \
-    || { route_why="$top has (or may have) a graft file ($cdir/info/grafts); route (3) refuses"; return 1; }
-  return 0
-}
-
-# fj_rc_why RC SECONDS: what a failed git-forgejo/forgejo-api call means. Both go through sudo-secretspec, whose broker
-# can stall (git-forgejo retries it for about 2 min), so our own timeout is not "Forgejo is down" (adversary r3 F5).
-fj_rc_why() {
-  case "$1" in
-    124|137) echo "no answer within $2 s: Forgejo, or the local secret broker (sudo-secretspec) that git-forgejo and forgejo-api go through" ;;
-    *) echo "rc $1" ;;
-  esac
-}
-# Route (3)'s ls-remote outlasts git-forgejo's broker retries (about 121 s of backoff).
-t_fj_lsremote=$(( t_lsremote > 150 ? t_lsremote : 150 ))
-
 # wf_pushes_ci_run FILE: the workflow has a push trigger on ci/run/** (comments ignored).
 wf_pushes_ci_run() {
   gawk '{ sub(/(^|[[:space:]])#.*/, "") }
@@ -506,9 +419,8 @@ fetch_ci_base() {
 # generic_route: route (4) (header). Sets runner or route_why.
 generic_route() {
   local sha cur f perm owner
-  kind=generic
   if [ -z "$gh_repo" ]; then
-    route_why="no tracked scripts/bg-offload-run, scripts/github-ci-run or scripts/forgejo-ci-run, and the CI remote '$remote' is not one github.com repo (set git config bgoffload.remote to a fork's remote)"
+    route_why="no tracked scripts/bg-offload-run or scripts/github-ci-run, and the CI remote '$remote' is not one github.com repo (set git config bgoffload.remote to a fork's remote)"
     return 1
   fi
   helper_ok "$generic_runner" "$generic_default" \
@@ -551,20 +463,17 @@ try_github() {
   if [ "$have1" = 1 ] || [ "$have2" = 1 ]; then
     [ "$remote_src" != env ] || owner_ok || return 1
   fi
-  if [ "$have1" = 1 ]; then kind=custom; runner="$top/scripts/bg-offload-run"; return 0; fi
-  if [ "$have2" = 1 ]; then kind=github; runner="${runner_override:-$top/scripts/github-ci-run}"; return 0; fi
+  if [ "$have1" = 1 ]; then runner="$top/scripts/bg-offload-run"; return 0; fi
+  if [ "$have2" = 1 ]; then runner="${runner_override:-$top/scripts/github-ci-run}"; return 0; fi
   generic_route
 }
-# try_forgejo: route (3).
-try_forgejo() { kind=forgejo; runner="$top/scripts/forgejo-ci-run"; forgejo_ok; }
-
-# route: set $kind (custom, github, forgejo, generic), $runner, $remote (and $gh_repo for GitHub routes), or set
-# $route_why and fail. Only a TRACKED script in the repo opts a repo into a route. Order by the CI remote's GitHub
-# visibility (header, djbclark 2026-11-01): public -> (1), (2), (4), and (3) only when none of those exists; private ->
-# (3) only, never GitHub; unreadable -> no route for this run; not on GitHub at all -> (3) only.
+# route: set $runner, $remote, and $gh_repo, or set $route_why and fail. Only a
+# TRACKED script in the repo opts a repo into a route. Order by the CI remote's GitHub visibility (djbclark 2026-11-01;
+# Forgejo route (3) retired): public -> (1), (2), (4); private -> fail closed (never GitHub); unreadable -> no route for
+# this run; not on GitHub at all -> no route.
 route() {
-  local gwhy wt_top
-  kind=""; runner=""; remote=""; gh_repo=""; route_why=""; fj_missing=0; vis=""
+  local wt_top
+  runner=""; remote=""; gh_repo=""; route_why=""; vis=""
   # TOP must be a work tree's own top. Its git dir is asked of git, never assumed to be $top/.git (a file in a linked
   # worktree or a submodule).
   wt_top=$(git -C "$top" rev-parse --show-toplevel 2>"$tmp/top.err")
@@ -573,7 +482,7 @@ route() {
     [ -s "$tmp/top.err" ] && route_why="$route_why (git: $(ghead -n 1 "$tmp/top.err" | redact))"
     return 1
   fi
-  have1=0; have2=0; have3=0
+  have1=0; have2=0
   if [ -n "$runner_override" ]; then
     [ -x "$runner_override" ] || { route_why="BG_OFFLOAD_RUNNER $runner_override is not executable"; return 1; }
     have2=1
@@ -581,33 +490,22 @@ route() {
     tracked_exec "$top" scripts/bg-offload-run && have1=1
     tracked_exec "$top" scripts/github-ci-run && have2=1
   fi
-  tracked_exec "$top" scripts/forgejo-ci-run && have3=1
   ci_remote || return 1
   if [ -z "$gh_repo" ]; then
-    if [ "$have3" = 1 ]; then try_forgejo; return; fi
-    route_why="no tracked scripts/forgejo-ci-run, and the CI remote '$remote' is not one github.com repo (set git config bgoffload.remote to a fork's remote)"
+    route_why="the CI remote '$remote' is not one github.com repo (set git config bgoffload.remote to a fork's remote)"
     return 1
   fi
   gh_vis "$gh_repo"
   case "$vis" in
     public)
       try_github && return 0
-      [ "$have3" = 1 ] || return 1
-      gwhy=$route_why
-      try_forgejo && return 0
-      route_why="$gwhy (and route (3): $route_why)"
       return 1 ;;
     private)
-      # djbclark 2026-11-01: a private repo builds on Forgejo only, never on GitHub, Linux or not.
-      if [ "$have3" = 0 ]; then
-        route_why="private repo has no Forgejo route: $gh_repo is private and $top has no tracked scripts/forgejo-ci-run (private repos build on Forgejo only, never on GitHub)"
-        return 1
-      fi
-      try_forgejo && return 0
-      route_why="private repo has no Forgejo route: $route_why"
+      # Fail closed: private repos never offload automatically to GitHub runners (Forgejo route (3) is retired).
+      route_why="private repo has no automatic bg-offload CI route: $gh_repo is private (automatic GitHub offload is public-only; use ci-resources private-runner workflows directly)"
       return 1 ;;
     *)
-      route_why="could not read whether $gh_repo is public or private (gh repo view: $(ghead -n 1 "$tmp/vis.err")); no CI route for this run (bg does not guess: public repos build on GitHub, private ones on Forgejo only)"
+      route_why="could not read whether $gh_repo is public or private (gh repo view: $(ghead -n 1 "$tmp/vis.err")); no CI route for this run (bg does not guess: automatic GitHub offload is public-only)"
       return 1 ;;
   esac
 }
@@ -628,9 +526,9 @@ run_group() {
   trap - TERM INT HUP
 }
 
-base_ref=""; base_bad=0; vis=""; transient=0; have2=0; have3=0; fj_missing=0
+base_ref=""; base_bad=0; vis=""; transient=0; have2=0
 # probe_key: what a probe's answer depends on that is cheap to read here (adversary F9): the repo, the CI remote and
-# its urls, the forgejo url, HEAD, the local ci/base copies, the route scripts and the hooks in effect. Network answers
+# its urls, HEAD, the local ci/base copies, the route scripts and the hooks in effect. Network answers
 # (ls-remote, gh) are behind it for up to BG_OFFLOAD_PROBE_TTL seconds (300; 0 = no cache; tests default to 0); a
 # "no route" answer for at most 60 s of that (N8: a route that appears on the remote is not hidden for long).
 probe_key() {
@@ -638,14 +536,13 @@ probe_key() {
   r=$(git -C "$top" config --get bgoffload.remote 2>/dev/null) || r=""
   [ -n "$r" ] || r="${GITHUB_CI_REMOTE:-origin}"
   {
-    printf '%s\n' "$top" "$r" "$url_alias" "$runner_override" "$generic_runner" "$git_forgejo" "$fj_api" "$gh_bin" \
+    printf '%s\n' "$top" "$r" "$url_alias" "$runner_override" "$generic_runner" "$gh_bin" \
       "${BG_OFFLOAD_TOOLS_EXTRA:-}"
     git -C "$top" remote get-url --all -- "$r" 2>/dev/null
     git -C "$top" remote get-url --push --all -- "$r" 2>/dev/null
-    git -C "$top" remote get-url --push --all -- forgejo 2>/dev/null
-    git -C "$top" rev-parse HEAD refs/heads/ci/base "refs/remotes/$r/ci/base" refs/remotes/forgejo/ci/base 2>/dev/null
-    git -C "$top" ls-files -s -- scripts/bg-offload-run scripts/github-ci-run scripts/forgejo-ci-run 2>/dev/null
-    for s in scripts/bg-offload-run scripts/github-ci-run scripts/forgejo-ci-run; do [ -x "$top/$s" ] && echo "x $s"; done
+    git -C "$top" rev-parse HEAD refs/heads/ci/base "refs/remotes/$r/ci/base" 2>/dev/null
+    git -C "$top" ls-files -s -- scripts/bg-offload-run scripts/github-ci-run 2>/dev/null
+    for s in scripts/bg-offload-run scripts/github-ci-run; do [ -x "$top/$s" ] && echo "x $s"; done
     git -C "$top" config --get-regexp '^(push|submodule)\.' 2>/dev/null
     git -C "$top" rev-parse --absolute-git-dir 2>/dev/null
     git -C "$top" rev-parse --path-format=absolute --git-common-dir 2>/dev/null
@@ -759,7 +656,7 @@ if [ "$tracked_dirty" != 0 ]; then
 fi
 
 # (b) the push target. Fetch and push url must be the same single url (the runners push to the push url, gh is polled on
-# the url the runner prints), then ask that remote what it has (route (3): through git-forgejo, which has the token).
+# the url the runner prints), then ask that remote what it has.
 remote_ok=0
 fetch_urls=$(git -C "$top" remote get-url --all -- "$remote" 2>/dev/null) || fetch_urls=""
 push_urls=$(git -C "$top" remote get-url --push --all -- "$remote" 2>/dev/null) || push_urls=""
@@ -770,17 +667,9 @@ elif [ "$fetch_urls" != "$push_urls" ] || [ "$(printf '%s\n' "$push_urls" | gwc 
   refuse=1
   say "offload: remote $remote does not have exactly one url that is both its fetch and push url (set-url, pushurl, pushInsteadOf or several urls); the push target cannot be verified"
 else
-  if [ "$kind" = forgejo ]; then
-    run_group "$t_fj_lsremote" "$tmp/lsr" "$tmp/lsr.err" env FORGEJO_HOST="$fj_host" "$git_forgejo" -C "$top" ls-remote --refs "$remote"
-  else
-    run_group "$t_lsremote" "$tmp/lsr" "$tmp/lsr.err" git -C "$top" ls-remote --refs "$remote"
-  fi
+  run_group "$t_lsremote" "$tmp/lsr" "$tmp/lsr.err" git -C "$top" ls-remote --refs "$remote"
   if [ "$rc" != 0 ]; then
     refuse=1
-    if [ "$kind" = forgejo ]; then
-      say "FORGEJO UNREACHABLE: could not list the refs of the forgejo remote ($fj_host/$fj_repo) through git-forgejo ($(fj_rc_why "$rc" "$t_fj_lsremote")): $(ghead -n 1 "$tmp/lsr.err" | redact)"
-      say "fix Forgejo (forgejo / forgejo-ci skills); if you cannot, notify djbclark (hermes-ping) and keep doing work that is not blocked"
-    fi
     say "offload: could not list the refs at the push target of $remote (rc $rc); not offloading: $(ghead -n 1 "$tmp/lsr.err" | gsed -E 's#//[^/@ ]*@#//#g')"
   else
     # The advertised tips that exist here, as exclusions: a commit is "on the remote" if it is reachable from one.
@@ -846,7 +735,7 @@ elif [ "$st" = 1 ]; then
   exit 69
 fi
 # A GitHub route is followed on the repo its remote names (adversary F11): no github.com remote, nothing to follow.
-if [ "$kind" != forgejo ] && [ -z "$gh_repo" ]; then
+if [ -z "$gh_repo" ]; then
   say "offload: no CI route: the CI remote '$remote' is not one github.com repo, so its CI run could not be followed; not offloading"
   exit 69
 fi
@@ -861,11 +750,7 @@ if [ -n "$untracked" ]; then
   [ "$(gwc -l < "$tmp/untracked")" -gt 20 ] && say "offload:   ... and more"
 fi
 
-# 4. Run the route. Route (3): this helper pushes the checked commit itself and follows the Forgejo run that push
-# starts; the others run their runner (its own wait is skipped: --no-wait) and this helper polls GitHub below.
-if [ "$kind" = forgejo ]; then
-  say "offload: running the repo's CI on $what: push to forgejo ci-run, then follow its Forgejo run"
-fi
+# 4. Run the GitHub route (its own wait is skipped: --no-wait) and poll GitHub below.
 out="$tmp/runner.out"
 cd "$top" || exit 69
 # The runner's `git push` must carry the one ref and nothing else, whatever the caller's git config says:
@@ -875,135 +760,6 @@ cd "$top" || exit 69
 # is read after every config file and after GIT_CONFIG_COUNT/KEY/VALUE, and the last value wins, so appending to it
 # overrides both (a caller's own entries are kept). A malformed caller value already failed `git status` above.
 export GIT_CONFIG_PARAMETERS="${GIT_CONFIG_PARAMETERS:+$GIT_CONFIG_PARAMETERS }'push.followtags'='false' 'push.recursesubmodules'='no' 'core.sparsecheckout'='false'"
-if [ "$kind" = forgejo ]; then
-  # Route (3) (adversary F3, F4, F8, N2, N7; djbclark 2026-11-01). Forgejo is the only CI a private repo may use, so
-  # when Forgejo cannot run the build (the API or the push fails, or no run of this push shows up) bg refuses it:
-  # exit 69 with a FORGEJO UNREACHABLE line, never a local run and never GitHub.
-  fj_unreachable() {
-    say "FORGEJO UNREACHABLE: $1"
-    say "fix Forgejo (forgejo / forgejo-ci skills); if you cannot, notify djbclark (hermes-ping) and keep doing work that is not blocked"
-    exit 69
-  }
-  fj_get() { run_group 120 "$2" "$tmp/fj.err" "$fj_api" --host "$fj_host" GET "$1"; }
-  runs_api="/repos/$fj_repo/actions/runs"
-  # A run list must be an object with workflow_runs (null when the repo has none); any other 2xx body is unreadable
-  # (adversary r3 F6: a missing key used to read as "no runs yet", id floor 0).
-  runs_ok='if type == "object" and has("workflow_runs") and ((.workflow_runs | type) == "array" or .workflow_runs == null) then (.workflow_runs // []) else error("not a run list") end'
-  # A run we accept must be newer than every run that exists before our push (N2: the same commit may already have
-  # runs on other branches, or an older ci-run run).
-  fj_get "$runs_api?limit=1" "$tmp/fj.min"
-  [ "$rc" = 0 ] || fj_unreachable "could not list the Actions runs of $fj_host/$fj_repo ($(fj_rc_why "$rc" 120)): $(ghead -n 1 "$tmp/fj.err" | redact)"
-  min_id=$(jq -r "$runs_ok | [.[].id] | max // 0" "$tmp/fj.min" 2>/dev/null)
-  case "$min_id" in ""|*[!0-9]*) fj_unreachable "unreadable Actions run list from $fj_host/$fj_repo" ;; esac
-  cur=$(gawk '$2 == "refs/heads/ci-run" { print $1; exit }' "$tmp/lsr")  # ci-run as check (b) saw it; empty: none
-  follow=""
-  if [ "$cur" = "$head_sha" ]; then
-    # ci-run already holds this commit, so a push would be a no-op and start no run. If a run of it on ci-run is still
-    # going (another session pushed the same commit), follow that run; deleting and re-pushing would cancel it
-    # (adversary r3 F3). Only when every such run is complete is ci-run deleted and re-pushed for a fresh run (N2).
-    fj_get "$runs_api?limit=50" "$tmp/fj.cur"
-    [ "$rc" = 0 ] || fj_unreachable "could not list the Actions runs of $fj_host/$fj_repo ($(fj_rc_why "$rc" 120)): $(ghead -n 1 "$tmp/fj.err" | redact)"
-    pend=$(jq -r --arg s "$head_sha" "$runs_ok"' | [.[] | select(.commit_sha == $s and .prettyref == "ci-run")
-      | select((.status as $x | ["success", "failure", "cancelled", "skipped"] | index($x)) == null) | .id] | min // empty' \
-      "$tmp/fj.cur" 2>/dev/null) || fj_unreachable "unreadable Actions run list from $fj_host/$fj_repo"
-    case "$pend" in
-      "") ;;
-      *[!0-9]*) fj_unreachable "unreadable Actions run list from $fj_host/$fj_repo" ;;
-      *) follow=1; min_id=$((pend - 1)) ;;
-    esac
-  fi
-  if [ -z "$follow" ]; then
-    # Every write to ci-run carries a lease on the value check (b) saw (adversary r3 F3): if another session moved
-    # ci-run since, git refuses, and bg-offload backs off instead of overwriting or deleting that session's commit.
-    lease="refs/heads/ci-run:$cur"
-    if [ "$cur" = "$head_sha" ]; then
-      run_group "$t_push" "$tmp/del.out" "$tmp/push.err" env FORGEJO_HOST="$fj_host" "$git_forgejo" -C "$top" push \
-        --force-with-lease="$lease" --no-follow-tags --no-recurse-submodules forgejo :refs/heads/ci-run
-      [ "$rc" = 0 ] && lease="refs/heads/ci-run:"
-    fi
-    # Push exactly the commit checked above, never "whatever HEAD is by now", with the flags on the command line
-    # (sudo-secretspec may not pass GIT_CONFIG_PARAMETERS through). A failed push published nothing.
-    [ "$rc" = 0 ] && run_group "$t_push" "$tmp/push.out" "$tmp/push.err" env FORGEJO_HOST="$fj_host" "$git_forgejo" -C "$top" push \
-      --force-with-lease="$lease" --no-follow-tags --no-recurse-submodules forgejo "$head_sha:refs/heads/ci-run"
-    if [ "$rc" != 0 ]; then
-      gtail -n 8 "$tmp/push.err" | redact | gsed 's/^/bg:   /' >&2
-      if gawk '/stale info/ { f = 1 } END { exit !f }' "$tmp/push.err"; then
-        say "offload: ci-run on $fj_host/$fj_repo moved since it was checked (another session is using it); not overwriting it. Run bg again."
-        exit 69
-      fi
-      fj_unreachable "pushing ${head_sha:0:8} to ci-run on $fj_host/$fj_repo failed ($(fj_rc_why "$rc" "$t_push"); its stderr tail is above)"
-    fi
-    say "offload: pushed ${head_sha:0:8} to ci-run on $fj_host/$fj_repo; following the run it starts (newer than run $min_id), up to $t_wait s"
-  else
-    say "offload: ci-run on $fj_host/$fj_repo already holds ${head_sha:0:8} and its run $pend is still going; following it, up to $t_wait s"
-  fi
-  say "offload: this runs the repo's whole CI workflow, not only: $cmd_text"
-  t0=$(gdate +%s); errs=0; seen=0
-  while :; do
-    fj_get "$runs_api?limit=50" "$tmp/fj.runs"
-    el=$(( $(gdate +%s) - t0 ))
-    if [ "$rc" != 0 ] || ! jq -r --arg s "$head_sha" --argjson min "$min_id" \
-        "$runs_ok"' | .[] | select(.id > $min and .commit_sha == $s and .prettyref == "ci-run") | [.id, .status, .html_url] | @tsv' \
-        "$tmp/fj.runs" > "$tmp/fj.rows" 2>/dev/null; then
-      errs=$((errs + 1))
-      if [ "$errs" -ge 5 ]; then
-        [ "$seen" = 1 ] || fj_unreachable "the Actions run list of $fj_host/$fj_repo failed $errs times in a row after the push: $(ghead -n 1 "$tmp/fj.err" | redact)"
-        say "offload: the Forgejo run list failed $errs times in a row; no verdict: https://$fj_host/$fj_repo/actions"
-        exit 77
-      fi
-    else
-      errs=0
-      if [ ! -s "$tmp/fj.rows" ]; then
-        [ "$el" -lt "$t_appear" ] || fj_unreachable "no Forgejo run of ${head_sha:0:8} on ci-run appeared within ${el} s of the push (Actions off, or no workflow for ci-run)"
-      else
-        seen=1; pending=0 failed=0 odd=0 ok=0 first_fail="" first_url="" n=0 queued=0
-        while IFS=$'\t' read -r id status rurl; do
-          n=$((n + 1)); [ -n "$first_url" ] || first_url="$rurl"
-          case "$status" in
-            success) ok=$((ok + 1)) ;;
-            skipped) ;;
-            failure) failed=1; [ -n "$first_fail" ] || { first_fail="$id"; fail_url="$rurl"; } ;;
-            cancelled) odd=1; say "offload: Forgejo run $id was cancelled: $rurl" ;;
-            waiting|blocked) pending=1; queued=$((queued + 1)) ;;
-            *) pending=1 ;;
-          esac
-        done < "$tmp/fj.rows"
-        # Every run still queued past BG_OFFLOAD_APPEAR: no runner took it, so Forgejo cannot run the build (r3 F4).
-        if [ "$queued" = "$n" ] && [ "$el" -ge "$t_appear" ]; then
-          fj_unreachable "no Forgejo runner picked up the run(s) of ${head_sha:0:8} on ci-run within ${el} s (status waiting/blocked): $first_url"
-        fi
-        if [ "$pending" = 0 ]; then
-          if [ "$failed" = 1 ]; then
-            echo "bg: CI FAILED (${el} s, Forgejo): $fail_url"
-            case "$first_fail" in ""|*[!0-9]*) ;; *)
-              fj_get "$runs_api/$first_fail/jobs" "$tmp/fj.jobs"
-              job=$(jq -r '(if type == "array" then . else .jobs end)[0].id // empty' "$tmp/fj.jobs" 2>/dev/null)
-              case "$job" in ""|*[!0-9]*) ;; *)
-                fj_get "/repos/$fj_repo/actions/jobs/$job/logs" "$tmp/fj.log"
-                if [ "$rc" = 0 ] && [ -s "$tmp/fj.log" ]; then echo "bg: job log, last 60 lines:"; gtail -n 60 "$tmp/fj.log"; fi ;;
-              esac ;;
-            esac
-            exit 1
-          elif [ "$odd" = 1 ]; then
-            exit 77
-          elif [ "$ok" = 0 ]; then
-            say "offload: all $n Forgejo run(s) were skipped, so nothing was tested: $first_url"
-            exit 77
-          fi
-          echo "bg: CI workflow PASSED on this tree (${el} s, Forgejo, $ok of $n run(s) succeeded): $first_url"
-          echo "bg: ref: $what. The repo's whole CI workflow passed; the command you named was not selected on its own: $cmd_text"
-          exit 0
-        fi
-      fi
-    fi
-    if [ "$el" -ge "$t_wait" ]; then
-      say "offload: the Forgejo run had not finished after ${el} s (BG_OFFLOAD_WAIT=$t_wait); it may still be going: ${first_url:-https://$fj_host/$fj_repo/actions}"
-      exit 76
-    fi
-    sleep "$poll" &
-    wait $!
-  done
-fi
 # download_artifacts: header, Artifacts. Never changes the verdict. Each run is downloaded into a temporary directory
 # beside its target and moved into place (adversary F10: a re-run keeps its id, and a partial download must not
 # linger); then runs older than 7 days, and all but the newest 20 per repo, are pruned.
