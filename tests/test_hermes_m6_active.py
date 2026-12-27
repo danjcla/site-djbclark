@@ -1,16 +1,20 @@
 """Offline tests for the active reboot-safe M6 schedules and hermes-mac-bridge."""
 
 import ast
+import fcntl
 import hashlib
 import importlib.machinery
 import importlib.util
 import json
+import os
 import plistlib
+import signal
+import subprocess
 import sys
+import time
 from pathlib import Path
 
 import jinja2
-import pytest
 import yaml
 
 REPO = Path(__file__).resolve().parents[1]
@@ -51,6 +55,35 @@ def make_env():
     )
     env.filters["to_json"] = json.dumps
     return env
+
+
+def render_runner(tmp_path: Path, jobs: list[dict], module_name: str):
+    env = make_env()
+    tpl = env.get_template("hermes-m6-active-runner.py.j2")
+    runner_src = tpl.render(
+        m6_host="mac",
+        m6_home=str(tmp_path / "home"),
+        m6_active_root=str(tmp_path / "state"),
+        m6_site=str(tmp_path / "site"),
+        m6_python=sys.executable,
+        m6_active_jobs=jobs,
+    )
+    runner_path = tmp_path / "runner.py"
+    runner_path.write_text(runner_src, encoding="utf-8")
+    (tmp_path / "home").mkdir(exist_ok=True)
+    loader = importlib.machinery.SourceFileLoader(module_name, str(runner_path))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return runner_src, runner_path, mod
+
+
+def _pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
 
 
 def test_active_m6_host_filter_and_cadences():
@@ -95,23 +128,18 @@ def test_active_m6_plist_renders_valid_xml():
             assert pl["StartCalendarInterval"] == job["calendar"]
 
 
-def test_active_m6_runner_writes_stdout_and_execution_record(tmp_path, monkeypatch):
-    env = make_env()
-    tpl = env.get_template("hermes-m6-active-runner.py.j2")
+def test_active_m6_runner_writes_stdout_and_execution_record(tmp_path):
     job_id = "7815f71831f5"
-    runner_src = tpl.render(
-        m6_host="mac",
-        m6_home=str(tmp_path / "home"),
-        m6_active_root=str(tmp_path / "state"),
-        m6_site=str(tmp_path / "site"),
-        m6_python=sys.executable,
-        m6_active_jobs=[
+    runner_src, _, mod = render_runner(
+        tmp_path,
+        [
             {
                 "id": job_id,
                 "route": "local",
                 "argv": [sys.executable, "-c", "print('hello-m6')"],
             }
         ],
+        "m6_active_runner_test",
     )
     assert "sysctl" not in runner_src
     assert "activation.json" not in runner_src
@@ -119,13 +147,6 @@ def test_active_m6_runner_writes_stdout_and_execution_record(tmp_path, monkeypat
     assert "deliver_shortwave" not in runner_src
     assert "shortwave-vps-bridge" not in runner_src
     assert "SHORTWAVE_RUN_ID" not in runner_src
-    runner_path = tmp_path / "runner.py"
-    runner_path.write_text(runner_src, encoding="utf-8")
-    (tmp_path / "home").mkdir()
-    loader = importlib.machinery.SourceFileLoader("m6_active_runner_test", str(runner_path))
-    spec = importlib.util.spec_from_loader(loader.name, loader)
-    mod = importlib.util.module_from_spec(spec)
-    loader.exec_module(mod)
     rc = mod.execute_job(job_id)
     assert rc == 0
     latest = tmp_path / "state" / "runs" / job_id / "latest"
@@ -138,6 +159,114 @@ def test_active_m6_runner_writes_stdout_and_execution_record(tmp_path, monkeypat
     assert rec["job_id"] == job_id
     assert rec["stdout_sha256"] == hashlib.sha256(out_bytes).hexdigest()
     assert rec["transport_error"] is False
+
+
+def _write_pid_and_sleep_code(pid_file: Path) -> str:
+    tmp_file = pid_file.with_suffix(".pid.tmp")
+    return (
+        f"import os, pathlib, time; "
+        f"tmp = pathlib.Path({str(tmp_file)!r}); "
+        f"tmp.write_text(str(os.getpid()), encoding='utf-8'); "
+        f"tmp.replace({str(pid_file)!r}); "
+        f"time.sleep(30)"
+    )
+
+
+def test_active_m6_runner_timeout_kills_child_and_records_timeout(tmp_path, monkeypatch):
+    job_id = "7815f71831f5"
+    pid_file = tmp_path / "child.pid"
+    child_code = _write_pid_and_sleep_code(pid_file)
+    _, _, mod = render_runner(
+        tmp_path,
+        [{"id": job_id, "route": "local", "argv": [sys.executable, "-c", child_code]}],
+        "m6_active_runner_timeout_test",
+    )
+    monkeypatch.setattr(mod, "TIMEOUT", 0.2)
+
+    rc = mod.execute_job(job_id)
+
+    assert rc == 125
+    latest = tmp_path / "state" / "runs" / job_id / "latest"
+    rec = json.loads((latest / "execution-record.json").read_text(encoding="utf-8"))
+    assert rec["execution_status"] == "timeout"
+    assert rec["exit_code"] is None
+    assert rec["signal"] == int(signal.SIGKILL)
+    assert rec["transport_error"] is False
+    if pid_file.is_file():
+        assert not _pid_alive(int(pid_file.read_text(encoding="utf-8")))
+
+
+def test_active_m6_runner_sigterm_stops_child_and_records_interrupted(tmp_path):
+    job_id = "7815f71831f5"
+    pid_file = tmp_path / "sigterm-child.pid"
+    child_code = _write_pid_and_sleep_code(pid_file)
+    _, runner_path, _ = render_runner(
+        tmp_path,
+        [{"id": job_id, "route": "local", "argv": [sys.executable, "-c", child_code]}],
+        "m6_active_runner_sigterm_test",
+    )
+
+    proc = subprocess.Popen(
+        [sys.executable, str(runner_path), "--job", job_id],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        deadline = time.monotonic() + 5.0
+        while not pid_file.is_file() and time.monotonic() < deadline:
+            assert proc.poll() is None
+            time.sleep(0.02)
+        assert pid_file.is_file(), "child process did not start before deadline"
+        child_pid = int(pid_file.read_text(encoding="utf-8"))
+
+        proc.send_signal(signal.SIGTERM)
+        rc = proc.wait(timeout=5)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+
+    assert rc == 125
+    assert not _pid_alive(child_pid)
+    latest = tmp_path / "state" / "runs" / job_id / "latest"
+    rec = json.loads((latest / "execution-record.json").read_text(encoding="utf-8"))
+    assert rec["execution_status"] == "interrupted"
+    assert rec["exit_code"] is None
+    assert rec["signal"] == int(signal.SIGKILL)
+    assert rec["transport_error"] is False
+
+
+def test_active_m6_runner_flock_blocking_io_skips_without_running(tmp_path, capsys):
+    job_id = "7815f71831f5"
+    stats_job_id = "686a1823ce6d"
+    marker = tmp_path / "should-not-exist"
+    child_code = f"import pathlib; pathlib.Path({str(marker)!r}).write_text('ran', encoding='utf-8')"
+    _, _, mod = render_runner(
+        tmp_path,
+        [
+            {"id": job_id, "route": "local", "argv": [sys.executable, "-c", child_code]},
+            {"id": stats_job_id, "route": "local", "argv": [sys.executable, "-c", child_code]},
+        ],
+        "m6_active_runner_flock_test",
+    )
+    locks_dir = tmp_path / "state" / "locks"
+    locks_dir.mkdir(parents=True, exist_ok=True)
+
+    for target_job, lock_name in ((job_id, job_id), (stats_job_id, "agent-stats")):
+        lock_path = locks_dir / lock_name
+        with lock_path.open("w", encoding="utf-8") as held:
+            fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            try:
+                rc = mod.execute_job(target_job)
+            finally:
+                fcntl.flock(held, fcntl.LOCK_UN)
+        assert rc == 0
+        captured = capsys.readouterr()
+        assert f"hermes-m6-active: job {target_job} already running; skipped" in captured.err
+        assert not (tmp_path / "state" / "runs" / target_job).exists()
+
+    assert not marker.exists()
 
 
 def test_hermes_mac_bridge_plist_renders_valid_xml():

@@ -328,6 +328,8 @@ hosts:
          note: "Hermes migration LiteLLM NixOS system service, staged loopback only."}
       - {port: 5433, bind: "127.0.0.1", owner: site, service: litellm-postgres, status: planned,
          note: "Dedicated PostgreSQL 18 for the LiteLLM clone and protected restore."}
+      - {port: 6806, bind: "127.0.0.1", owner: site, service: hermes-mac-bridge, status: active,
+         note: "Reverse SSH tunnel (127.0.0.1:6806:127.0.0.1:6806) exposing bigmac SiYuan to vps-hub loopback via launchd com.djbclark.hermes-mac-bridge (roles/site_agents)."}
       - {port: 8443, bind: "*", owner: site, service: hermes-mcp-funnel, status: planned,
          note: "Dedicated /hermes-mcp path into the bearer frontend. Separately gated from the tailnet Serve listeners on 443 and 7263."}
       - {port: 8890, bind: "127.0.0.1", owner: site, service: sipb-llms-proxy, status: planned}

@@ -61,7 +61,7 @@ from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from hermes_external_inventory_evidence import HOSTS, validate_hosts  # noqa: E402
+from hermes_external_inventory_evidence import HOSTS, validate_hosts
 
 try:
     import yaml  # type: ignore
