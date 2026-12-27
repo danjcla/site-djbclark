@@ -14,8 +14,8 @@ Eliminates every false-green bypass and enforces strict stage-gated machine evid
   - Full declarative NixOS unit coverage (Hermes, LiteLLM, PG, Basic Memory, arXiv, Paper Search,
     Firecrawl, SIPB proxy, Bot Screen/VNC) with LoadState==loaded + User check + /proc/<pid>/environ TZ.
   - Mandatory post-cutover evidence: Paseo provider disabled,
-    doctor green/red map, MCP tool counts, Shortwave >= 2 deliveries, Bot Screen, recaptured
-    external-state.json v2 diff, and S1 logical-URI boundary/replay receipt.
+    doctor green/red map, MCP tool counts, Bot Screen, recaptured
+    external-state.json v2 diff, and S1 logical-URI boundary/replay receipt (Shortwave retired).
   - Closed ALLOWED_RETIRED_COMMANDS manifest (no arbitrary --retire-command bypass).
   - Full 4-axis cron classification across 100% of jobs + duplicate memory-journal cron 1ccb235e9d50
     fail-closed check + baseline_health (exit-10 alert vs drift vs gating transport/interpreter errors).
@@ -28,7 +28,9 @@ Exit codes: 0 full parity, 1 gap(s) (rollback), 2 unverifiable (hold).
 from __future__ import annotations
 
 import argparse
+import collections
 import datetime as dt
+import fnmatch
 import hashlib
 import json
 import os
@@ -43,6 +45,142 @@ import hermes_shortwave_bridge as shortwave_bridge  # noqa: E402
 from hermes_external_inventory_evidence import validate_hosts  # noqa: E402
 
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+
+# Operator-approved RUNTIME-MANAGED paths on vps-hub (Linux dashboard startup churn).
+# Excluded from tree extra/missing/drift and git porcelain when --waive-runtime-churn is set.
+RUNTIME_CHURN_EXACT_PATHS = frozenset(
+    {
+        "spawn-ledger.json",
+        ".skills_prompt_snapshot.json",
+        "skills/.curator_state",
+        ".restart_pending.json",
+        ".clean_shutdown",
+        ".backup.lock",
+    }
+)
+RUNTIME_CHURN_PREFIXES = (
+    "backups/",
+    "plugin-update-checks/",
+    "runtime/provider-plugins/",
+    "source-checks/",
+)
+
+
+def is_runtime_churn_managed_path(rel: str) -> bool:
+    """True when `rel` is a repo-relative ~/.hermes path owned by live runtime, not migration state."""
+    if not rel or rel.startswith("/"):
+        return False
+    norm = rel.replace("\\", "/")
+    if norm.startswith("./"):
+        norm = norm[2:]
+    if norm in RUNTIME_CHURN_EXACT_PATHS:
+        return True
+    if fnmatch.fnmatch(norm, ".hermes-update-in-progress*"):
+        return True
+    for prefix in RUNTIME_CHURN_PREFIXES:
+        bare = prefix.rstrip("/")
+        if norm == bare or norm.startswith(prefix):
+            return True
+    if fnmatch.fnmatch(norm, "profiles/*/cache/plugin-catalog.json"):
+        return True
+    if fnmatch.fnmatch(norm, "profiles/*/backups") or fnmatch.fnmatch(norm, "profiles/*/backups/*"):
+        return True
+    if fnmatch.fnmatch(norm, "profiles/*/plugin-update-checks") or fnmatch.fnmatch(
+        norm, "profiles/*/plugin-update-checks/*"
+    ):
+        return True
+    return False
+
+
+# Files a running gateway/scheduler rewrites. Post-cutover only, and content only: a missing file,
+# type change, symlink change or loosened mode still fails.
+LIVE_STATE_PATTERNS = (
+    "auth.json",  # covered by the structured auth compare
+    "channel_directory.json",
+    "cron/jobs.json",  # covered by the per-job cron compare
+    "cron/catch_up_occurrences",
+    "cron/deliveries.db",
+    "cron/executions.db",
+    "cron/ticker_heartbeat",
+    "cron/ticker_last_success",
+    "cron/usage_audit.jsonl",
+    "gateway/discord_nonconversational_messages.json",
+    "gateway/lifecycle_notice_loop.json",
+    "gateway_state.json",
+    "memories/.git/index",
+    "plugin-data/command-tray/state.json",
+    "plugin-data/file-tray/state.json",
+    "sessions/sessions.json",
+    "skills/.usage.json",
+    "state.db",
+    "state/gateway.heartbeat",
+    "state/gateway.lifecycle.json",
+    "state/log-digest-last-run",
+    "state/rich_sent_index.json",
+    "telemetry/shared_metrics/metrics.sqlite3",
+    "profiles/*/cron/ticker_heartbeat",
+    "profiles/*/cron/ticker_last_success",
+    "profiles/*/gateway.lock",
+    "profiles/*/logs/update_receipts/latest.json",
+    "profiles/*/state.db",
+)
+# Entries a running gateway creates; allowed as extras post-cutover.
+LIVE_STATE_NEW_PATTERNS = (
+    "cron/output/*",
+    "cron/.fire-*.lock",
+    "cron/external-workers",
+    "profiles/*/logs/update_receipts/*.json",
+)
+
+
+def _matches_live(rel: str, patterns: tuple[str, ...]) -> bool:
+    # Component-wise, so "*" never crosses "/"; "cron/output/*" alone covers the whole subtree.
+    if rel.startswith("cron/output/"):
+        return "cron/output/*" in patterns
+    parts = rel.split("/")
+    return any(
+        len(pat.split("/")) == len(parts) and all(map(fnmatch.fnmatchcase, parts, pat.split("/")))
+        for pat in patterns
+    )
+
+
+def _without_request_count_growth(base: Any, tgt: Any) -> Any:
+    """Copy of `tgt` with grown request_count counters reset to the baseline value."""
+    if isinstance(base, dict) and isinstance(tgt, dict):
+        out = {}
+        for k, v in tgt.items():
+            b = base.get(k)
+            if k == "request_count" and type(b) is int and type(v) is int and v > b:
+                out[k] = b
+            else:
+                out[k] = _without_request_count_growth(b, v)
+        return out
+    if isinstance(base, list) and isinstance(tgt, list) and len(base) == len(tgt):
+        return [_without_request_count_growth(b, t) for b, t in zip(base, tgt, strict=True)]
+    return tgt
+
+
+def _without_live_pool_churn(base: Any, tgt: Any, waived: list[str], prefix: str = "auth.credential_pool") -> Any:
+    """Reset grown request_count counters and live last_status transitions under --waive-runtime-churn."""
+    if isinstance(base, dict) and isinstance(tgt, dict):
+        out = {}
+        for k, v in tgt.items():
+            b = base.get(k)
+            path = f"{prefix}.{k}"
+            if k == "request_count" and type(b) is int and type(v) is int and v > b:
+                out[k] = b
+            elif k == "last_status" and b != v:
+                waived.append(path)
+                out[k] = b
+            else:
+                out[k] = _without_live_pool_churn(b, v, waived, path)
+        return out
+    if isinstance(base, list) and isinstance(tgt, list) and len(base) == len(tgt):
+        return [
+            _without_live_pool_churn(b, t, waived, f"{prefix}[{i}]")
+            for i, (b, t) in enumerate(zip(base, tgt, strict=True))
+        ]
+    return tgt
 
 
 def compute_receipt_sha256(obj: dict[str, Any]) -> str:
@@ -193,14 +331,15 @@ CRON_JOB_CLASSIFICATIONS: dict[str, dict[str, Any]] = {
         "vps_enabled": False,
     },
     "9d3c911fc0c5": {
-        "name": "Shortwave Todos Sync",
+        "name": "Shortwave Todos Sync (retired)",
         "execution_hosts": ["bigmac"],
         "external_state_paths": ["~/Library/Application Support/Shortwave", "~/.hermes/inbox/shortwave-todos"],
         "commands": ["shortwave-todos-sync"],
-        "delivery_route": "mac_atomic_push_bridge",
+        "delivery_route": "historical_disabled",
         "cadence": "every 30m",
-        "baseline_health": "baseline_red_drift",
+        "baseline_health": "disabled",
         "vps_enabled": False,
+        "receipt_required": False,
     },
     "ac5b83ee2df8": {
         "name": "Gateway Fork Invariants",
@@ -515,11 +654,11 @@ MAC_ONLY_DISABLED_CRONS = {
         "mac_interactive_disabled_on_vps",
     )
 }
-MAC_BRIDGED_CRONS = {"9d3c911fc0c5"}
+MAC_BRIDGED_CRONS: set[str] = set()
 SYSTEMD_PORTED_CRONS = {"ac5b83ee2df8", "1ccb235e9d50"}
 LINUX_REWRITTEN_CRONS = {"b75bca72f1cf", "39d3abfde579"}
 HELD_DEP_CRONS = {"062d7913eeb1"}
-HISTORICAL_DISABLED_CRONS = {"f821be766a47", "9e0629a2a54d", "38e26afc7395"}
+HISTORICAL_DISABLED_CRONS = {"f821be766a47", "9e0629a2a54d", "38e26afc7395", "9d3c911fc0c5"}
 
 # Full declarative NixOS unit set (Hermes + ALL host-local dependencies + Bot Screen)
 REQUIRED_LOADED_NIXOS_UNITS = (
@@ -580,8 +719,10 @@ LOOPBACK_ONLY_PORTS = {
     "4000", "5433", "8890", "14011",
     "18765", "18790", "18791", "18796", "18800", "18802", "18805",
 }
-LOOPBACK_ADDRS = {"127.0.0.1", "::1"}
+LOOPBACK_ADDRS = {"127.0.0.1", "::1", "::ffff:127.0.0.1"}  # last: v4-mapped loopback
 STAGED_REQUIRED_PORTS = {"9119", "18790", "18791", "4000", "5433", "8890", "18796", "18800", "18802", "18805"}
+LITELLM_WAIVED_PORTS = frozenset({"4000", "5433"})
+VPS_HUB_LITELLM_UNITS = ("litellm.service", "litellm-postgres.service")
 HELD_PRE_CUTOVER_PORTS = {"14011", "14012", "18765"}
 
 REQUIRED_PRESERVED_SERVE_ROUTES = {
@@ -669,7 +810,7 @@ def _diff_recursive(b: Any, t: Any, path: str, gaps: list[str], allow_paths: set
         if len(b) != len(t):
             gaps.append(f"{path}: list length mismatch baseline={len(b)} target={len(t)}")
             return
-        for idx, (bi, ti) in enumerate(zip(b, t)):
+        for idx, (bi, ti) in enumerate(zip(b, t, strict=True)):
             _diff_recursive(bi, ti, f"{path}[{idx}]", gaps, allow_paths)
     elif b != t:
         # M2: Never print raw string values in gap text (avoid leaking unrecognized config values).
@@ -898,6 +1039,10 @@ def check_parity(
     pre_release_target: dict[str, Any] | None = None,
     shortwave_receipts: dict[str, Any] | None = None,
     shortwave_receipt_root: Path | None = None,
+    waive_litellm: str | None = None,
+    waive_bot_screen: str | None = None,
+    waive_runtime_churn: str | None = None,
+    litellm_gate_evidence: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     gaps: list[str] = []
     unverifiable: list[str] = []
@@ -926,7 +1071,10 @@ def check_parity(
         "external_skills": bool((baseline.get("external_skills") or {}).get("present")),
         "bailian": bool((baseline.get("bailian") or {}).get("present")),
     }
+    effective_pg_parity = require_pg_parity and not waive_litellm
     if require_source_surfaces is not None:
+        if waive_litellm:
+            require_source_surfaces = set(require_source_surfaces) - {"litellm_pg"}
         for sname in sorted(require_source_surfaces):
             if sname in surface_present and not surface_present[sname]:
                 unverifiable.append(f"required source surface '{sname}' absent/unreachable in baseline (refusing vacuous parity)")
@@ -982,19 +1130,43 @@ def check_parity(
 
     transforms = _normalize_transforms(platform_transforms)
 
+    def _waive_tree_churn(rel: str) -> bool:
+        return bool(waive_runtime_churn) and is_runtime_churn_managed_path(rel)
+
+    live_churn = bool(waive_runtime_churn) and stage == "post-cutover"
+
+    def _live_content(rel: str) -> bool:
+        return live_churn and _matches_live(rel, LIVE_STATE_PATTERNS)
+
+    def _live_new(rel: str) -> bool:
+        return live_churn and _matches_live(rel, LIVE_STATE_NEW_PATTERNS)
+
     # 1. Whole-tree ~/.hermes manifest parity (A1 + repro #1 & #2)
     b_tree = baseline["tree_manifest"]
     t_tree = target["tree_manifest"]
     b_sens = baseline["sensitive_file_modes"]
     t_sens = target["sensitive_file_modes"]
 
+    # Output retention rotates old files out: a missing one is waived only while its
+    # job directory still holds at least as many files as the source did.
+    def _output_counts(tree: dict[str, Any]) -> collections.Counter:
+        return collections.Counter(r.rsplit("/", 1)[0] for r in tree if r.startswith("cron/output/"))
+
+    b_outputs, t_outputs = _output_counts(b_tree), _output_counts(t_tree)
+
+    def _rotated_output(rel: str) -> bool:
+        parent = rel.rsplit("/", 1)[0]
+        return live_churn and rel.startswith("cron/output/") and t_outputs[parent] >= b_outputs[parent] > 0
+
     for rel, bent in sorted(b_tree.items()):
         tent = t_tree.get(rel)
         if tent is None:
-            gaps.append(f"missing ~/.hermes entry on target: {rel}")
+            if not _waive_tree_churn(rel) and not _rotated_output(rel):
+                gaps.append(f"missing ~/.hermes entry on target: {rel}")
             continue
         if bent.get("type") != tent.get("type"):
-            gaps.append(f"~/.hermes entry type mismatch for {rel}: baseline={bent.get('type')} target={tent.get('type')}")
+            if not _waive_tree_churn(rel):
+                gaps.append(f"~/.hermes entry type mismatch for {rel}: baseline={bent.get('type')} target={tent.get('type')}")
             continue
         if tent.get("error"):
             unverifiable.append(f"target ~/.hermes entry unreadable: {rel}: {tent['error']}")
@@ -1005,23 +1177,27 @@ def check_parity(
         tspec = transforms.get(rel)
         if bent.get("type") == "file":
             ok_tf, tf_err = _verify_file_transform(rel, bent, tent, tspec)
-            if not ok_tf and tf_err:
+            if not ok_tf and tf_err and not _waive_tree_churn(rel) and not _live_content(rel):
                 gaps.append(tf_err)
         elif bent.get("type") == "symlink":
             if bent.get("link_target_sha256") != tent.get("link_target_sha256"):
                 b_lc = bent.get("link_target_canonical_sha256")
                 t_lc = tent.get("link_target_canonical_sha256")
                 if not (tspec and tspec.get("kind") == "symlink_home_remap" and b_lc and t_lc and b_lc == t_lc):
-                    gaps.append(f"~/.hermes symlink target mismatch for {rel} (not a verified symlink_home_remap transform)")
+                    if not _waive_tree_churn(rel):
+                        gaps.append(f"~/.hermes symlink target mismatch for {rel} (not a verified symlink_home_remap transform)")
 
         b_mode = bent.get("mode")
         t_mode = tent.get("mode")
         if b_mode and t_mode and bent.get("type") == "file":
             if (int(b_mode, 8) & 0o077) == 0 and (int(t_mode, 8) & 0o077) != 0:
-                gaps.append(f"target file {rel} loosened mode from {b_mode} to {t_mode}")
+                if not _waive_tree_churn(rel):
+                    gaps.append(f"target file {rel} loosened mode from {b_mode} to {t_mode}")
 
     # Repro #1: Reject ANY unexpected extra target tree entry not in baseline or an explicit verified 'add' transform!
     for rel in sorted(set(t_tree.keys()) - set(b_tree.keys())):
+        if _waive_tree_churn(rel) or _live_new(rel):
+            continue
         tspec = transforms.get(rel)
         tent = t_tree[rel]
         if not (tspec and tspec.get("kind") == "add" and tspec.get("after_sha256") and tspec["after_sha256"] == tent.get("sha256")):
@@ -1100,10 +1276,12 @@ def check_parity(
             b_porc = {e["path"]: e["status"] for e in b_git.get("porcelain_entries", [])}
             t_porc = {e["path"]: e["status"] for e in t_git.get("porcelain_entries", [])}
             for p, st in sorted(b_porc.items()):
-                if t_porc.get(p) != st:
+                if t_porc.get(p) != st and not _waive_tree_churn(p) and not _live_content(p):
                     gaps.append(f"~/.hermes git porcelain drift for {p}: baseline={st!r} target={t_porc.get(p)!r}")
             for p, st in sorted(t_porc.items()):
                 if p not in b_porc:
+                    if _waive_tree_churn(p) or _live_content(p) or _live_new(p):
+                        continue
                     tspec = transforms.get(p)
                     if not (tspec and tspec.get("kind") != "unverified_path_only" and st.strip() == "M"):
                         gaps.append(f"unexpected new ~/.hermes git porcelain entry on target: {st!r} {p} (not a verified platform_transform)")
@@ -1127,8 +1305,8 @@ def check_parity(
             gaps.append(f"sensitive file {path_key} on target has permissive mode {info.get('mode')!r} (must be 0600)")
     for path_key in sorted(b_sens.keys()):
         if path_key.startswith("hermes/") and path_key not in t_sens:
-            rel_short = path_key[len("hermes/"):]
-            if rel_short not in transforms:
+            rel_short = path_key[len("hermes/") :]
+            if rel_short not in transforms and not _waive_tree_churn(rel_short):
                 gaps.append(f"source sensitive file missing from target audit: {path_key}")
 
     # 4. B5: Live SecretSpec broker presence booleans
@@ -1157,6 +1335,7 @@ def check_parity(
     # 5. Deep recursive auth.json parity + mandatory post-cutover doctor green/red split (repro #6)
     b_auth = baseline["auth"]
     t_auth = target["auth"]
+    waived_status: list[str] = []
     if b_auth.get("present"):
         if not t_auth.get("present"):
             gaps.append("target auth.json missing")
@@ -1166,7 +1345,12 @@ def check_parity(
             _diff_recursive(b_auth.get("suppressed_sources", []), t_auth.get("suppressed_sources", []), "auth.suppressed_sources", gaps)
             _diff_recursive(b_auth.get("providers", {}), t_auth.get("providers", {}), "auth.providers", gaps)
             _diff_recursive(b_auth.get("credential_pool_counts", {}), t_auth.get("credential_pool_counts", {}), "auth.credential_pool_counts", gaps)
-            _diff_recursive(b_auth.get("credential_pool", {}), t_auth.get("credential_pool", {}), "auth.credential_pool", gaps)
+            t_pool = t_auth.get("credential_pool", {})
+            if live_churn:
+                t_pool = _without_live_pool_churn(b_auth.get("credential_pool", {}), t_pool, waived_status)
+                for wpath in waived_status:
+                    warnings.append(f"waived live credential_pool status churn: {wpath}")
+            _diff_recursive(b_auth.get("credential_pool", {}), t_pool, "auth.credential_pool", gaps)
 
     if stage == "post-cutover" and doctor_green_map is None:
         gaps.append("post-cutover parity REQUIRES doctor provider health evidence (--doctor-json)")
@@ -1189,7 +1373,7 @@ def check_parity(
             if t_cfg.get("dashboard_public_url") != EXPECTED_VPS_DASHBOARD_URL:
                 gaps.append(f"target config dashboard.public_url must be {EXPECTED_VPS_DASHBOARD_URL!r}, got {t_cfg.get('dashboard_public_url')!r}")
 
-    # 7. Full 4-axis cron parity across 100% of jobs + 1ccb235e9d50 dedup + mandatory post-cutover Shortwave
+    # 7. Full 4-axis cron parity across 100% of jobs + 1ccb235e9d50 dedup (Shortwave retired)
     b_cron = baseline["cron"]
     t_cron = target["cron"]
     b_jobs = b_cron.get("jobs", {})
@@ -1237,7 +1421,10 @@ def check_parity(
                 gaps.append(f"portable cron job {jid} enabled mismatch: baseline={bjob.get('enabled')} target={tjob.get('enabled')}")
             if bjob.get("schedule") != tjob.get("schedule"):
                 gaps.append(f"portable cron job {jid} schedule mismatch: baseline={bjob.get('schedule')} target={tjob.get('schedule')}")
-            if bjob.get("canonical_payload_sha256") != tjob.get("canonical_payload_sha256"):
+            key = "canonical_payload_sha256"
+            if live_churn and bjob.get("stable_payload_sha256") and tjob.get("stable_payload_sha256"):
+                key = "stable_payload_sha256"
+            if bjob.get(key) != tjob.get(key):
                 gaps.append(f"portable cron job {jid} payload mismatch on target")
 
         if tjob.get("enabled"):
@@ -1357,12 +1544,13 @@ def check_parity(
                         if outcome not in ("ok", "baseline_alert_preserved", "baseline_red_drift_preserved"):
                             gaps.append(f"cron receipt for ({jid}, {exp_host}) failed with outcome={outcome} (exit_code={rec['exit_code']})")
 
-    # Mandatory post-cutover Shortwave recurring delivery receipt (repro #6)
+    # Shortwave is retired; validate delivery receipts only when explicitly provided.
     if stage == "post-cutover":
-        _validate_shortwave_receipts(
-            shortwave_receipts, shortwave_receipt_root, b_run_id,
-            activation_ts, _parse_iso_utc(target.get("collected_at_utc")), gaps, warnings,
-        )
+        if shortwave_receipts is not None:
+            _validate_shortwave_receipts(
+                shortwave_receipts, shortwave_receipt_root, b_run_id,
+                activation_ts, _parse_iso_utc(target.get("collected_at_utc")), gaps, warnings,
+            )
     elif shortwave_deliveries is not None and shortwave_deliveries < 2:
         gaps.append(f"Shortwave recurring bridge requires >= 2 verified deliveries (got {shortwave_deliveries})")
 
@@ -1418,6 +1606,20 @@ def check_parity(
             if ust.get("result") == "failed":
                 gaps.append(f"oneshot unit {oneshot} last Result=failed post-cutover")
 
+    if not waive_litellm and target.get("platform") == "nixos" and stage in ("staged", "pre-release", "post-cutover"):
+        for u in VPS_HUB_LITELLM_UNITS:
+            ust = t_svcs.get(u) or {}
+            if not ust.get("probe_ok", False):
+                unverifiable.append(f"target systemd unit {u} status unverifiable")
+            elif not ust.get("running") and str(ust.get("active_state") or "").strip().lower() != "active":
+                gaps.append(f"vps-hub LiteLLM unit {u} MUST be active/running (stage={stage})")
+
+    if not waive_litellm and stage == "post-cutover":
+        if not isinstance(litellm_gate_evidence, dict):
+            gaps.append("post-cutover parity REQUIRES litellm-gate evidence (--litellm-gate-json) when LiteLLM is not waived")
+        elif not litellm_gate_evidence.get("ok"):
+            gaps.append(f"litellm-gate evidence failed on vps-hub cutover path: {litellm_gate_evidence!r}")
+
     if target.get("platform") == "nixos":
         tgt_host_tz = target.get("host_timezone")
         if not tgt_host_tz:
@@ -1441,6 +1643,8 @@ def check_parity(
     else:
         listeners = (target.get("listeners_meta") or {}).get("ports", {})
         required_ports = set(STAGED_REQUIRED_PORTS)
+        if waive_litellm:
+            required_ports -= set(LITELLM_WAIVED_PORTS)
         if stage == "post-cutover":
             required_ports |= HELD_PRE_CUTOVER_PORTS
         for p in sorted(required_ports, key=int):
@@ -1483,6 +1687,7 @@ def check_parity(
     # 13. Signal linked-device state
     b_sig = baseline.get("signal_state", {})
     t_sig = target.get("signal_state", {})
+    waived_signal_files: list[str] = []
     if b_sig.get("present"):
         if not t_sig.get("present"):
             gaps.append("Signal linked-device state ~/.local/share/signal-cli missing on target")
@@ -1492,6 +1697,17 @@ def check_parity(
             for sf, binfo in sorted((b_sig.get("files") or {}).items()):
                 tinfo = (t_sig.get("files") or {}).get(sf)
                 if not tinfo or tinfo.get("sha256") != binfo.get("sha256"):
+                    if (
+                        live_churn
+                        and sf.endswith("/account.db")
+                        and t_sig.get("dir_mode") == "0700"
+                        and isinstance(tinfo, dict)
+                        and int(tinfo.get("size") or 0) > 0
+                        and tinfo.get("mode") == "0600"
+                    ):
+                        warnings.append(f"waived live Signal account.db digest drift (mode 0600, size={tinfo.get('size')}): {sf}")
+                        waived_signal_files.append(sf)
+                        continue
                     gaps.append(f"Signal linked-device file missing or mismatch on target: {sf}")
     sig_svc = t_svcs.get("signal-cli-hermes.service", {})
     if stage in ("staged", "pre-release") and sig_svc.get("running"):
@@ -1500,7 +1716,7 @@ def check_parity(
         gaps.append("signal-cli-hermes.service MUST be running on 127.0.0.1:18765 post-cutover")
 
     # 14. LiteLLM PostgreSQL :5433 — dump_sha256 binding + exact all-table & selected-table snapshot parity (repro #5 & supp A3)
-    if require_pg_parity:
+    if effective_pg_parity:
         b_pg = baseline.get("litellm_pg", {})
         t_pg = target.get("litellm_pg", {})
         if b_pg.get("reachable"):
@@ -1777,10 +1993,51 @@ def check_parity(
             gaps.append(f"S1 Hermes checkpoint {s1_post_checkpoint_id} did not advance past cutover baseline {s1_min_checkpoint_id}")
 
     # 16. Path (a) Linux Bot Screen + MCP tool counts (MANDATORY post-cutover!)
-    if require_bot_screen or stage == "post-cutover":
+    if not waive_bot_screen and (require_bot_screen or stage == "post-cutover"):
         bs = target.get("bot_screen", {})
         if not bs.get("ok"):
             gaps.append(f"vps-hub Bot Screen / computer_use missing binaries: {', '.join(bs.get('missing', ['unknown']))}")
+
+    recorded_waivers: dict[str, Any] = {}
+    if waive_litellm:
+        recorded_waivers["litellm"] = {
+            "host": "vps-hub",
+            "reason": waive_litellm,
+            "relaxed": [
+                "listener_ports_4000_5433",
+                "litellm_pg_snapshot_parity",
+                "vps_hub_litellm_unit_active",
+                "post_cutover_litellm_gate_evidence",
+            ],
+        }
+    if waive_bot_screen:
+        recorded_waivers["bot_screen"] = {
+            "host": "vps-hub",
+            "reason": waive_bot_screen,
+            "relaxed": ["linux_bot_screen_cua_driver"],
+        }
+    if waive_runtime_churn:
+        recorded_waivers["runtime_churn"] = {
+            "host": "vps-hub",
+            "reason": waive_runtime_churn,
+            "relaxed": [
+                "tree_manifest_extra",
+                "tree_manifest_missing",
+                "tree_manifest_drift",
+                "git_porcelain",
+                "sensitive_audit_missing",
+            ],
+            "excluded_paths": sorted(
+                list(RUNTIME_CHURN_EXACT_PATHS)
+                + list(RUNTIME_CHURN_PREFIXES)
+                + [
+                    ".hermes-update-in-progress*",
+                    "profiles/*/plugin-update-checks/",
+                    "profiles/*/cache/plugin-catalog.json",
+                    "profiles/*/backups/",
+                ]
+            ),
+        }
 
     if stage == "post-cutover" and mcp_tool_counts is None:
         gaps.append("post-cutover parity REQUIRES hermes mcp test tool-count evidence (--mcp-test-output)")
@@ -1792,7 +2049,7 @@ def check_parity(
             elif got < min_tools:
                 gaps.append(f"MCP server {srv} returned {got} tools (< baseline {min_tools})")
 
-    return {
+    out: dict[str, Any] = {
         "ok": len(gaps) == 0 and len(unverifiable) == 0,
         "unverifiable": unverifiable,
         "baseline_host": baseline.get("hostname"),
@@ -1808,6 +2065,31 @@ def check_parity(
             "sqlite_dbs": len(b_dbs),
         },
     }
+    if live_churn:
+        recorded_waivers["runtime_churn"]["live_gateway"] = {
+            "content_drift": list(LIVE_STATE_PATTERNS),
+            "new_entries": list(LIVE_STATE_NEW_PATTERNS),
+            "other": [
+                "cron_output_rotation",
+                "cron_scheduler_owned_fields",
+                "auth_credential_pool_request_count_growth",
+                "auth_credential_pool_last_status_transitions",
+                "signal_account_db_live_digest_drift",
+            ],
+            "waived_credential_pool_status": waived_status,
+            "waived_signal_account_db": waived_signal_files,
+        }
+    if recorded_waivers:
+        out["waivers"] = recorded_waivers
+        out["waivers_receipt"] = seal_receipt(
+            {
+                "schema_version": 1,
+                "stage": stage,
+                "run_id": target.get("run_id") or baseline.get("run_id"),
+                "waivers": recorded_waivers,
+            }
+        )
+    return out
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1844,7 +2126,41 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--pre-release-target", type=Path, help="Sealed target capture from pre-release parity")
     parser.add_argument("--allow-absent-source-surface", action="append", default=[], help="Explicitly waive a required source surface")
     parser.add_argument("--skip-external-inventory-check", action="store_true", help="Waive mandatory external-state.json v2 input in offline fixtures")
+    parser.add_argument(
+        "--waive-litellm",
+        metavar="REASON",
+        default=None,
+        help="Operator-recorded non-gating LiteLLM waiver on vps-hub (pre-release/post-cutover/staged); emitted in result JSON + sealed receipt",
+    )
+    parser.add_argument(
+        "--waive-bot-screen",
+        metavar="REASON",
+        default=None,
+        help="Operator-recorded non-gating Bot Screen / cua-driver waiver on vps-hub; emitted in result JSON + sealed receipt",
+    )
+    parser.add_argument(
+        "--waive-runtime-churn",
+        metavar="REASON",
+        default=None,
+        help="Operator-recorded non-gating waiver for RUNTIME-MANAGED ~/.hermes paths (tree + porcelain); at post-cutover also live-gateway state, cron output rotation, scheduler fields and request_count growth; sealed receipt",
+    )
+    parser.add_argument(
+        "--litellm-gate-json",
+        type=Path,
+        default=None,
+        help="Sealed litellm-gate-check JSON artifact required at post-cutover when LiteLLM is not waived",
+    )
     args = parser.parse_args(argv)
+
+    if args.waive_litellm is not None and not str(args.waive_litellm).strip():
+        print(json.dumps({"ok": False, "unverifiable": ["--waive-litellm REASON must be non-empty"], "gaps": []}))
+        return 2
+    if args.waive_bot_screen is not None and not str(args.waive_bot_screen).strip():
+        print(json.dumps({"ok": False, "unverifiable": ["--waive-bot-screen REASON must be non-empty"], "gaps": []}))
+        return 2
+    if args.waive_runtime_churn is not None and not str(args.waive_runtime_churn).strip():
+        print(json.dumps({"ok": False, "unverifiable": ["--waive-runtime-churn REASON must be non-empty"], "gaps": []}))
+        return 2
 
     # M-c & N3: Final stages (pre-release, post-cutover) MUST reject any bypass/skip/cap-weakening flag with exit 2!
     if args.stage in ("pre-release", "post-cutover"):
@@ -1979,6 +2295,14 @@ def main(argv: list[str] | None = None) -> int:
                 print(json.dumps({"ok": False, "unverifiable": [f"cannot read {label}: {exc}"], "gaps": []}))
                 return 2
 
+    litellm_gate_evidence = None
+    if args.litellm_gate_json is not None:
+        try:
+            litellm_gate_evidence = json.loads(args.litellm_gate_json.read_text(encoding="utf-8"))
+        except Exception as exc:
+            print(json.dumps({"ok": False, "unverifiable": [f"cannot read litellm-gate-json: {exc}"], "gaps": []}))
+            return 2
+
     req_surfaces = {"signal_state", "litellm_pg", "basic_memory", "arxiv_papers", "external_skills", "bailian"} - set(args.allow_absent_source_surface)
     try:
         result = check_parity(
@@ -2010,6 +2334,10 @@ def main(argv: list[str] | None = None) -> int:
             require_external_inventory=not args.skip_external_inventory_check,
             cron_receipts=cron_rec,
             cutover_started_at_utc=args.cutover_started_at_utc,
+            waive_litellm=(str(args.waive_litellm).strip() if args.waive_litellm else None),
+            waive_bot_screen=(str(args.waive_bot_screen).strip() if args.waive_bot_screen else None),
+            waive_runtime_churn=(str(args.waive_runtime_churn).strip() if args.waive_runtime_churn else None),
+            litellm_gate_evidence=litellm_gate_evidence,
             **evidence,
         )
     except Exception as exc:

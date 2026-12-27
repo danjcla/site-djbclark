@@ -100,7 +100,7 @@ def main(argv: list[str]) -> int:
                 f"launchd-path-sync: {APPLIER} missing; run `just launchd-path-setup` once (Touch ID)"
             )
         return subprocess.run(
-            ["sudo", "-n", APPLIER, login_shell_path()], check=False
+            ["sudo", "-n", APPLIER, login_shell_path()], check=False, timeout=30
         ).returncode
     print(__doc__, file=sys.stderr)
     return 2

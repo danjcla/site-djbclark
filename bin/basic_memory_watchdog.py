@@ -172,11 +172,20 @@ def notify(text):
         log(f"notify failed: {e!r}")
 
 
-def restart_service():
-    subprocess.run(
-        ["launchctl", "kickstart", "-k", f"gui/{__import__('os').getuid()}/{LABEL}"],
-        check=False,
-    )
+def restart_service() -> bool:
+    try:
+        result = subprocess.run(
+            ["launchctl", "kickstart", "-k", f"gui/{os.getuid()}/{LABEL}"],
+            check=False,
+            timeout=30,
+        )
+    except (OSError, subprocess.TimeoutExpired) as e:
+        log(f"restart_service failed: {e!r}")
+        return False
+    if result.returncode != 0:
+        log(f"restart_service failed: launchctl exited {result.returncode}")
+        return False
+    return True
 
 
 def main():
