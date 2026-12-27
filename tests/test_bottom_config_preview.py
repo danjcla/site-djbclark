@@ -160,28 +160,27 @@ def test_live_tmux_keys_literal_dash_and_exit_1_on_early_exit(tmp_path: Path) ->
     cfg.write_text('title = "ok"\n', encoding="utf-8")
     cat_bin = _make_fake_bin(tmp_path / "reader", "exec cat\n")
     env = _base_env(tmp_path)
-    with mock.patch.object(PREVIEW.time, "sleep", return_value=None):
-        orig_run = PREVIEW._run_capture
+    orig_run = PREVIEW._run_capture
 
-        def _run_with_pause(cmd, **kwargs):
-            res = orig_run(cmd, **kwargs)
-            if "new-session" in cmd or "send-keys" in cmd:
-                time.sleep(0.2)
-            return res
+    def _run_with_pause(cmd, **kwargs):
+        res = orig_run(cmd, **kwargs)
+        if "new-session" in cmd or "send-keys" in cmd:
+            time.sleep(0.2)
+        return res
 
-        with mock.patch.object(PREVIEW, "_run_capture", side_effect=_run_with_pause):
-            rc, stdout, stderr = _run_main(
-                [
-                    "--config",
-                    str(cfg),
-                    "--bin",
-                    str(cat_bin),
-                    "--keys=-tP",
-                    "--seconds",
-                    "0.2",
-                ],
-                env=env,
-            )
+    with mock.patch.object(PREVIEW, "_run_capture", side_effect=_run_with_pause):
+        rc, stdout, stderr = _run_main(
+            [
+                "--config",
+                str(cfg),
+                "--bin",
+                str(cat_bin),
+                "--keys=-tP",
+                "--seconds",
+                "0.2",
+            ],
+            env=env,
+        )
     assert rc == 0, stderr
     assert "-tP" in stdout
 
@@ -423,6 +422,10 @@ def test_toml_preparse_gate_and_py39_fallback() -> None:
         "a.b.c = 1\nmax_ok = 1e+308\nhex_ok = 0xdeadbeef\noct_ok = 0o755\nbin_ok = 0b1010\n",
         "ml = \"\"\"\nhello\nworld\n\"\"\"\nlit = '''a\\nb'''\nwhen = 2026-12-21T05:00:00Z\n",
         'foo.123.bar = "numeric key"\n',
+        "column1e999 = true\n",
+        "inline = { column1e999 = 1, 1e999 = 2 }\n",
+        "subnormal = 1e-309\nunderflow = 1e-324\n",
+        "a = 1e-999\n",
     ]
     for sample in valid_samples:
         assert isinstance(PREVIEW._strict_toml_loads(sample), dict)
@@ -431,8 +434,11 @@ def test_toml_preparse_gate_and_py39_fallback() -> None:
         "a = " + "9" * 65,
         "a = 0x" + "f" * 54,
         "a = 1e999",
+        "a = 1e+309",
+        "a = [1e999]",
         "a = 1.0e999",
         "a = 10e308",
+        "a = 1e-" + "0" * 200,
         "a = 1." + "0" * 200,
         "a = nan",
         "a = inf",
@@ -707,6 +713,14 @@ def test_isolated_fallback_quoted_secrets_and_skill_everywhere_resolution(
     sec_val = _join("demo", "secret", "0000")
     gh_tok = _join("ghp_", "0" * 24)
     sk_tok = _join("sk-", "a" * 24)
+    user_pw = _join("alice", ":", sec_val)
+    cli_short_u = _join("cur", "l ", "-", "u ", user_pw, " https://example.com")
+    cli_long_user = _join("--", "us", "er ", user_pw)
+    cli_eq_user = _join("--", "us", "er=", '"', user_pw, '"')
+    cli_tok = _join("tool ", "--", "tok", "en ", sec_val)
+    cli_tok_eq = _join("tool ", "--", "tok", "en=", "'", sec_val, "'")
+    cli_pw = _join("tool ", "--", "pass", "word ", sec_val)
+    cli_pw_esc = _join("tool ", "--", "pass", "word ", '\\"', sec_val, '\\"')
     cases = [
         (_join("Bea", "rer ", '"', sec_val, '"'), sec_val),
         (_join("Bea", "rer ", "'", sec_val, "'"), sec_val),
@@ -722,6 +736,13 @@ def test_isolated_fallback_quoted_secrets_and_skill_everywhere_resolution(
         (_join('{\\"', "tok", "en", '\\": \\"', sec_val), sec_val),
         (_join('{"', "api_key", '": "', sec_val, '"}'), sec_val),
         (_join("https://", "alice:", sec_val, "@example.com/path"), sec_val),
+        (cli_short_u, sec_val),
+        (cli_long_user, sec_val),
+        (cli_eq_user, sec_val),
+        (cli_tok, sec_val),
+        (cli_tok_eq, sec_val),
+        (cli_pw, sec_val),
+        (cli_pw_esc, sec_val),
         (_join("\x1b[31m", gh_tok, "\x1b[0m"), gh_tok),
         (sk_tok, sk_tok),
     ]
@@ -733,21 +754,33 @@ def test_isolated_fallback_quoted_secrets_and_skill_everywhere_resolution(
         assert "[REDACTED]" in cleaned
         assert iso.sanitize_diagnostic(cleaned) == cleaned
 
+    assert "alice:[REDACTED]" in iso.sanitize_diagnostic(cli_short_u)
+    assert "alice:[REDACTED]" in iso.sanitize_diagnostic(cli_long_user)
+    assert '"alice:[REDACTED]"' in iso.sanitize_diagnostic(cli_eq_user)
     assert (
         iso.sanitize_diagnostic("https://example.com/@alice/post")
         == "https://example.com/@alice/post"
     )
     assert iso.sanitize_diagnostic("exit code=0 status=ok") == "exit code=0 status=ok"
+    assert iso.sanitize_diagnostic("python -u script.py") == "python -u script.py"
+    assert iso.sanitize_diagnostic("adb --user 0") == "adb --user 0"
+    assert iso.sanitize_diagnostic("cmd -U alice:pw") == "cmd -U alice:pw"
+    empty_pw_cmd = _join("cur", "l ", "-", "u alice: https://example.com")
+    assert iso.sanitize_diagnostic(empty_pw_cmd) == empty_pw_cmd
     trunc = iso.sanitize_diagnostic("x" * 16 + " " + gh_tok, max_len=24)
     assert len(trunc) <= 24
     assert gh_tok not in trunc
     assert not trunc.endswith("[REDA...")
 
-    # Bounded URL scheme / Bearer regexes stay linear on adversarial inputs.
+    # Bounded URL scheme / Bearer / CLI flag regexes stay linear on adversarial inputs.
     for payload in (
         "a" * 50000 + "://x",
         "https://" * 4000 + "@",
         "Bearer " + "x" * 50000,
+        _join("-", "u ") * 20000,
+        _join("--", "us", "er ") * 20000,
+        _join("--", "tok", "en ") + "x" * 50000,
+        _join("--", "pass", "word=") + "x" * 50000,
     ):
         t0 = time.perf_counter()
         out = iso.sanitize_diagnostic(payload, max_len=128)

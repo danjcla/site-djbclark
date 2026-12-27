@@ -188,6 +188,12 @@ _FALLBACK_BEARER_RE = re.compile(rf"(?i)\b(Bearer[ \t]+)({_FALLBACK_BEARER_VAL})
 _FALLBACK_KV_RE = re.compile(
     rf"""(?i)((?:token|secret|password|api[-_]?key)(?:\\"|["'])?[ \t]*[:=][ \t]*)({_FALLBACK_QUOTED_OR_RAW})"""
 )
+_FALLBACK_CLI_USER_RE = re.compile(
+    rf"""(?i)(?<![A-Za-z0-9_-])((?:--user|(?-i:-u))(?:[ \t]*=[ \t]*|[ \t]+))({_FALLBACK_QUOTED_OR_RAW})"""
+)
+_FALLBACK_CLI_SECRET_RE = re.compile(
+    rf"""(?i)(?<![A-Za-z0-9_-])(--(?:token|password)(?:[ \t]*=[ \t]*|[ \t]+))({_FALLBACK_QUOTED_OR_RAW})"""
+)
 _FALLBACK_URI_USERINFO_RE = re.compile(
     r"(?i)(?<![a-z0-9+.-])([a-z][a-z0-9+.-]{0,15}://)[^/\s?#]+@"
 )
@@ -206,6 +212,21 @@ def _redact_fallback_val(match: re.Match[str]) -> str:
     if val.startswith("'"):
         return f"{prefix}'{_FALLBACK_REDACTED}'"
     return f"{prefix}{_FALLBACK_REDACTED}"
+
+
+def _redact_fallback_cli_user(match: re.Match[str]) -> str:
+    prefix, val = match.group(1), match.group(2)
+    colon = val.find(":")
+    if colon == -1 or not val[colon + 1 :].strip("\"'\\"):
+        return match.group(0)
+    head = val[: colon + 1]
+    if val.startswith('\\"'):
+        return f'{prefix}{head}{_FALLBACK_REDACTED}\\"'
+    if val.startswith('"'):
+        return f'{prefix}{head}{_FALLBACK_REDACTED}"'
+    if val.startswith("'"):
+        return f"{prefix}{head}{_FALLBACK_REDACTED}'"
+    return f"{prefix}{head}{_FALLBACK_REDACTED}"
 
 
 def _cut_atomic_fallback_redacted(text: str, cut: int) -> str:
@@ -242,12 +263,17 @@ def _fallback_sanitize_diagnostic(
         s = _FALLBACK_ANSI_RE.sub("", s)
     s = s.replace("\r\n", "\n").replace("\r", "\n")
     s = _FALLBACK_CTRL_RE.sub("", s)
+    lower = s.lower()
     if "://" in s and "@" in s:
         s = _FALLBACK_URI_USERINFO_RE.sub(rf"\1{_FALLBACK_REDACTED}@", s)
-    if "bearer" in s.lower():
+    if "bearer" in lower:
         s = _FALLBACK_BEARER_RE.sub(_redact_fallback_val, s)
     if "gh" in s or "sk-" in s:
         s = _FALLBACK_TOKEN_RE.sub(_FALLBACK_REDACTED, s)
+    if "--user" in lower or "-u" in s:
+        s = _FALLBACK_CLI_USER_RE.sub(_redact_fallback_cli_user, s)
+    if "--token" in lower or "--password" in lower:
+        s = _FALLBACK_CLI_SECRET_RE.sub(_redact_fallback_val, s)
     if ":" in s or "=" in s:
         s = _FALLBACK_KV_RE.sub(_redact_fallback_val, s)
     if single_line:
@@ -746,7 +772,7 @@ def _preparse_toml_gate(
             at_line_start = False
             i += 1
             continue
-        if "0" <= ch <= "9":
+        if not in_key and "0" <= ch <= "9":
             at_line_start = False
             num_start = i
             j = i
@@ -773,13 +799,15 @@ def _preparse_toml_gate(
                 j += 1
             if digits > MAX_INT_DIGITS:
                 raise ValueError("TOML integer exceeds maximum digit limit")
-            if not in_key and j < length and raw[j] == ".":
+            if j < length and raw[j] == ".":
                 j += 1
                 while j < length and (("0" <= raw[j] <= "9") or raw[j] == "_"):
                     j += 1
             if j < length and raw[j] in ("e", "E"):
                 ej = j + 1
+                exp_neg = False
                 if ej < length and raw[ej] in ("+", "-"):
+                    exp_neg = raw[ej] == "-"
                     ej += 1
                 exp_start = ej
                 exp_digits = 0
@@ -788,7 +816,11 @@ def _preparse_toml_gate(
                         exp_digits += 1
                     ej += 1
                 exp_str = raw[exp_start:ej].replace("_", "").lstrip("0") or "0"
-                if exp_digits > 0 and (len(exp_str) > 3 or int(exp_str) > 308):
+                if (
+                    exp_digits > 0
+                    and not exp_neg
+                    and (len(exp_str) > 3 or int(exp_str) > 308)
+                ):
                     raise ValueError("TOML float exponent exceeds finite limit")
                 j = ej
             if j - num_start > MAX_FLOAT_TOKEN_LEN:
