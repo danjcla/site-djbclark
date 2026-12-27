@@ -142,6 +142,35 @@ def _candidate_bin_dirs() -> list[str]:
     return dirs
 
 
+_FALLBACK_QUOTED_OR_RAW = (
+    r'\\"(?:\\[^"\r\n]|[^"\\\r\n])*(?:\\")?'
+    r'|"(?:\\[^\r\n]|[^"\\\r\n])*\\?"?'
+    r"|'(?:\\[^\r\n]|[^'\\\r\n])*\\?'?"
+    r"|[^\s,;\"'}]+"
+)
+_FALLBACK_BEARER_VAL = (
+    r'\\"(?:\\[^"\r\n]|[^"\\\r\n])*(?:\\")?'
+    r'|"(?:\\[^\r\n]|[^"\\\r\n])*\\?"?'
+    r"|'(?:\\[^\r\n]|[^'\\\r\n])*\\?'?"
+    r"|[^\s\"'}]+"
+)
+_FALLBACK_BEARER_RE = re.compile(rf"(?i)\b(Bearer[ \t]+)({_FALLBACK_BEARER_VAL})")
+_FALLBACK_KV_RE = re.compile(
+    rf"""(?i)((?:token|secret|password|api[-_]?key|ovh_(?:application(?:_key|_secret)?|consumer(?:_key)?|signature))(?:\\"|["'])?[ \t]*[:=][ \t]*)({_FALLBACK_QUOTED_OR_RAW})"""
+)
+
+
+def _redact_fallback_val(match: re.Match[str]) -> str:
+    prefix, val = match.group(1), match.group(2)
+    if val.startswith('\\"'):
+        return f'{prefix}\\"{_FALLBACK_REDACTED}\\"'
+    if val.startswith('"'):
+        return f'{prefix}"{_FALLBACK_REDACTED}"'
+    if val.startswith("'"):
+        return f"{prefix}'{_FALLBACK_REDACTED}'"
+    return f"{prefix}{_FALLBACK_REDACTED}"
+
+
 def _fallback_sanitize_diagnostic(
     value: object,
     *,
@@ -163,29 +192,30 @@ def _fallback_sanitize_diagnostic(
             s = str(value)
         except _UNPRINTABLE_ERRORS:
             s = "<unprintable>"
-    s = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", s)
+    if "\x1b" in s:
+        s = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", s)
     s = s.replace("\r\n", "\n").replace("\r", "\n")
     s = re.sub(
         r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069\ud800-\udfff]",
         "",
         s,
     )
-    s = re.sub(
-        r"(?i)([a-z][a-z0-9+.-]*://)[^/\s@]+@",
-        rf"\1{_FALLBACK_REDACTED}@",
-        s,
-    )
-    s = re.sub(r"(?i)(Bearer\s+)[^\s\"']+", rf"\1{_FALLBACK_REDACTED}", s)
-    s = re.sub(
-        r"(?<![A-Za-z0-9_])(?:gh[pousr]_[A-Za-z0-9]{16,}|sk-[A-Za-z0-9_-]{16,})",
-        _FALLBACK_REDACTED,
-        s,
-    )
-    s = re.sub(
-        r"(?i)((?:token|secret|password|api[-_]?key)\s*[:=]\s*)[^\s,;\"']+",
-        rf"\1{_FALLBACK_REDACTED}",
-        s,
-    )
+    if "://" in s and "@" in s:
+        s = re.sub(
+            r"(?i)(?<![a-z0-9+.-])([a-z][a-z0-9+.-]{0,15}://)[^/\s@]+@",
+            rf"\1{_FALLBACK_REDACTED}@",
+            s,
+        )
+    if "bearer" in s.lower():
+        s = _FALLBACK_BEARER_RE.sub(_redact_fallback_val, s)
+    if "gh" in s or "sk-" in s:
+        s = re.sub(
+            r"(?<![A-Za-z0-9_])(?:gh[pousr]_[A-Za-z0-9]{16,}|sk-[A-Za-z0-9_-]{16,})",
+            _FALLBACK_REDACTED,
+            s,
+        )
+    if ":" in s or "=" in s:
+        s = _FALLBACK_KV_RE.sub(_redact_fallback_val, s)
     if single_line:
         s = re.sub(r"\s+", " ", s).strip()
     if max_len is not None and len(s) > max_len:
@@ -567,17 +597,40 @@ def _kill_process_group(proc: Any) -> None:
     if type(pid) is not int or pid <= 1:
         return
     try:
-        os.killpg(pid, signal.SIGTERM)
-    except (ProcessLookupError, PermissionError, OSError):
+        self_pgid = os.getpgrp()
+    except OSError:
+        self_pgid = -1
+    if pid == self_pgid:
         return
-    deadline = time.monotonic() + _KILL_GRACE_SECONDS
-    while time.monotonic() < deadline:
-        if proc.poll() is not None:
-            return
-        time.sleep(0.02)
+
     try:
-        os.killpg(pid, signal.SIGKILL)
-    except (ProcessLookupError, PermissionError, OSError):
+        for sig in (signal.SIGTERM, signal.SIGKILL):
+            try:
+                os.killpg(pid, sig)
+            except ProcessLookupError:
+                raise
+            except PermissionError:
+                # Recheck as children exit, including after a denied signal.
+                pass
+            except OSError:
+                break
+            deadline = time.monotonic() + _KILL_GRACE_SECONDS
+            while True:
+                # Reap the leader so a zombie-only group disappears on Linux and Darwin.
+                proc.poll()
+                remaining = deadline - time.monotonic()
+                try:
+                    os.killpg(pid, 0)
+                except ProcessLookupError:
+                    raise
+                except PermissionError:
+                    pass
+                except OSError:
+                    break
+                if remaining <= 0.0:
+                    break
+                time.sleep(min(0.02, remaining))
+    except ProcessLookupError:
         pass
     try:
         proc.wait(timeout=_WAIT_AFTER_KILL_SECONDS)

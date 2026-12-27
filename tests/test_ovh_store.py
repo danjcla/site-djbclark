@@ -620,9 +620,106 @@ def test_kill_process_group_guards_invalid_pids() -> None:
             return 0
 
     with mock.patch.object(MOD.os, "killpg") as killpg_mock:
-        for bad_pid in (None, 0, 1, -1, -42, True, False, "123", _IntSub(99999)):
+        for bad_pid in (
+            None,
+            0,
+            1,
+            -1,
+            -42,
+            True,
+            False,
+            "123",
+            _IntSub(99999),
+            os.getpgrp(),
+        ):
             MOD._kill_process_group(_FakeProc(bad_pid))
         killpg_mock.assert_not_called()
+
+
+def test_kill_process_group_escalates_when_leader_exits_early() -> None:
+    class _EarlyLeaderProc:
+        def __init__(self, pid: int) -> None:
+            self.pid = pid
+            self.poll_calls = 0
+
+        def poll(self) -> int | None:
+            self.poll_calls += 1
+            return 0
+
+        def wait(self, timeout: float | None = None) -> int:
+            return 0
+
+    target_pid = os.getpgrp() + 100_000
+    seen_sigs: list[int] = []
+    killed = False
+
+    def _fake_killpg(pgid: int, sig: int) -> None:
+        nonlocal killed
+        assert pgid == target_pid
+        seen_sigs.append(sig)
+        if sig == signal.SIGKILL:
+            killed = True
+        elif sig == 0 and killed:
+            raise ProcessLookupError
+
+    proc = _EarlyLeaderProc(target_pid)
+    with (
+        mock.patch.object(MOD, "_KILL_GRACE_SECONDS", 0.05),
+        mock.patch.object(MOD.os, "killpg", side_effect=_fake_killpg),
+    ):
+        MOD._kill_process_group(proc)
+
+    assert proc.poll_calls >= 1
+    assert seen_sigs[0] == signal.SIGTERM
+    assert 0 in seen_sigs
+    assert signal.SIGKILL in seen_sigs
+    assert (
+        seen_sigs.index(signal.SIGTERM)
+        < seen_sigs.index(0)
+        < seen_sigs.index(signal.SIGKILL)
+    )
+
+
+def test_kill_process_group_kills_sigterm_ignoring_descendant() -> None:
+    # Leader keeps default SIGTERM (exits immediately), descendant ignores SIGTERM.
+    child_code = (
+        "import signal, time; "
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+        "time.sleep(30)"
+    )
+    leader_code = (
+        "import subprocess, sys, time; "
+        f"p = subprocess.Popen([sys.executable, '-c', {child_code!r}]); "
+        "print(p.pid, flush=True); "
+        "time.sleep(30)"
+    )
+    with subprocess.Popen(
+        [sys.executable, "-c", leader_code],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+        start_new_session=True,
+    ) as proc:
+        assert proc.stdout is not None
+        line = proc.stdout.readline().strip()
+        assert line.isdigit(), f"unexpected child pid line: {line!r}"
+        child_pid = int(line)
+        try:
+            MOD._kill_process_group(proc)
+            assert proc.poll() is not None
+            with pytest.raises(ProcessLookupError):
+                os.kill(child_pid, 0)
+            with pytest.raises(ProcessLookupError):
+                os.killpg(proc.pid, 0)
+        finally:
+            for sig_fn in (
+                lambda: os.killpg(proc.pid, signal.SIGKILL),
+                lambda: os.kill(child_pid, signal.SIGKILL),
+            ):
+                try:
+                    sig_fn()
+                except OSError:
+                    pass
 
 
 # --- Shared bin/diag_redact.py delegation, exact-secret scrubbing, and portability ---
@@ -785,10 +882,12 @@ def test_sys_path_idempotent_symlink_and_copied_skill_fallback(tmp_path: Path) -
     iso_script = iso_skill / "scripts" / "ovh-store.py"
     fail_bin = tmp_path / "fail_bin"
     tok = _join("cccc", "3333", "dddd", "4444")
+    quoted_kv = _join("eeee", "5555")
+    quoted_bearer = _join("ffff", "6666")
     _make_fake_secretspec(
         fail_bin,
         f"""
-        printf '\\033[31mrejected {ak} ht''tps://alice:{tok}@192.0.2.55\\033[0m\\n' >&2
+        printf '\\033[31mrejected {ak} ht''tps://alice:{tok}@192.0.2.55 api_key="{quoted_kv}" Bea''rer "{quoted_bearer}"\\033[0m\\n' >&2
         exit 9
         """,
     )
@@ -805,6 +904,8 @@ def test_sys_path_idempotent_symlink_and_copied_skill_fallback(tmp_path: Path) -
     assert "ModuleNotFoundError" not in iso_proc.stderr
     assert ak not in iso_proc.stderr
     assert tok not in iso_proc.stderr
+    assert quoted_kv not in iso_proc.stderr
+    assert quoted_bearer not in iso_proc.stderr
     assert "\x1b" not in iso_proc.stderr
     assert MOD.REDACTED in iso_proc.stderr
 
@@ -839,3 +940,77 @@ def test_sys_path_idempotent_symlink_and_copied_skill_fallback(tmp_path: Path) -
     )
     assert probe.returncode == 0, probe.stderr
     assert "SHARED_OK" in probe.stdout
+
+
+def test_fallback_sanitizer_quoted_json_unclosed_and_linear_time() -> None:
+    sec_a = _join("aaaa", "1111")
+    sec_b = _join("bbbb", "2222")
+    cases: list[tuple[str, str, tuple[str, ...]]] = [
+        (f'api_key="{sec_a}"', 'api_key="[REDACTED]"', (sec_a,)),
+        (f"password='{sec_a}'", "password='[REDACTED]'", (sec_a,)),
+        (
+            f'{{"api_key": "{sec_a}", "ok": 1}}',
+            '{"api_key": "[REDACTED]", "ok": 1}',
+            (sec_a,),
+        ),
+        (
+            f'{{\\"api_key\\": \\"{sec_a}\\", \\"ok\\": 1}}',
+            '{\\"api_key\\": \\"[REDACTED]\\", \\"ok\\": 1}',
+            (sec_a,),
+        ),
+        (
+            f'api_key="{sec_a}\nX-Ok: 1',
+            'api_key="[REDACTED]" X-Ok: 1',
+            (sec_a,),
+        ),
+        (
+            f"password='{sec_a}\nX-Ok: 1",
+            "password='[REDACTED]' X-Ok: 1",
+            (sec_a,),
+        ),
+        (
+            _join("Bea", 'rer "', sec_b, '"'),
+            _join("Bea", 'rer "[REDACTED]"'),
+            (sec_b,),
+        ),
+        (
+            _join("Bea", "rer '", sec_b, "'"),
+            _join("Bea", "rer '[REDACTED]'"),
+            (sec_b,),
+        ),
+        (
+            _join("Bea", 'rer "', sec_b, "\nX-Ok: 1"),
+            _join("Bea", 'rer "[REDACTED]" X-Ok: 1'),
+            (sec_b,),
+        ),
+        (
+            _join('{"Authorization": "', "Bea", 'rer \\"', sec_b, '\\""}'),
+            _join('{"Authorization": "', "Bea", 'rer \\"[REDACTED]\\""}'),
+            (sec_b,),
+        ),
+        (
+            _join("ovh_application_", 'secret="', sec_a, '"'),
+            'ovh_application_secret="[REDACTED]"',
+            (sec_a,),
+        ),
+    ]
+    for raw, expected, forbidden in cases:
+        once = MOD._fallback_sanitize_diagnostic(raw)
+        twice = MOD._fallback_sanitize_diagnostic(once)
+        assert once == expected, f"{raw!r} -> {once!r} != {expected!r}"
+        assert twice == once, f"not idempotent: {once!r} -> {twice!r}"
+        for item in forbidden:
+            assert item not in once
+
+    # Adversarial 50k inputs stay strictly linear-time (no ReDoS).
+    for payload in (
+        'api_key="' + ("\\" * 50_000),
+        _join("Bea", 'rer "') + ("a" * 50_000),
+        'api_key=\\"' + ("a" * 50_000),
+        ("a" * 50_000) + _join(" ht", "tps://alice:aaaa1111@192.0.2.55"),
+    ):
+        t0 = time.perf_counter()
+        out = MOD._fallback_sanitize_diagnostic(payload, max_len=None)
+        dt = time.perf_counter() - t0
+        assert dt < 0.2, f"fallback sanitizer took {dt:.3f}s on 50k input"
+        assert MOD.REDACTED in out
