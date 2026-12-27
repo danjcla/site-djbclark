@@ -349,6 +349,8 @@ def _fallback_sanitize_diagnostic(value: object, *, max_len: int | None = None) 
     text = _FALLBACK_MASKED_RE.sub(_REDACTED, text)
     if "hooks.slack.com" in text:
         text = _FALLBACK_SLACK_RE.sub(rf"\1{_REDACTED}", text)
+    if "xai-" in text:
+        text = _XAI_MASK_RE.sub(_REDACTED, text)
     if max_len is not None and len(text) > max_len:
         if max_len <= len(_FALLBACK_ELLIPSIS):
             return _fallback_cut_atomic(text, max_len)
@@ -383,13 +385,19 @@ def sanitize_diagnostic(value: Any, *, max_len: int | None = None) -> str:
     """Redact and bound diagnostic text via shared ``bin/diag_redact.py`` (standalone fallback)."""
     if value is None:
         return ""
+    if isinstance(max_len, bool) or (max_len is not None and type(max_len) is not int):
+        raise TypeError("max_len must be int or None")
+    if max_len is not None and max_len <= 0:
+        return ""
     shared = _shared_sanitize_diagnostic
     if shared is None:
-        out = _fallback_sanitize_diagnostic(value, max_len=max_len)
-    else:
-        out = shared(value, max_len=max_len, single_line=True)
+        return _fallback_sanitize_diagnostic(value, max_len=max_len)
+    pre_cap = None if max_len is None else max(max_len, _FALLBACK_RAW_CAP)
+    out = shared(value, max_len=pre_cap, single_line=True)
     if "xai-" in out:
         out = _XAI_MASK_RE.sub(_REDACTED, out)
+    if max_len is not None and len(out) > max_len:
+        out = shared(out, max_len=max_len, single_line=True)
     return out
 
 

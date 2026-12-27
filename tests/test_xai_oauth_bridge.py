@@ -827,17 +827,21 @@ def test_sanitize_diagnostic_delegates_to_shared_diag_redact() -> None:
     import diag_redact
 
     assert bridge._shared_sanitize_diagnostic is diag_redact.sanitize_diagnostic
+    pre_cap = bridge._FALLBACK_RAW_CAP
     with mock.patch.object(
         bridge, "_shared_sanitize_diagnostic", wraps=diag_redact.sanitize_diagnostic
     ) as spy:
         assert bridge.sanitize_diagnostic("hello", max_len=64) == "hello"
-        spy.assert_called_once_with("hello", max_len=64, single_line=True)
+        spy.assert_called_once_with("hello", max_len=pre_cap, single_line=True)
     with mock.patch.object(
         bridge, "_shared_sanitize_diagnostic", return_value="scrubbed"
     ) as spy:
         assert bridge.sanitize_diagnostic("x", max_len=8) == "scrubbed"
-        spy.assert_called_once_with("x", max_len=8, single_line=True)
+        spy.assert_called_once_with("x", max_len=pre_cap, single_line=True)
     assert bridge.sanitize_diagnostic(None) == ""
+    assert bridge.sanitize_diagnostic("abc", max_len=0) == ""
+    with pytest.raises(TypeError):
+        bridge.sanitize_diagnostic("x", max_len=True)
     # Shared engine handles general classes; bridge also masks bare xai- tokens while preserving service names.
     tok = _join("xai-", "dlg", "0123", "4567", "89ab", "cdef")
     out = bridge.sanitize_diagnostic(
@@ -848,6 +852,10 @@ def test_sanitize_diagnostic_delegates_to_shared_diag_redact() -> None:
         bridge.sanitize_diagnostic(f"bare {tok} here", max_len=128)
         == "bare [REDACTED] here"
     )
+    straddle = _join("a ", "xai-", "123456789012")
+    assert "xai-123" not in bridge.sanitize_diagnostic(straddle, max_len=15)
+    assert bridge.sanitize_diagnostic(straddle, max_len=15) == "a [REDACTED]"
+    assert bridge.sanitize_diagnostic(straddle, max_len=8) == "a ..."
     assert (
         bridge.sanitize_diagnostic("xai-oauth-bridge started", max_len=128)
         == "xai-oauth-bridge started"
@@ -870,6 +878,10 @@ def test_sanitize_diagnostic_standalone_fallback(
     assert san("contact ops@example.com") == "contact ops@example.com"
     assert san("https://example.com/@alice") == "https://example.com/@alice"
     assert san("xai-oauth-bridge ready") == "xai-oauth-bridge ready"
+    straddle = _join("a ", "xai-", "123456789012")
+    assert "xai-123" not in san(straddle, max_len=15)
+    assert san(straddle, max_len=15) == "a [REDACTED]"
+    assert san(straddle, max_len=8) == "a ..."
     assert san("ok\x9d0;title\x9cdone") == "okdone"
     assert san(b"ok\x1b[31mdone") == "okdone"
     assert san(memoryview(b"token=abc123")) == "token=[REDACTED]"
