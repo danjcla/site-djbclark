@@ -22,6 +22,9 @@ let
             if "Authorization" in self.headers:
                 self.send_error(500, "frontend passed the authorization header upstream")
                 return
+            if self.path == "/mcp" and not self.headers["Host"].startswith("127.0.0.1:"):
+                self.send_error(421, "Invalid Host header")
+                return
             self.send_response(200)
             self.end_headers()
             self.wfile.write(("synthetic upstream " + self.path).encode())
@@ -154,9 +157,14 @@ pkgs.testers.runNixOSTest {
     expects_refusal(verify, 2, "Nix GC root")
     machine.succeed(f"nix-store --add-root /nix/var/nix/gcroots/hermes-held-staging --realise {shlex.quote(held)}")
     machine.succeed(f"{verify} | jq -e '.ok'")
+    # Outside a rollback the host keeps upgrading: no hold, timer running.
     machine.succeed(f"rm {migration}/upgrade.hold")
-    expects_refusal(verify, 2, "upgrade.hold hold file is missing")
+    machine.succeed("systemctl start nixos-upgrade.timer")
+    machine.succeed(f"{verify} | jq -e '.ok'")
+    expects_refusal(f"{verify} --after-rollback", 2, "upgrade.hold hold file is missing")
     hold("upgrade.hold")
+    expects_refusal(f"{verify} --after-rollback", 2, "nixos-upgrade.timer is not inactive")
+    machine.succeed("systemctl stop nixos-upgrade.timer")
     expects_refusal(f"{check} --run-id different-run", 2, "different rollout run")
     machine.succeed("chmod 0644 /tmp/rolled-back.json")
     expects_refusal(verify, 2, "private regular file")
@@ -220,6 +228,10 @@ pkgs.testers.runNixOSTest {
         machine.succeed(f"journalctl -b -u {unit} | grep -F 'Broker returned an empty value'")
         machine.fail(f"curl -fsS {url}")
         machine.succeed(f"systemctl reset-failed {unit}; rm /run/hermes-ci-empty-broker; systemctl start {unit}")
+
+    # Funnel requests carry the public Host, with or without the mount prefix.
+    for path in ("/", "/mcp", "/hermes-mcp", "/hermes-mcp/mcp"):
+        machine.wait_until_succeeds(f"curl -fsS -H 'Authorization: Bearer ci-hermes-mcp-token' -H 'Host: vps-hub.example.ts.net:8443' http://127.0.0.1:18791{path} | grep -Fx 'synthetic upstream /mcp'")
 
     # Exercise rollback A/B against a persistent synthetic Funnel route.
     machine.succeed("install -d -o djbclark /run/hermes-ci-tailscale")

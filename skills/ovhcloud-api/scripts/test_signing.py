@@ -65,7 +65,7 @@ def main() -> int:
     tmp = "/tmp/ovh-api-test-copy.py"
     open(tmp, "w").write(src)
 
-    proc = subprocess.run([sys.executable, tmp, "GET", "/me"], env=env, capture_output=True, text=True)
+    proc = subprocess.run([sys.executable, tmp, "GET", "/me"], env=env, capture_output=True, text=True, check=False, timeout=30)
     srv.shutdown()
 
     print("stdout:", proc.stdout.strip())

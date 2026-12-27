@@ -78,6 +78,10 @@ These jobs are deliberately absent from the freeze list:
   when resolving senders. Suspending it blocks Notifications settings.
 - **`intelligenceflowd`.** Same class of bug: a stopped XPC service hangs
   its clients. It is flag-only.
+- **`visualintelligenced`.** Same class of bug. When the mouse rests on a
+  picture in an app that draws with WebKit, Live Text starts Apple's image
+  analyzer on the app's main thread, and that waits for this service. It is
+  killed instead (2026-12-20).
 - **`UsageTrackingAgent`.** `kill -STOP` returns "operation not permitted"
   (seen 2026-11-15, pid had been running five days). The disable flag is set.
   The process keeps running.
@@ -318,7 +322,7 @@ stops with it. `SIGSTOP` does not free RAM the process already holds.
 | `com.apple.duetexpertd` | freeze gui | Sibling of suggestd. Same growth pattern. | CoreDuet personalization stops. |
 | `com.apple.mediaanalysisd` | freeze gui | Visual analysis is a large resident job. | Visual Look Up, Live Text, and Photos object search stop. |
 | `com.apple.campo` | freeze gui | KeepAlive, and it wakes `generativeexperiencesd`. | The Siri AI app stays down. |
-| `com.apple.visualintelligenced` | freeze gui | Stops Visual Intelligence from staying resident. | Visual Intelligence stops. |
+| `com.apple.visualintelligenced` | term gui | Stops Visual Intelligence from staying resident. Killed, not frozen: a stopped one hangs apps that show pictures with WebKit. | Visual Intelligence stops. An app that asks for it can start it again until the next pass. |
 | `com.apple.siriknowledged` | freeze gui | Stops the Siri knowledge store growing. | Siri answers that need that store stop. |
 | `com.apple.intelligenceplatformd` | freeze gui | Stops the on-device knowledge platform growing. | On-device knowledge features that use it stop updating. |
 | `com.apple.homeenergyd` | freeze gui | Stops grid-forecast sync. | Home energy suggestions stop. Home control itself is a different daemon. |

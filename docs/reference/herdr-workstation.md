@@ -79,11 +79,10 @@ the command for long-lived sessions, or
 
 | Keys after `ctrl+a` | Command                                                     |
 | ------------------- | ----------------------------------------------------------- |
-| `alt+g`             | `grok` (grok vendor excluded since 2026-10-06; see home-agents.md) |
+| `alt+g`             | `grok`                                                      |
 | `alt+a`             | `agy` (gemini / antigravity alias)                          |
 | `alt+c`             | `claude`                                                    |
 | `alt+x`             | `codex`                                                     |
-| `alt+u`             | `cursor-agent`                                              |
 | `alt+o`             | `opencode`                                                  |
 | `alt+e`             | `hermes`                                                    |
 | `alt+y`             | `copilot`                                                   |

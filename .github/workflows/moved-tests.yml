@@ -14,6 +14,7 @@ on:
       - "tests/test_bg_deadline.py"
       - "tests/test_bigteam_prune.py"
       - "tests/test_change_hermes_*.py"
+      - "tests/test_diag_redact.py"
       - "tests/test_fleet_watch*.py"
       - "tests/test_gradle_cache_repin.py"
       - "tests/test_hermes_m6_schedules.py"
@@ -24,6 +25,7 @@ on:
       - "tests/test_s1_*.py"
       - "tests/test_tmpdir_media_clean.py"
       - "roles/site_agents/**"
+      - "bin/diag_redact.py"
       - "bin/gradle-cache-repin"
       - ".github/keys/fosterstack-release-key-root.pub"
       - "roles/paseo_desktop/**"
@@ -52,17 +54,22 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - name: Run the moved tests
         run: |
           python3 -m pip install --quiet pytest pyyaml bcrypt
           PYTHONPATH=. python3 -m pytest -q tests/test_barnowl_skill.py tests/test_bigteam_prune.py \
-            tests/test_bg_deadline.py \
+            tests/test_bg_deadline.py tests/test_diag_redact.py \
             tests/test_change_hermes_auto.py tests/test_change_hermes_lock.py tests/test_gradle_cache_repin.py \
             tests/test_hibernate_disk_check.py tests/test_local_lsp_entries.py tests/test_paseo_desktop_auth.py \
             tests/test_tmpdir_media_clean.py \
             tests/test_fleet_watch*.py
-      - uses: astral-sh/setup-uv@v7
+      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
+      - name: Verify shared diagnostic redactor (Python 3.14)
+        run: >-
+          PYTHONPATH=. uv run --python 3.14 --with pytest pytest -W error -q tests/test_diag_redact.py
       - name: Verify the Hermes rollout and S1 evidence
         run: >
           PYTHONPATH=. uv run --python 3.14 --with pytest --with pyyaml --with bcrypt pytest -q
@@ -73,7 +80,7 @@ jobs:
           PYTHONPATH=. uv run --python 3.14 --with pytest --with pyyaml --with jinja2
           pytest -q tests/test_hermes_m6_schedules.py
       - name: Check out the ADE fleet test dependency
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: frdminc/djbclark-ade
           ref: 520f79d6e00aacaec752373e9daae142c9cd0aec

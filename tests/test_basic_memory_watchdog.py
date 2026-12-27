@@ -122,5 +122,48 @@ class StartupGraceTests(unittest.TestCase):
         self.assertEqual(state["last_restart_at"], 401)
 
 
+class RestartTimeoutTests(unittest.TestCase):
+    def test_restart_service_catches_timeout_and_logs(self) -> None:
+        with (
+            mock.patch.object(
+                watchdog.subprocess,
+                "run",
+                side_effect=watchdog.subprocess.TimeoutExpired(["launchctl"], 30),
+            ),
+            mock.patch.object(watchdog, "log") as log,
+        ):
+            ok = watchdog.restart_service()
+
+        self.assertFalse(ok)
+        log.assert_called_once()
+        self.assertIn("restart_service failed", log.call_args[0][0])
+
+    def test_main_saves_state_when_restart_service_times_out(self) -> None:
+        state = {
+            "status": "healthy",
+            "consecutive_failures": 0,
+            "attempts_since_healthy": 0,
+        }
+        with (
+            mock.patch.object(watchdog, "load_state", return_value=state),
+            mock.patch.object(watchdog, "health_check", return_value="down"),
+            mock.patch.object(watchdog.time, "time", return_value=1000),
+            mock.patch.object(
+                watchdog.subprocess,
+                "run",
+                side_effect=watchdog.subprocess.TimeoutExpired(["launchctl"], 30),
+            ),
+            mock.patch.object(watchdog, "save_state") as save_state,
+            mock.patch.object(watchdog, "notify"),
+            mock.patch.object(watchdog, "log"),
+        ):
+            watchdog.main()
+
+        save_state.assert_called_once_with(state)
+        self.assertEqual(state["status"], "down")
+        self.assertEqual(state["attempts_since_healthy"], 1)
+        self.assertEqual(state["last_restart_at"], 1000)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -237,8 +237,10 @@ def lint_telegram_inbox_env(findings: list[str]) -> None:
             [str(script), "export", "--check"],
             capture_output=True,
             text=True,
+            check=False,
+            timeout=30,
         )
-    except OSError as exc:
+    except (OSError, subprocess.TimeoutExpired) as exc:
         findings.append(f"bin/inbox-target export --check: cannot run: {exc}")
         return
     if result.returncode != 0:
@@ -274,9 +276,12 @@ def lint_telegram_inbox_literals(findings: list[str], strict: bool = False) -> N
         cmd += ["-e", pattern]
     cmd += ["bin", "roles", ".github", "--glob", "!bin/registry_lint.py"]
     try:
-        result = subprocess.run(cmd, cwd=REPO, capture_output=True, text=True)
-    except OSError as exc:
-        print(f"registry-lint: inbox literal-ID guard skipped (rg failed to run: {exc})")
+        result = subprocess.run(cmd, cwd=REPO, capture_output=True, text=True, check=False, timeout=30)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        if strict or TELEGRAM_INBOX_LITERAL_GUARD_HARD_FAIL:
+            findings.append(f"inbox literal-ID guard failed (rg failed to run: {exc})")
+        else:
+            print(f"registry-lint: inbox literal-ID guard skipped (rg failed to run: {exc})")
         return
     hits = [line for line in result.stdout.splitlines() if line]
     for line in hits:
@@ -327,6 +332,7 @@ def live_listen_ports() -> dict[int, list[tuple[str, str]]]:
         capture_output=True,
         text=True,
         check=True,
+        timeout=30,
     )
     ports: dict[int, list[tuple[str, str]]] = defaultdict(list)
     pid = command = None
@@ -350,9 +356,10 @@ def pid_cmdline(pid: str) -> str:
             capture_output=True,
             text=True,
             check=True,
+            timeout=15,
         )
         return proc.stdout.strip()
-    except (subprocess.CalledProcessError, OSError):
+    except (subprocess.SubprocessError, OSError):
         return ""
 
 
@@ -385,7 +392,7 @@ def reconcile(host: str = "mac") -> int:
 
     try:
         live = live_listen_ports()
-    except (subprocess.CalledProcessError, OSError) as exc:
+    except (subprocess.SubprocessError, OSError) as exc:
         print(f"registry-reconcile: could not run lsof: {exc}")
         return 0
 
@@ -396,11 +403,11 @@ def reconcile(host: str = "mac") -> int:
     try:
         head = subprocess.run(
             ["git", "-C", str(REPO), "rev-parse", "--short", "HEAD"],
-            capture_output=True, text=True, check=True,
+            capture_output=True, text=True, check=True, timeout=15,
         ).stdout.strip()
         origin_master = subprocess.run(
             ["git", "-C", str(REPO), "rev-parse", "--short", "origin/master"],
-            capture_output=True, text=True, check=True,
+            capture_output=True, text=True, check=True, timeout=15,
         ).stdout.strip()
         if head and origin_master and head != origin_master:
             print(
@@ -408,7 +415,7 @@ def reconcile(host: str = "mac") -> int:
                 f"origin/master ({origin_master}) -- undeclared-live findings below "
                 f"may reflect release/branch lag rather than real drift"
             )
-    except (subprocess.CalledProcessError, OSError):
+    except (subprocess.SubprocessError, OSError):
         pass  # advisory only; not knowing origin/master is not itself a finding
 
     undeclared: list[str] = []
