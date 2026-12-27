@@ -225,4 +225,4 @@ artifacts from that run, prints the download path, and returns 0.
 preserve the successful verdict. Both outcomes skip the `ci/run/*` push.
 An API error, unavailable lookup, unsuccessful run, or missing match leaves
 the usual offload path in place. The check is best effort
-and simultaneous lookups can still race. Forgejo keeps its existing behavior.
+and simultaneous lookups can still race. Forgejo CI offload (former route 3) is retired; private repositories and unreadable visibility remain fail-closed and never fall back to automatic GitHub-hosted offload or local execution.
