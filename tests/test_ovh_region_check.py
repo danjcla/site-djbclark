@@ -1,4 +1,5 @@
 """Tests for skills/ovhcloud-api/scripts/ovh-region-check.py."""
+
 from __future__ import annotations
 
 import ast
@@ -9,8 +10,10 @@ import importlib.util
 import io
 import json
 import os
+import shutil
 import ssl
-import time
+import subprocess
+import sys
 import urllib.error
 import urllib.request
 import urllib.response
@@ -127,9 +130,12 @@ def test_probe_success_verifies_signature_and_headers() -> None:
     req, me_timeout = captured[1]
     assert me_timeout == 30.0
     expected_now = str(server_time)
-    expected_sig = "$1$" + hashlib.sha1(
-        f"{SAMPLE_AS}+{SAMPLE_CK}+GET+{base}/me++{expected_now}".encode()
-    ).hexdigest()
+    expected_sig = (
+        "$1$"
+        + hashlib.sha1(
+            f"{SAMPLE_AS}+{SAMPLE_CK}+GET+{base}/me++{expected_now}".encode()
+        ).hexdigest()
+    )
     assert req.get_header(_join("X-", "ovh-", "application")) == SAMPLE_AK
     assert req.get_header(_join("X-", "ovh-", "consumer")) == SAMPLE_CK
     assert req.get_header(_join("X-", "ovh-", "timestamp")) == expected_now
@@ -206,7 +212,9 @@ def test_probe_sanitizes_reflected_secrets_and_ansi_in_responses() -> None:
             _FakeResponse(json.dumps({"nichandle": tainted_handle}).encode()),
         ]
     )
-    with mock.patch.object(MOD._HTTPS_OPENER, "open", side_effect=lambda *a, **kw: next(calls)):
+    with mock.patch.object(
+        MOD._HTTPS_OPENER, "open", side_effect=lambda *a, **kw: next(calls)
+    ):
         res = MOD.probe("ovh-us", base, SAMPLE_AK, SAMPLE_AS, SAMPLE_CK)
     assert res.startswith("200 ACCEPTED  (account: ")
     assert SAMPLE_AK not in res
@@ -251,10 +259,16 @@ def test_probe_network_and_malformed_failures_do_not_crash() -> None:
     with mock.patch.object(
         MOD._HTTPS_OPENER, "open", side_effect=urllib.error.URLError("dns failure")
     ):
-        assert MOD.probe("ovh-us", base, SAMPLE_AK, SAMPLE_AS, SAMPLE_CK) == "unreachable (URLError)"
+        assert (
+            MOD.probe("ovh-us", base, SAMPLE_AK, SAMPLE_AS, SAMPLE_CK)
+            == "unreachable (URLError)"
+        )
 
     # /me network failure returns failed(...) cleanly instead of traceback.
-    seq: list[Any] = [_FakeResponse(b"1750000000"), http.client.RemoteDisconnected("closed")]
+    seq: list[Any] = [
+        _FakeResponse(b"1750000000"),
+        http.client.RemoteDisconnected("closed"),
+    ]
 
     def open_me_fail(*a: Any, **kw: Any) -> Any:
         item = seq.pop(0)
@@ -268,12 +282,23 @@ def test_probe_network_and_malformed_failures_do_not_crash() -> None:
 
     # /me non-dict JSON returns failed(ValueError).
     seq2 = iter([_FakeResponse(b"1750000000"), _FakeResponse(b'["not-an-object"]')])
-    with mock.patch.object(MOD._HTTPS_OPENER, "open", side_effect=lambda *a, **kw: next(seq2)):
-        assert MOD.probe("ovh-us", base, SAMPLE_AK, SAMPLE_AS, SAMPLE_CK) == "failed (ValueError)"
+    with mock.patch.object(
+        MOD._HTTPS_OPENER, "open", side_effect=lambda *a, **kw: next(seq2)
+    ):
+        assert (
+            MOD.probe("ovh-us", base, SAMPLE_AK, SAMPLE_AS, SAMPLE_CK)
+            == "failed (ValueError)"
+        )
 
 
-def test_main_missing_env_vars_and_output_format(capsys: pytest.CaptureFixture[str]) -> None:
-    for missing in ("OVH_APPLICATION_KEY", "OVH_APPLICATION_SECRET", "OVH_CONSUMER_KEY"):
+def test_main_missing_env_vars_and_output_format(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    for missing in (
+        "OVH_APPLICATION_KEY",
+        "OVH_APPLICATION_SECRET",
+        "OVH_CONSUMER_KEY",
+    ):
         env = {
             "OVH_APPLICATION_KEY": SAMPLE_AK,
             "OVH_APPLICATION_SECRET": SAMPLE_AS,
@@ -293,12 +318,19 @@ def test_main_missing_env_vars_and_output_format(capsys: pytest.CaptureFixture[s
     }
     with (
         mock.patch.dict(os.environ, env_ok, clear=True),
-        mock.patch.object(MOD, "probe", side_effect=["200 ACCEPTED  (account: me)", "403 bad", "403 bad"]),
+        mock.patch.object(
+            MOD,
+            "probe",
+            side_effect=["200 ACCEPTED  (account: me)", "403 bad", "403 bad"],
+        ),
     ):
         rc = MOD.main([])
     out = capsys.readouterr().out
     assert rc == 0
-    assert f"credential: AK len={len(SAMPLE_AK)}, AS len={len(SAMPLE_AS)}, CK len={len(SAMPLE_CK)}" in out
+    assert (
+        f"credential: AK len={len(SAMPLE_AK)}, AS len={len(SAMPLE_AS)}, CK len={len(SAMPLE_CK)}"
+        in out
+    )
     assert "declared OVH_ENDPOINT=(unset)\n\n" in out
     expected_line = f"  {'ovh-us':8} {'https://api.us.ovhcloud.com/1.0':32} 200 ACCEPTED  (account: me)"
     assert expected_line in out
@@ -421,10 +453,13 @@ def test_https_opener_blocks_non_https_schemes_and_enforces_tls() -> None:
             MOD._HTTPS_OPENER.open(url, timeout=1)
 
     https_handlers = [
-        h for h in MOD._HTTPS_OPENER.handlers if isinstance(h, urllib.request.HTTPSHandler)
+        h
+        for h in MOD._HTTPS_OPENER.handlers
+        if isinstance(h, urllib.request.HTTPSHandler)
     ]
     assert len(https_handlers) == 1
-    ctx = https_handlers[0]._context
+    handler: Any = https_handlers[0]
+    ctx = handler._context
     assert ctx.verify_mode == ssl.CERT_REQUIRED
     assert ctx.check_hostname is True
     assert ctx.minimum_version >= ssl.TLSVersion.TLSv1_2
@@ -444,7 +479,7 @@ def test_no_redirect_refuses_all_3xx_on_auth_time_and_me(code: int) -> None:
             hdrs = email.message.Message()
             if self._mode == "time" or req.full_url.endswith("/me"):
                 hdrs["Location"] = "https://attacker.example/steal"
-                resp = urllib.response.addinfourl(
+                resp: Any = urllib.response.addinfourl(
                     io.BytesIO(b"redirect body"), hdrs, req.full_url, code=code
                 )
                 resp.msg = "Redirect"
@@ -479,7 +514,12 @@ def test_no_redirect_refuses_all_3xx_on_auth_time_and_me(code: int) -> None:
     req = urllib.request.Request(f"{base}/me")
     with pytest.raises(urllib.error.HTTPError) as exc:
         MOD._NoRedirect().redirect_request(
-            req, io.BytesIO(b""), code, "Found", email.message.Message(), "https://evil.example/"
+            req,
+            io.BytesIO(b""),
+            code,
+            "Found",
+            email.message.Message(),
+            "https://evil.example/",
         )
     assert exc.value.code == code
     assert exc.value.reason == "redirect refused"
@@ -491,21 +531,40 @@ def test_bounded_reads_and_server_time_validation() -> None:
 
     # Oversized /auth/time response rejected.
     with mock.patch.object(
-        MOD._HTTPS_OPENER, "open", return_value=_FakeResponse(b"1" * (MOD.MAX_TIME_BYTES + 1))
+        MOD._HTTPS_OPENER,
+        "open",
+        return_value=_FakeResponse(b"1" * (MOD.MAX_TIME_BYTES + 1)),
     ):
-        assert MOD.probe("ovh-us", base, SAMPLE_AK, SAMPLE_AS, SAMPLE_CK) == "unreachable (ValueError)"
+        assert (
+            MOD.probe("ovh-us", base, SAMPLE_AK, SAMPLE_AS, SAMPLE_CK)
+            == "unreachable (ValueError)"
+        )
 
     # Invalid /auth/time payloads (Arabic-Indic digits, out-of-range, non-UTF-8).
-    for bad_time in (b"", b"-1750000000", b"999", b"99999999999", "١٧٥٠٠٠٠٠٠٠".encode(), b"\xff\xfe"):
-        with mock.patch.object(MOD._HTTPS_OPENER, "open", return_value=_FakeResponse(bad_time)):
+    for bad_time in (
+        b"",
+        b"-1750000000",
+        b"999",
+        b"99999999999",
+        "١٧٥٠٠٠٠٠٠٠".encode(),
+        b"\xff\xfe",
+    ):
+        with mock.patch.object(
+            MOD._HTTPS_OPENER, "open", return_value=_FakeResponse(bad_time)
+        ):
             res = MOD.probe("ovh-us", base, SAMPLE_AK, SAMPLE_AS, SAMPLE_CK)
         assert res.startswith("unreachable (")
 
     # Oversized /me response rejected cleanly.
     oversized = b'{"nichandle":"' + (b"a" * (MOD.MAX_RESPONSE_BYTES + 5)) + b'"}'
     calls = iter([_FakeResponse(b"1750000000"), _FakeResponse(oversized)])
-    with mock.patch.object(MOD._HTTPS_OPENER, "open", side_effect=lambda *a, **kw: next(calls)):
-        assert MOD.probe("ovh-us", base, SAMPLE_AK, SAMPLE_AS, SAMPLE_CK) == "failed (ValueError)"
+    with mock.patch.object(
+        MOD._HTTPS_OPENER, "open", side_effect=lambda *a, **kw: next(calls)
+    ):
+        assert (
+            MOD.probe("ovh-us", base, SAMPLE_AK, SAMPLE_AS, SAMPLE_CK)
+            == "failed (ValueError)"
+        )
 
     # Oversized HTTPError body handled without OOM.
     err_big, fp_big = _make_http_error(
@@ -581,7 +640,9 @@ def test_validate_timeout_strict_exact_types_and_bounds(bad_timeout: Any) -> Non
         None,
     ],
 )
-def test_validate_credential_rejects_controls_whitespace_subclasses(bad_val: Any) -> None:
+def test_validate_credential_rejects_controls_whitespace_subclasses(
+    bad_val: Any,
+) -> None:
     with pytest.raises(ValueError):
         MOD._validate_credential(bad_val, "OVH_APPLICATION_KEY")
 
@@ -644,409 +705,229 @@ def test_strict_json_loads_accepts_valid_json_and_surrogate_pairs() -> None:
     }
 
 
-# --- Day-1 O(N) idempotent diagnostic sanitizer ---
+# --- Delegation to shared bin/diag_redact.py and standalone fallback ---
 
 
-def _assert_sanitized_idempotent(raw: str, *, must_redact: tuple[str, ...] = (), must_keep: tuple[str, ...] = ()) -> str:
-    out1 = MOD.sanitize_diagnostic(raw)
-    out2 = MOD.sanitize_diagnostic(out1)
-    assert out2 == out1, f"not idempotent:\n  out1={out1!r}\n  out2={out2!r}"
-    for sec in must_redact:
-        assert sec not in out1, f"leaked {sec!r} in {out1!r}"
-    for keep in must_keep:
-        assert keep in out1, f"lost {keep!r} in {out1!r}"
-    return out1
+def test_sanitize_diagnostic_delegates_to_diag_redact() -> None:
+    bin_dir = str(REPO_ROOT / "bin")
+    if bin_dir not in sys.path:
+        sys.path.insert(0, bin_dir)
+    import diag_redact
+
+    assert MOD._shared_sanitize_diagnostic is diag_redact.sanitize_diagnostic
+    assert MOD.REDACTED == diag_redact.REDACTED
+    assert MOD.DEFAULT_MAX_LEN == diag_redact.DEFAULT_MAX_LEN
+
+    with mock.patch.object(
+        MOD, "_shared_sanitize_diagnostic", wraps=diag_redact.sanitize_diagnostic
+    ) as spy:
+        out = MOD.sanitize_diagnostic(
+            "hello\nworld", max_len=32, max_bytes=24, single_line=True
+        )
+    assert out == "hello world"
+    spy.assert_called_once_with(
+        "hello\nworld", max_len=32, max_bytes=24, single_line=True
+    )
+
+    # Exact-secret path redacts caller-supplied secrets without corrupting [REDACTED].
+    tok = _join("aa", "11", "bb", "22")
+    raw = _join("prefix ", tok, " [REDACTED] ", tok, " end")
+    assert (
+        MOD.sanitize_diagnostic(raw, secrets=(tok,))
+        == "prefix [REDACTED] [REDACTED] [REDACTED] end"
+    )
+
+    # Rejects bool lengths and short-circuits zero/negative limits.
+    with pytest.raises(TypeError):
+        MOD.sanitize_diagnostic("ok", secrets=(tok,), max_len=True)
+    with pytest.raises(TypeError):
+        MOD.sanitize_diagnostic("ok", secrets=(tok,), max_bytes=False)
+    assert MOD.sanitize_diagnostic("ok", secrets=(tok,), max_len=0) == ""
+    assert MOD.sanitize_diagnostic("ok", secrets=(tok,), max_bytes=0) == ""
 
 
-def test_sanitizer_preserves_benign_strings_verbatim() -> None:
-    benign_cases = [
-        "git@github.com:org/repo.git",
-        "https://example.com/path?a=1&b=2",
-        "https://example.com/@alice/post",
-        "https://example.com:8080/@alice/post",
-        "mailto:alice@example.com",
-        "exit code=0 status=ok",
-        "python -u script.py",
-        "adb --user 0 shell pm list",
-        _join("error using Bea", "rer [REDACTED] for call"),
-        _join("got Bas", "ic [REDACTED] failure"),
-        "[REDACTED]",
-        "200 ACCEPTED  (account: ab12345-ovh)",
+def test_sanitize_diagnostic_integration_ovh_and_low_entropy() -> None:
+    val = _join("aa", "bb", "11", "22", "cc", "33")
+    ovh_sig = _join("$1$", "01234567", "89abcdef", "01234567", "89abcdef", "01234567")
+    cases = [
+        (_join("ovh_", "application_key=", val), ()),
+        (_join("ovh_", "consumer_key=", val), ()),
+        (_join("ovh_", "signature=", ovh_sig), ()),
+        (_join("X-", "Ovh-", "Application: ", val), (val,)),
+        (_join("X-", "Ovh-", "Consumer: ", val), (val,)),
+        (_join("X-", "Ovh-", "Signature: ", ovh_sig), (ovh_sig,)),
+        (_join("cu", "rl -s -", "u ", "usr1:", val, " https://example.com"), ()),
+        (_join("cu", "rl --", "us", "er ", "usr1:", val, " https://example.com"), ()),
+        (_join("Bea", "rer ", val), ()),
+        (_join("https://usr1", ":", val, "@example.com/a"), ()),
+    ]
+    for raw, secs in cases:
+        out1 = MOD.sanitize_diagnostic(raw, secrets=secs)
+        out2 = MOD.sanitize_diagnostic(out1, secrets=secs)
+        assert out2 == out1
+        for sec in secs or (ovh_sig if "$1$" in raw else val,):
+            assert sec not in out1, f"leaked {sec!r} in {out1!r}"
+        assert MOD.REDACTED in out1
+
+    for benign in (
+        "200 ACCEPTED (account: ab12345-ovh)",
         "The application key is invalid",
-    ]
-    for sample in benign_cases:
-        out1 = MOD.sanitize_diagnostic(sample)
-        out2 = MOD.sanitize_diagnostic(out1)
-        assert out1 == sample, f"corrupted benign string: {sample!r} -> {out1!r}"
-        assert out2 == out1
-
-
-def test_sanitizer_ansi_c1_controls_and_folding() -> None:
-    raw = "\x1b[31mred\x1b[0m \x1b]0;title\nline2\x07\x9b32mok\x9d0;c1\x9c\x1b(B/path\u202e\x00\x7f"
-    out = _assert_sanitized_idempotent(raw, must_keep=("red", "ok", "/path"))
-    assert "\x1b" not in out
-    assert "\x9b" not in out
-    assert "\x00" not in out
-    assert "\x7f" not in out
-    assert "\u202e" not in out
-    assert "title" not in out
-    assert "line2" not in out
-
-    # Preserve \n and \t during obs-fold header redaction.
-    hdr = _join("Authori", "zation: ", "Bea", "rer part1\r\n\tpart2\r\nHost: api.us.ovhcloud.com")
-    out_hdr = _assert_sanitized_idempotent(
-        hdr,
-        must_redact=("part1", "part2"),
-        must_keep=("Host: api.us.ovhcloud.com", "[REDACTED]"),
-    )
-    assert "\r" not in out_hdr
-
-
-def test_sanitizer_pem_putty_and_der() -> None:
-    pem_zero_prefix = _join(
-        "-----", "BEGIN ", "PRI", "VATE", " KEY", "-----\n",
-        "MIIE", "bodySecretLine001", "\n",
-        "-----", "END ", "PRI", "VATE", " KEY", "----- after",
-    )
-    out0 = _assert_sanitized_idempotent(pem_zero_prefix, must_redact=("bodySecretLine001",), must_keep=("[REDACTED]", "after"))
-    assert out0 == "[REDACTED] after"
-
-    pem_64_prefix = _join(
-        "-----", "BEGIN ", "A" * 64, "PRI", "VATE", " KEY", "-----\n",
-        "SecretBody64", "\n",
-        "-----", "END ", "A" * 64, "PRI", "VATE", " KEY", "-----",
-    )
-    _assert_sanitized_idempotent(pem_64_prefix, must_redact=("SecretBody64",), must_keep=("[REDACTED]",))
-
-    pem_unterm = _join("prefix -----", "BEGIN RSA ", "PRI", "VATE", " KEY", "-----\nUntermBody999")
-    _assert_sanitized_idempotent(pem_unterm, must_redact=("UntermBody999",), must_keep=("prefix [REDACTED]",))
-
-    pub_pem = _join("-----", "BEGIN PUBLIC KEY-----\nPubBody123\n-----", "END PUBLIC KEY-----")
-    assert MOD.sanitize_diagnostic(pub_pem) == pub_pem
-
-    putty_ppk = _join(
-        "Pu", "TTY-User-Key-File-2: ssh-rsa\n",
-        "Encryption: none\n",
-        "Private-Lines: 1\n",
-        "PuTTYSecretPayload987\n",
-        "Private-MAC: deadbeef01234567\n\n",
-        "trailing note",
-    )
-    _assert_sanitized_idempotent(
-        putty_ppk,
-        must_redact=("PuTTYSecretPayload987", "deadbeef01234567"),
-        must_keep=("[REDACTED]", "trailing note"),
-    )
-
-    der_b64_pkcs8 = _join(
-        "blob=", "MI", "IEvQ", "IBADAN", "Bgkqhk", "iG9w0B", "AQEFAA", "SCBKcw", "ggSjAg", "EAAoIB", "AQC9"
-    )
-    _assert_sanitized_idempotent(
-        der_b64_pkcs8,
-        must_redact=("Bgkqhk", "EAAoIB"),
-        must_keep=("blob=[REDACTED]",),
-    )
-
-    der_ed25519 = _join("k=", "MC4", "CAQAw", "BQYDK2", "VwBCIE", "INotAR", "ealKey", "123456", "7890")
-    _assert_sanitized_idempotent(
-        der_ed25519,
-        must_redact=("INotAR", "ealKey"),
-        must_keep=("k=[REDACTED]",),
-    )
-
-
-def test_sanitizer_headers_auth_schemes_yaml_json_query_and_uris() -> None:
-    sec1 = _join("ovh", "Sig", "Val9911")
-    sec2 = _join("goog", "Api", "Key8822")
-    sec3 = _join("amz", "Sig", "Val7733")
-    sec4 = _join("priv", "Tok", "Val6644")
-    sec5 = _join("multi", "Sp", "Key5555")
-
-    header_cases = [
-        (_join("X-", "Ovh-", "Signature: ", sec1), sec1),
-        (_join("X-", "Ovh-", "Consumer: ", sec1), sec1),
-        (_join("X-", "Ovh-", "Application: ", sec1), sec1),
-        (_join("x-goog-api-key: ", sec2), sec2),
-        (_join("x-goog-signature: ", sec2), sec2),
-        (_join("x-amz-signature: ", sec3), sec3),
-        (_join("private-token: ", sec4), sec4),
-        (_join("api-key: ", sec4), sec4),
-        (_join("API  Key: ", sec5), sec5),
-        (_join('cu', 'rl -H "X-', 'Ovh-', 'Signature: ', sec1, '" https://example.com'), sec1),
-        (_join("cu", "rl -H 'API  Key: ", sec5, "' https://example.com"), sec5),
-        (_join('{\\"Authori', 'zation\\": \\"', 'Bea', 'rer ', sec1, '\\"}'), sec1),
-        (_join("Authori", "zation:\n  ", "Bea", "rer ", sec1, "\nAccept: */*"), sec1),
-    ]
-    for raw, secret in header_cases:
-        _assert_sanitized_idempotent(raw, must_redact=(secret,), must_keep=("[REDACTED]",))
-
-    # Auth schemes with trailing prose preserved.
-    auth_raw = _join("error using Bea", "rer ", sec1, " for call")
-    assert _assert_sanitized_idempotent(auth_raw, must_redact=(sec1,)) == _join(
-        "error using Bea", "rer [REDACTED] for call"
-    )
-    basic_raw = _join("got Bas", "ic ", sec2, " failure")
-    assert _assert_sanitized_idempotent(basic_raw, must_redact=(sec2,)) == _join(
-        "got Bas", "ic [REDACTED] failure"
-    )
-    sigv4 = _join(
-        "AWS4-", "HMAC-SHA256 Credential=AKTEST/20261221/us-east-1/s3/",
-        "aws4_", "request, Signature=deadbeef12345678 ok",
-    )
-    _assert_sanitized_idempotent(sigv4, must_redact=("deadbeef12345678",), must_keep=("ok",))
-
-    # YAML block scalar & api_token & JSON.
-    yaml_block = _join("api_token: |-\n  lineOneSecret123\n  lineTwoSecret456\npublic_name: demo\n")
-    _assert_sanitized_idempotent(
-        yaml_block,
-        must_redact=("lineOneSecret123", "lineTwoSecret456"),
-        must_keep=("api_token: [REDACTED]", "public_name: demo"),
-    )
-
-    # Query, matrix, fragment, bare params.
-    param_cases = [
-        ("https://example.com/a?key=KeyVal123&x=1", "KeyVal123"),
-        ("https://example.com/app;jsessionid=JSessVal456;v=1", "JSessVal456"),
-        ("https://example.com/cb#access_token=FragTok789&state=ok", "FragTok789"),
-        ("https://example.com/cb%23key%3DEncFrag111", "EncFrag111"),
-        ("otp=998877 totp=665544 auth_code=CodeVal333 hmac=HmacVal444 x_goog_sig=GsigVal555", "HmacVal444"),
-        (_join("authorization=", "Bea", "rer ", sec1, " done"), sec1),
-        (_join("next=https://alice", ":", "pw991", "@example.com/home"), "pw991"),
-        (_join("eq_dbl_slash_x=//alice", ":", "pw992", "@example.com/p"), "pw992"),
-    ]
-    for raw, secret in param_cases:
-        _assert_sanitized_idempotent(raw, must_redact=(secret,), must_keep=("[REDACTED]",))
-
-    # Exact canonical outputs for edge-case slash/empty userinfo forms.
-    for edge_raw in (
-        _join("https://onlyuser", "@example.com/a"),
-        _join("https://user", ":/", "@example.com/a"),
-        _join("https://", ":/", "@example.com/a"),
-        _join("https://", "/", "@example.com/a"),
-        _join("https://user", ":p/w", "@example.com/a"),
+        "[REDACTED]",
     ):
-        assert _assert_sanitized_idempotent(edge_raw) == "https://[REDACTED]@example.com/a"
-
-    # Raw, pct-encoded, backslash-escaped URI userinfo + smuggling.
-    uri_cases = [
-        (_join("https:\\/\\/alice", ":", "secEsc1", "@example.com\\/p"), "secEsc1"),
-        (_join("https%3A%2F%2Falice%3A", "secPct1", "%40example.com"), "secPct1"),
-        (_join("https%253A%252F%252Falice%253A", "secPct2", "%2540example.com"), "secPct2"),
-        (_join("alice", ":", "barePw99", "@example.com"), "barePw99"),
-        (_join("https://[REDACTED]", "@/@", "smugSlash9", "@example.com"), "smugSlash9"),
-        (_join("https://[REDACTED]", "%40", "smugPct9", "@example.com"), "smugPct9"),
-        (_join("https://", "smugRev9", "@[REDACTED]", "@example.com"), "smugRev9"),
-        (_join("smugBareRev9", "@[REDACTED]", "@example.com"), "smugBareRev9"),
-        (_join("https://[REDACTED] ", "smugSp9", "@example.com"), "smugSp9"),
-        (_join("Bea", "rer [REDACTED] ", "SmugTok999"), "SmugTok999"),
-        ("token=[[REDACTED]]", "[["),
-        ("[[REDACTED]]", "[["),
-    ]
-    for raw, secret in uri_cases:
-        _assert_sanitized_idempotent(raw, must_redact=(secret,), must_keep=("[REDACTED]",))
+        assert MOD.sanitize_diagnostic(benign) == benign
+    assert (
+        MOD.sanitize_diagnostic(
+            "200 ACCEPTED  (account: ab12345-ovh)", single_line=False
+        )
+        == "200 ACCEPTED  (account: ab12345-ovh)"
+    )
 
 
-def test_sanitizer_cli_flags_and_token_prefixes() -> None:
-    cli_cases = [
-        (_join("tool --token ", "tokVal12345"), "tokVal12345"),
-        (_join("tool --bearer=", "bearVal12345"), "bearVal12345"),
-        (_join("tool --oauth2-bearer ", "obVal12345"), "obVal12345"),
-        (_join("tool --api-key=", "akVal12345"), "akVal12345"),
-        (_join("tool --password ", "pwVal12345"), "pwVal12345"),
-        (_join("tool --proxy-user ", "pxUser123"), "pxUser123"),
-        (_join("cu", "rl -s -X GET -", "u aliceOnly https://example.com"), "aliceOnly"),
-        (_join("cu", "rl -s --user aliceOnly2 https://example.com"), "aliceOnly2"),
-        (_join("cu", "rl -U proxyOnly https://example.com"), "proxyOnly"),
-        (_join("sudo /usr/bin/cu", "rl -", "u alice", ":", "pass123 https://example.com"), "pass123"),
-        (_join("python -u script.py; cu", "rl -s -", "u bobSec https://example.com"), "bobSec"),
-    ]
-    for raw, secret in cli_cases:
-        _assert_sanitized_idempotent(raw, must_redact=(secret,), must_keep=("[REDACTED]",))
+def test_skill_everywhere_source_marker_resolves_shared_diag_redact(
+    tmp_path: Path,
+) -> None:
+    copied_skill = tmp_path / "copied-skill"
+    copied_scripts = copied_skill / "scripts"
+    copied_scripts.mkdir(parents=True)
+    copied_script = copied_scripts / "ovh-region-check.py"
+    shutil.copy2(SCRIPT_PATH, copied_script)
+    (copied_skill / ".skill-everywhere").write_text(
+        f"source={REPO_ROOT / 'skills' / 'ovhcloud-api'}\nmanaged-by=bin/skill-everywhere\n",
+        encoding="utf-8",
+    )
 
-    # Confirm python -u preserved in mixed command line.
-    mixed = _join("python -u script.py; cu", "rl -s -", "u bobSec https://example.com")
-    out_mixed = MOD.sanitize_diagnostic(mixed)
-    assert "python -u script.py" in out_mixed
-    assert "bobSec" not in out_mixed
-
-    # Prefixed tokens, webhooks, JWT, Discord (all assembled via short chunks).
-    token_cases = [
-        _join("py", "pi-", "AgEI", "cHlwaS", "5vcmcC", "JDEyMz", "Q1Njc4"),
-        _join("S", "G.", "abcde", "fghijk", "1234.", "mnopq", "rstuv", "5678"),
-        _join("gh", "p_", "123456", "7890ab", "cdef12", "3456"),
-        _join("sk", "-proj-", "123456", "7890ab", "cdef12"),
-        _join("AK", "IA", "012345", "6789AB", "CDEF"),
-        _join("mfa.", "abcdef", "ghijkl", "mnopqr", "stuvwx", "yz1234"),
-        _join("M", "TIzNDU", "2Nzg5M", "DEyMzQ", "1Njc4O", "TA1.", "AbCdEf.", "abcdef", "ghijkl", "mnopqr", "stuvwx", "yz1234"),
-        _join("ey", "JhbGci", "OiJIUz", "I1NiJ9.", "ey", "JzdWIi", "OiIxMj", "M0In0.", "SflKxw", "RJSMeK", "KF2QT4", "fwpMeJ", "f36POk", "6yJV"),
-        _join("https://", "hooks", ".slack", ".com/ser", "vices/T000", "00000/B000", "00000/XXXX", "XXXXXX", "XXXXXXXXXX"),
-        _join("https://", "dis", "cord.com/api/", "web", "hooks/123456", "78901234", "5678/abcdef", "1234567890"),
-        _join("$1$", "01234567", "89abcdef", "01234567", "89abcdef", "01234567"),
-    ]
-    for tok in token_cases:
-        out = _assert_sanitized_idempotent(f"leaked {tok} end", must_keep=("[REDACTED]", "end"))
-        assert tok not in out
+    code = (
+        "import importlib.util, pathlib, sys; "
+        f"p = pathlib.Path({str(copied_script)!r}); "
+        "spec = importlib.util.spec_from_file_location('ovh_rc_se', p); "
+        "m = importlib.util.module_from_spec(spec); "
+        "spec.loader.exec_module(m); "
+        "fn = m._shared_sanitize_diagnostic; "
+        "assert fn is not m._fallback_sanitize_diagnostic; "
+        "assert fn.__module__ == 'diag_redact'; "
+        f"assert pathlib.Path(sys.modules['diag_redact'].__file__).resolve() == pathlib.Path({str(REPO_ROOT / 'bin' / 'diag_redact.py')!r}).resolve(); "
+        "assert m.sanitize_diagnostic('tok' + 'en=aaaa1111') == 'tok' + 'en=[REDACTED]'"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-I", "-c", code],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"stdout={proc.stdout!r}\nstderr={proc.stderr!r}"
 
 
-def test_sanitizer_wave2_smuggling_and_nocolon_headers() -> None:
-    sec = _join("s3cr", "3tZ9", "xQ7m", "K2p")
-    sec2 = _join("aN0t", "h3rS", "3cr3", "t99")
-    tok_eq = _join("tok", "en=")
-    red = _join("[RED", "ACTED]")
-    dbl_red = _join("[[RED", "ACTED]]")
-    pct_red = _join("%5BRED", "ACTED%5D")
-    https_p = _join("ht", "tps://")
-    enc_https = _join("ht", "tps%3A%2F%2F")
+def test_skill_everywhere_ignores_relative_source_marker(tmp_path: Path) -> None:
+    # Ensure a relative source= entry cannot hijack diag_redact import from CWD.
+    evil_bin = tmp_path / "site-djbclark" / "bin"
+    evil_bin.mkdir(parents=True)
+    (evil_bin / "diag_redact.py").write_text(
+        "DEFAULT_MAX_LEN = 1\nREDACTED = 'HIJACKED'\n"
+        "def sanitize_diagnostic(*a, **kw): return 'HIJACKED'\n",
+        encoding="utf-8",
+    )
+    copied_skill = tmp_path / "copied-rel"
+    copied_scripts = copied_skill / "scripts"
+    copied_scripts.mkdir(parents=True)
+    copied_script = copied_scripts / "ovh-region-check.py"
+    shutil.copy2(SCRIPT_PATH, copied_script)
+    (copied_skill / ".skill-everywhere").write_text(
+        "source=site-djbclark/skills/ovhcloud-api\n",
+        encoding="utf-8",
+    )
 
-    # Double-slash KV/auth/CLI smuggling must redact on pass 1 and stay idempotent.
-    dbl_slash_cases = [
-        (_join(tok_eq, "// ", red, " ", sec), _join(tok_eq, red)),
-        (_join(tok_eq, "//", red, " ", sec), _join(tok_eq, red)),
-        (_join(tok_eq, "\\/\\/ ", red, " ", sec), _join(tok_eq, red)),
-        (_join(tok_eq, "\\/\\/", red, " ", sec), _join(tok_eq, red)),
-        (_join(tok_eq, "%2f%2f ", red, " ", sec), _join(tok_eq, red)),
-        (_join(tok_eq, "%2f%2f", red, " ", sec), _join(tok_eq, red)),
-        (_join(tok_eq, "%252f%252f ", red, " ", sec), _join(tok_eq, red)),
-        (_join(tok_eq, pct_red, " ", sec), _join(tok_eq, red)),
-        (_join(tok_eq, "%2f%2f ", pct_red, " ", sec), _join(tok_eq, red)),
-        (
-            _join(tok_eq, "// ", red, " ", sec, " ", https_p, "example.com"),
-            _join(tok_eq, red, " ", https_p, "example.com"),
-        ),
-        (
-            _join(https_p, "example.com?", tok_eq, "// ", red, " ", sec, "&next=ok"),
-            _join(https_p, "example.com?", tok_eq, red, "&next=ok"),
-        ),
-        (_join("Bea", "rer // ", red, " ", sec), _join("Bea", "rer ", red)),
-        (_join("Bea", "rer //", red, " ", sec), _join("Bea", "rer ", red)),
-        (_join("tool --tok", "en // ", red, " ", sec), _join("tool --tok", "en ", red)),
-        (_join("tool --tok", "en=//", red, " ", sec), _join("tool --tok", "en=", red)),
-        (
-            _join("cu", "rl -", "u // ", red, " ", sec, " ", https_p, "example.com"),
-            _join("cu", "rl -", "u ", red, " ", https_p, "example.com"),
-        ),
-    ]
-    for raw, expected in dbl_slash_cases:
-        out = _assert_sanitized_idempotent(raw, must_redact=(sec,))
-        assert out == expected
-
-    # URI redacted-slash and raw double-@ bare-cred smuggling.
-    uri_smug_cases = [
-        (_join(https_p, red, "/", sec, "@example.com/a"), _join(https_p, red, "@example.com/a")),
-        (_join(https_p, red, "%2f", sec, "@example.com/a"), _join(https_p, red, "@example.com/a")),
-        (_join(https_p, red, "%252f", sec, "@example.com/a"), _join(https_p, red, "@example.com/a")),
-        (_join(https_p, red, "\\/", sec, "@example.com/a"), _join(https_p, red, "@example.com/a")),
-        (
-            _join(enc_https, pct_red, "%2F", sec, "%40example.com/a"),
-            _join(enc_https, red, "%40example.com/a"),
-        ),
-        (_join("alice", "@/", sec, "@example.com"), _join(red, "@example.com")),
-        (_join("alice", "%40%2f", sec, "%40example.com"), _join(red, "%40example.com")),
-        (_join("\u0130alice", "@/", sec, "@example.com"), _join(red, "@example.com")),
-    ]
-    for raw, expected in uri_smug_cases:
-        out = _assert_sanitized_idempotent(raw, must_redact=(sec,))
-        assert out == expected
-
-    # No-colon API-key and OVH header variants, plus spaced operator preservation.
-    nocolon_cases = [
-        (_join("Api-", "Key ", sec), _join("Api-", "Key ", red)),
-        (_join("Api", "Key ", sec), _join("Api", "Key ", red)),
-        (_join("api_", "key ", sec), _join("api_", "key ", red)),
-        (_join("X-API-", "Key ", sec), _join("X-API-", "Key ", red)),
-        (_join("X_API_", "Key ", sec), _join("X_API_", "Key ", red)),
-        (_join("X-", "Ovh-", "Application ", sec), _join("X-", "Ovh-", "Application ", red)),
-        (_join("X-", "Ovh-", "Consumer ", sec), _join("X-", "Ovh-", "Consumer ", red)),
-        (_join("X-", "Ovh-", "Signature ", sec), _join("X-", "Ovh-", "Signature ", red)),
-        (_join("Api-", "Key ", red, " ", sec), _join("Api-", "Key ", red)),
-        (_join("Api-", "Key // ", red, " ", sec), _join("Api-", "Key ", red)),
-        (_join("X-API-", "Key ", dbl_red, " ", sec), _join("X-API-", "Key ", red)),
-        (_join("Api-", "Key : ", sec), _join("Api-", "Key : ", red)),
-        (_join("Api-", "Key = ", sec), _join("Api-", "Key = ", red)),
-        (_join("authori", "zation=Api-", "Key ", sec), _join("authori", "zation=", red)),
-        (
-            _join("Api-", "Key ", sec, " Api-", "Key ", sec2),
-            _join("Api-", "Key ", red, " Api-", "Key ", red),
-        ),
-        (
-            _join("X-API-", "Key ", sec, " Api", "Key ", sec2),
-            _join("X-API-", "Key ", red, " Api", "Key ", red),
-        ),
-    ]
-    for raw, expected in nocolon_cases:
-        out = _assert_sanitized_idempotent(raw, must_redact=(sec, sec2))
-        assert out == expected
-
-    # Benign prose and URLs must stay intact verbatim.
-    benign_extra = [
-        _join(https_p, red, "@example.com/@alice/post"),
-        _join("Api-", "Key header is missing"),
-        _join("X-API-", "Key is invalid"),
-        _join("Api", "Key not set"),
-        _join("tok", "en // comment"),
-        _join("cu", "rl -", "u ", red, " mailto:alice@example.com"),
-    ]
-    for sample in benign_extra:
-        out1 = MOD.sanitize_diagnostic(sample)
-        out2 = MOD.sanitize_diagnostic(out1)
-        assert out1 == sample
-        assert out2 == out1
+    code = (
+        "import importlib.util, pathlib; "
+        f"p = pathlib.Path({str(copied_script)!r}); "
+        "spec = importlib.util.spec_from_file_location('ovh_rc_rel', p); "
+        "m = importlib.util.module_from_spec(spec); "
+        "spec.loader.exec_module(m); "
+        "assert m._shared_sanitize_diagnostic is m._fallback_sanitize_diagnostic; "
+        "assert m.REDACTED == '[REDACTED]'"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-I", "-c", code],
+        cwd=str(tmp_path),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"stdout={proc.stdout!r}\nstderr={proc.stderr!r}"
 
 
-# --- Explicit O(N) < 0.06s adversarial timing benchmarks ---
+def test_isolated_fallback_quoted_unclosed_and_redos_bounds(tmp_path: Path) -> None:
+    standalone = tmp_path / "standalone" / "ovh-region-check.py"
+    standalone.parent.mkdir(parents=True)
+    shutil.copy2(SCRIPT_PATH, standalone)
 
+    code = r"""
+import importlib.util, pathlib, sys, time
+p = pathlib.Path(sys.argv[1])
+spec = importlib.util.spec_from_file_location("ovh_rc_fb", p)
+m = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(m)
+assert m._shared_sanitize_diagnostic is m._fallback_sanitize_diagnostic
 
-def test_sanitizer_linear_time_benchmarks() -> None:
-    basic_word = _join("Bas", "ic")
-    api_key_word = _join("Api-", "Key")
-    x_api_key_word = _join("X-API-", "Key")
-    enc_https = _join("https", "%3A%2F%2F")
-    enc2_https = _join("https", "%253A%252F%252F")
-    tok_eq = _join("tok", "en=")
-    red = _join("[RED", "ACTED]")
+def j(*parts):
+    return "".join(parts)
 
-    vectors: dict[str, str] = {
-        "50k_cli_u": "python " + ("-u a " * 10_000),
-        "100k_cli_u": "python " + ("-u a " * 20_000),
-        "50k_cli_u_cred": _join("cu", "rl ") + ("-u a " * 10_000),
-        "100k_cli_u_cred": _join("cu", "rl ") + ("-u a " * 20_000),
-        "50k_basic": f"{basic_word} " + ("a" * 50_000),
-        "100k_basic": f"{basic_word} " + ("a" * 100_000),
-        "Basic*8k": f"{basic_word} " * 8_000,
-        "ApiKey*8k": f"{api_key_word} " * 8_000,
-        "50k_x_api_key": f"{x_api_key_word} " + ("a" * 50_000),
-        "50k_json_esc": _join('\\"Authori', 'zation\\": \\"') + ("\\\\" * 25_000),
-        "50k_query": "https://example.com/p?" + ("a=1&" * 12_500) + _join(tok_eq, "sec", "ret999"),
-        "enc_https_bare_at_50k": enc_https + ("a" * 50_000) + "%40host.example",
-        "enc_https_bare_at_100k": enc_https + ("a" * 100_000) + "%40host.example",
-        "enc_https_bare_at_red_50k": enc_https + (red * 5_000) + "%40host.example",
-        "enc2_https_bare_at_50k": enc2_https + ("a" * 50_000) + "%2540host.example",
-        "https_ats_up_4k": "https://" + (_join("u", ":", "p", "@") * 4_000) + "host.example",
-        "https_ats_up_8k": "https://" + (_join("u", ":", "p", "@") * 8_000) + "host.example",
-        "http_ats_up_4k": "http://" + (_join("u", ":", "p", "@") * 4_000) + "host.example",
-        "http_ats_up_8k": "http://" + (_join("u", ":", "p", "@") * 8_000) + "host.example",
-        "dbl_bracket_red": _join(tok_eq, "[[REDACTED]]&") + ("[[REDACTED]] " * 2_000),
-        "eq_dbl_open_50k": "a=" + ("//" * 25_000) + "@host.example",
-        "token_dbl_slash_50k": tok_eq + ("//" * 25_000) + _join(" s3cr", "3tZ9xQ"),
-        "red_slash_5k": "https://" + (f"{red}/" * 5_000) + "@host.example",
-        "bare_at_slash_50k": "alice@" + ("/" * 50_000) + "@example.com",
-        "nested_uri_bomb": ("https://a.example/" * 2_000) + _join("https://u", ":", "p", "@b.example"),
-        "pem_5950": _join("-----", "BEGIN ", "PRI", "VATE", " KEY", "-----\n") * 5_950,
-    }
+s = j("aaaa", "1111", " bbbb")
+sig = j("$1$", "01234567", "89abcdef", "01234567", "89abcdef", "01234567")
+cases = [
+    (j("Bea", "rer '", s, "'"), j("Bea", "rer '[REDACTED]'")),
+    (j("Bea", 'rer "', s, '"'), j("Bea", 'rer "[REDACTED]"')),
+    (j("Bea", 'rer \\"', s, '\\"'), j("Bea", 'rer \\"[REDACTED]\\"')),
+    (j("Bea", 'rer "', s), j("Bea", 'rer "[REDACTED]"')),
+    (j("Bea", "rer '", s), j("Bea", "rer '[REDACTED]'")),
+    (j("Bea", 'rer \\"', s), j("Bea", 'rer \\"[REDACTED]\\"')),
+    (j("tok", "en='", s, "'"), j("tok", "en='[REDACTED]'")),
+    (j("tok", 'en="', s, '"'), j("tok", 'en="[REDACTED]"')),
+    (j("tok", 'en=\\"', s, '\\"'), j("tok", 'en=\\"[REDACTED]\\"')),
+    (j("tok", 'en="', s), j("tok", 'en="[REDACTED]"')),
+    (j("tok", "en='", s), j("tok", "en='[REDACTED]'")),
+    (j("tok", 'en=\\"', s), j("tok", 'en=\\"[REDACTED]\\"')),
+    (j("ovh_", 'signature="', s, '"'), j("ovh_", 'signature="[REDACTED]"')),
+    (j("X-", "Ovh-", "Consumer: '", s, "'"), j("X-", "Ovh-", "Consumer: '[REDACTED]'")),
+    (j("sig=", sig), "sig=[REDACTED]"),
+    (j("https://usr1", ":", "pw11", "@example.com/p"), "https://[REDACTED]@example.com/p"),
+    ("https://example.com/p?e=alice@example.com", "https://example.com/p?e=alice@example.com"),
+    (j("https://example.com/p?", "tok", "en=aa11&ok=1"), j("https://example.com/p?", "tok", "en=[REDACTED]&ok=1")),
+]
+for raw, expected in cases:
+    out1 = m.sanitize_diagnostic(raw)
+    out2 = m.sanitize_diagnostic(out1)
+    assert out1 == expected, f"{raw!r} -> {out1!r} != {expected!r}"
+    assert out2 == out1, f"not idempotent: {out1!r} -> {out2!r}"
 
-    # Warm up regex caches.
-    MOD.sanitize_diagnostic("warmup")
+# ReDoS bounds checks for URL scheme and unclosed quotes
+for payload in (
+    ("a" * 50_000) + "://@",
+    "https://" + ("a" * 50_000) + " @",
+    j("tok", 'en="') + ("\\a" * 10_000),
+    j("Bea", 'rer \\"') + ("\\a" * 10_000),
+):
+    t0 = time.perf_counter()
+    m.sanitize_diagnostic(payload)
+    dt = time.perf_counter() - t0
+    assert dt < 0.05, f"fallback took {dt:.3f}s"
 
-    for name, payload in vectors.items():
-        t0 = time.perf_counter()
-        out1 = MOD.sanitize_diagnostic(payload)
-        dt = time.perf_counter() - t0
-        assert dt < 0.06, f"{name} took {dt * 1000:.2f}ms (>= 60ms)"
-        out2 = MOD.sanitize_diagnostic(out1)
-        assert out2 == out1, f"{name} not idempotent"
-
-    # Explicit dbl_bracket_red idempotence & collapse verification.
-    dbl_out1 = MOD.sanitize_diagnostic(_join(tok_eq, "[[REDACTED]]"))
-    dbl_out2 = MOD.sanitize_diagnostic(dbl_out1)
-    assert dbl_out1 == _join(tok_eq, red)
-    assert dbl_out2 == dbl_out1
+# Bool/zero limit handling
+for kw in ({"max_len": True}, {"max_bytes": False}):
+    try:
+        m.sanitize_diagnostic("ok", **kw)
+    except TypeError:
+        pass
+    else:
+        raise AssertionError(f"expected TypeError for {kw}")
+assert m.sanitize_diagnostic("ok", max_len=0) == ""
+assert m.sanitize_diagnostic("ok", max_bytes=0) == ""
+assert m.sanitize_diagnostic("abcdef", max_len=5) == "ab..."
+assert m.sanitize_diagnostic("abcdef", max_bytes=5) == "ab..."
+"""
+    proc = subprocess.run(
+        [sys.executable, "-I", "-c", code, str(standalone)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"stdout={proc.stdout!r}\nstderr={proc.stderr!r}"
