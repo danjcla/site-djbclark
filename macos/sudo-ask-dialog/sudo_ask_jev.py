@@ -37,9 +37,11 @@ import stat
 import subprocess
 import sys
 import time
+import unicodedata
 import urllib.error
-import urllib.parse
 import urllib.request
+from collections.abc import Mapping
+from pathlib import Path
 from typing import Any
 
 ENDPOINT = "https://api.typesafe.ai/v1/systemone"
@@ -55,14 +57,18 @@ MAX_JSON_DIGITS = 4300
 MAX_TIMEOUT_SECONDS = 60.0
 MAX_TIMEOUT_MS = 60_000.0
 MAX_API_KEY_LEN = 4096
-MAX_PCT_UNQUOTE_ROUNDS = 4
 
 _DIR_OPEN_FLAGS = (
     os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
 )
 _READ_FILE_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
 _APPEND_FILE_FLAGS = (
-    os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+    os.O_WRONLY
+    | os.O_CREAT
+    | os.O_APPEND
+    | os.O_NOFOLLOW
+    | os.O_NONBLOCK
+    | os.O_CLOEXEC
 )
 _EXCL_FILE_FLAGS = (
     os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
@@ -143,275 +149,86 @@ _SELF_SKIP_TOKENS = (
     "/usr/local/libexec/sudo-secretspec",
 )
 
-# Linear-time regexes applied after ANSI, PEM, header, and URL/param scrubbers.
-_JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b")
-_TOKEN_PREFIX_RE = re.compile(
-    r"(?<![A-Za-z0-9_])(?:"
-    r"sk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{15,}[A-Za-z0-9_]|"
-    r"gh[pousr]_[A-Za-z0-9]{20,}|"
-    r"github_pat_[A-Za-z0-9_]{20,}|"
-    r"xox[baprs]-[A-Za-z0-9-]{15,}[A-Za-z0-9]|"
-    r"AIza[0-9A-Za-z_-]{19,}[0-9A-Za-z_]|"
-    r"(?:AK" + r"IA|ASIA)[0-9A-Z]{16}|"
-    r"ops_[A-Za-z0-9_-]{19,}[A-Za-z0-9_]|"
-    r"tskey-[A-Za-z0-9_-]{15,}[A-Za-z0-9_]"
-    r")(?![A-Za-z0-9_-])"
-)
-_BEARER_RE = re.compile(r"(?i)\b(Bearer[ \t]+)[A-Za-z0-9._~+/=-]{12,}")
-_ASSIGNMENT_RE = re.compile(
-    r"(?i)\b([A-Z0-9_]+)([ \t]*=[ \t]*)"
-    r"('[^'\n]*(?:'|(?=\n|$))|\"(?:[^\"\\\n]|\\.)*(?:\"|(?=\n|$))|\S+)"
-)
-_CLI_SECRET_FLAG_RE = re.compile(
-    r"(?i)(--(?:password|passwd|secret|token|api-key|apikey)(?:[ \t]*=[ \t]*|[ \t]+))"
-    r"('[^'\n]*(?:'|(?=\n|$))|\"(?:[^\"\\\n]|\\.)*(?:\"|(?=\n|$))|\S+)"
-)
-
-_ASSIGNMENT_SECRET_TERMS = (
-    "PASSWORD",
-    "PASSWD",
-    "SECRET",
-    "API_KEY",
-    "APIKEY",
-    "ACCESS_KEY",
-    "AUTH_TOKEN",
-    "TOKEN",
-)
-_REDACTED_TAG = "[REDACTED]"
-_REDACTED_BOUNDARY_CHARS = ("&", ";", "#", "?", ",", ")")
-
 _HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
 _ASCII_DIGITS = frozenset("0123456789")
-_SCHEME_CHARS = frozenset(
-    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+.-"
-)
-_SCHEME_START_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ")
-_ESCAPED_DESIGNATOR_INTRODUCERS = frozenset("()*+-.%#")
 _WS_CHARS = frozenset(" \t\r\n")
-_URL_STOP_CHARS = frozenset(" \t\r\n\"'<>")
-_PEM_BEGIN = "-----BEG" + "IN "
-_PEM_END = "-----EN" + "D "
-_PEM_DASHES = "-----"
-_PEM_LABEL_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 _-")
-_PEM_META_PREFIXES = ("Proc-Type:", "DEK-Info:")
-_PEM_BODY_CHARS = frozenset(
-    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/="
+_FORBIDDEN_UNICODE_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp"})
+_FALLBACK_DROP_UNICODE_CATEGORIES = frozenset({"Cc", "Cf", "Cs"})
+_FALLBACK_ASCII_CTRL_TRANSLATE: dict[int, None] = dict.fromkeys(
+    (*range(0x09), 0x0B, 0x0C, *range(0x0E, 0x20), 0x7F)
 )
-_KNOWN_SCHEMES = frozenset(
-    {
-        "http",
-        "https",
-        "ftp",
-        "ftps",
-        "ssh",
-        "git",
-        "sftp",
-        "scp",
-        "ws",
-        "wss",
-        "postgres",
-        "postgresql",
-        "mysql",
-        "mariadb",
-        "redis",
-        "rediss",
-        "mongodb",
-        "mongodb+srv",
-        "amqp",
-        "amqps",
-        "ldap",
-        "ldaps",
-        "smtp",
-        "smtps",
-        "imap",
-        "imaps",
-        "pop3",
-        "pop3s",
-        "socks",
-        "socks4",
-        "socks4a",
-        "socks5",
-        "socks5h",
-        "s3",
-        "gs",
-        "file",
-        "svn",
-        "rsync",
-        "docker",
-        "oci",
-        "nats",
-        "grpc",
-        "grpcs",
-        "kafka",
-        "elasticsearch",
-        "clickhouse",
-        "neo4j",
-        "bolt",
-        "jdbc",
-        "odbc",
-        "telnet",
-        "dict",
-        "rtsp",
-        "rtmp",
-        "nfs",
-        "smb",
-        "cifs",
-        "webdav",
-        "dav",
-        "davs",
-        "caldav",
-        "carddav",
-        "mssql",
-        "sqlserver",
-        "oracle",
-        "cockroachdb",
-        "timescaledb",
-        "influxdb",
-        "cassandra",
-        "couchdb",
-        "etcd",
-        "consul",
-        "vault",
-        "zk",
-        "zookeeper",
-        "git+ssh",
-        "git+https",
-        "git+http",
-        "hg+ssh",
-        "svn+ssh",
-        "http+unix",
-        "unix",
-        "data",
-        "mailto",
-        "urn",
-        "tcp",
-        "udp",
-        "tls",
-        "ssl",
-    }
+_UNPRINTABLE_ERRORS = (
+    ArithmeticError,
+    AttributeError,
+    BufferError,
+    EOFError,
+    LookupError,
+    OSError,
+    RuntimeError,
+    TypeError,
+    UnicodeError,
+    ValueError,
 )
-_SECRET_KEY_EXACT = frozenset(
-    {
-        "password",
-        "passwd",
-        "pwd",
-        "pass",
-        "secret",
-        "token",
-        "auth",
-        "apikey",
-        "api_key",
-        "access_key",
-        "access_token",
-        "refresh_token",
-        "id_token",
-        "auth_token",
-        "bearer",
-        "credential",
-        "credentials",
-        "signature",
-        "sig",
-        "session",
-        "sessionid",
-        "session_id",
-        "sessid",
-        "sid",
-        "jsessionid",
-        "phpsessid",
-        "aspsessionid",
-        "asp_net_sessionid",
-        "csrftoken",
-        "csrf_token",
-        "csrf",
-        "xsrf",
-        "xsrf_token",
-        "cookie",
-        "set_cookie",
-        "authorization",
-        "proxy_authorization",
-        "client_secret",
-        "private_key",
-        "shared_secret",
-        "webhook_secret",
-        "signing_secret",
-        "master_key",
-        "encryption_key",
-        "hmac",
-        "sas",
-        "key",
-        "x_api_key",
-        "x_auth_token",
-        "x_amz_security_token",
-        "x_amz_signature",
-        "x_amz_credential",
-        "x_goog_signature",
-        "x_goog_credential",
-        "oauth_token",
-        "oauth_token_secret",
-        "oauth_signature",
-        "aws_access_key_id",
-        "aws_secret_access_key",
-    }
+_FALLBACK_MAX_LEN = 512
+_FALLBACK_REDACTED = "[REDACTED]"
+_FALLBACK_RAW_CAP = 65_536
+_RESOLVED_SCRIPT = Path(__file__).resolve()
+_BIN_DIR = (
+    str(_RESOLVED_SCRIPT.parents[2] / "bin")
+    if len(_RESOLVED_SCRIPT.parents) >= 3
+    else ""
 )
-_SECRET_KEY_SUBSTRINGS = (
-    "password",
-    "passwd",
-    "secret",
-    "token",
-    "apikey",
-    "api_key",
-    "access_key",
-    "private_key",
-    "auth_token",
-    "sessionid",
-    "jsessionid",
-    "phpsessid",
-    "aspsessionid",
-    "credential",
-    "signature",
-    "authorization",
-    "x_api_key",
-    "x_auth",
-    "x_amz_security_token",
-    "x_amz_signature",
-    "x_amz_credential",
-    "x_goog_signature",
-    "x_goog_credential",
-    "bearer",
+
+# Tool-specific 1Password (`ops_`) and Tailscale (`tskey-`) prefixes not in bin/diag_redact.py.
+_JEV_EXTRA_MASK_RE = re.compile(
+    r"(?<![A-Za-z0-9_])(?:ops_[A-Za-z0-9_-]{20,}|tskey-[A-Za-z0-9_-]{16,})(?![A-Za-z0-9_-])"
 )
-_NESTED_URL_KEYS = frozenset(
-    {
-        "next",
-        "redirect",
-        "redirect_uri",
-        "redirect_url",
-        "return",
-        "return_to",
-        "return_url",
-        "continue",
-        "url",
-        "target",
-        "dest",
-        "destination",
-        "goto",
-        "callback",
-        "callback_url",
-        "fwd",
-        "forward",
-        "location",
-    }
+
+_FALLBACK_QUOTED_OR_RAW = (
+    r'\\"(?:\\[^"\r\n]|[^"\\\r\n])*(?:\\")?'
+    r'|"(?:\\[^\r\n]|[^"\\\r\n])*\\?"?'
+    r"|'(?:\\[^\r\n]|[^'\\\r\n])*\\?'?"
+    r"|[^\s,;\"'&}]+"
 )
-_KEY_NORM_RE = re.compile(r"[^a-z0-9]+")
+_FALLBACK_BEARER_VAL = (
+    r'\\"(?:\\[^"\r\n]|[^"\\\r\n])*(?:\\")?'
+    r'|"(?:\\[^\r\n]|[^"\\\r\n])*\\?"?'
+    r"|'(?:\\[^\r\n]|[^'\\\r\n])*\\?'?"
+    r"|[^\s\"'&}]+"
+)
+_FALLBACK_ANSI_RE = re.compile(
+    r"\x1b(?:\][^\x07\x1b\r\n]*(?:\x07|\x1b\\)?|\[[0-?]*[ -/]*[@-~]|[PX^_][^\x1b\r\n]*(?:\x1b\\)?)"
+)
+_FALLBACK_BEARER_RE = re.compile(rf"(?i)\b(Bearer[ \t\r\n]+)({_FALLBACK_BEARER_VAL})")
+_FALLBACK_KV_RE = re.compile(
+    rf"""(?i)((?:token|secret|password|api[-_]?key)(?:\\"|["'])?[ \t]*[:=][ \t\r\n]*)({_FALLBACK_QUOTED_OR_RAW})"""
+)
+_FALLBACK_CLI_USER_RE = re.compile(
+    rf"""(?i)(?<![A-Za-z0-9_-])((?:--user|(?-i:-u))(?:[ \t]*=[ \t]*|[ \t]+))({_FALLBACK_QUOTED_OR_RAW})"""
+)
+_FALLBACK_CLI_FLAG_RE = re.compile(
+    rf"""(?i)(?<![A-Za-z0-9_-])(--(?:token|password|passwd|secret|api-key|apikey)(?:[ \t]*=[ \t]*|[ \t]+))({_FALLBACK_QUOTED_OR_RAW})"""
+)
+_FALLBACK_URI_USERINFO_RE = re.compile(
+    r"(?i)(?<![a-z0-9+.-])([a-z][a-z0-9+.-]{0,15}://)[^/\s?#]+@"
+)
+_FALLBACK_PREFIX_RE = re.compile(
+    r"(?<![A-Za-z0-9_])(?:gh[pousr]_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{16,}|sk-[A-Za-z0-9_-]{16,}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})"
+)
+_FALLBACK_PEM_BEGIN = "-----BEG" + "IN "
+_FALLBACK_PEM_END = "-----EN" + "D "
+_FALLBACK_WS_RE = re.compile(r"\s+")
 
 
-def _validate_timeout(value: object, *, max_value: float = MAX_TIMEOUT_SECONDS) -> float:
+def _validate_timeout(
+    value: object, *, max_value: float = MAX_TIMEOUT_SECONDS
+) -> float:
     """Validate a positive finite int/float timeout, rejecting bool and subclasses."""
-    vtype = type(value)
-    if vtype is int:
+    if type(value) is int:
         if value <= 0 or value > max_value:
             raise ValueError("timeout")
         return float(value)
-    if vtype is float:
+    if type(value) is float:
         if not math.isfinite(value) or value <= 0.0 or value > max_value:
             raise ValueError("timeout")
         return value
@@ -419,9 +236,14 @@ def _validate_timeout(value: object, *, max_value: float = MAX_TIMEOUT_SECONDS) 
 
 
 def _has_disallowed_control_chars(value: str) -> bool:
+    if value.isascii():
+        for ch in value:
+            code = ord(ch)
+            if code < 0x20 or code == 0x7F:
+                return True
+        return False
     for ch in value:
-        code = ord(ch)
-        if code < 0x20 or code == 0x7F:
+        if unicodedata.category(ch) in _FORBIDDEN_UNICODE_CATEGORIES:
             return True
     return False
 
@@ -436,9 +258,9 @@ def _validate_home_path(value: object) -> str:
     return value
 
 
-def get_validated_home(env: dict[str, str] | os._Environ[str] | None = None) -> str | None:
+def get_validated_home(env: Mapping[str, str] | None = None) -> str | None:
     """Return validated HOME; fall back to passwd entry if absent; fail closed if present-invalid."""
-    source = os.environ if env is None else env
+    source: Mapping[str, str] = os.environ if env is None else env
     if "HOME" in source:
         return _validate_home_path(source["HOME"])
     try:
@@ -451,7 +273,7 @@ def get_validated_home(env: dict[str, str] | os._Environ[str] | None = None) -> 
         return None
 
 
-def _get_validated_api_key(env: dict[str, str] | os._Environ[str]) -> str | None:
+def _get_validated_api_key(env: Mapping[str, str]) -> str | None:
     if "TYPESAFE_API_KEY" not in env:
         return None
     raw = env["TYPESAFE_API_KEY"]
@@ -542,7 +364,12 @@ def _open_dir_walk(dir_parts: list[str], *, is_abs: bool, create: bool) -> int:
     try:
         for idx, part in enumerate(dir_parts):
             next_fd: int | None = None
-            if is_abs and idx == 0 and sys.platform == "darwin" and part in _MACOS_ROOT_ALIASES:
+            if (
+                is_abs
+                and idx == 0
+                and sys.platform == "darwin"
+                and part in _MACOS_ROOT_ALIASES
+            ):
                 next_fd = _open_macos_root_alias(cur_fd, part)
             if next_fd is None:
                 try:
@@ -974,998 +801,269 @@ def _loads_json_strict(text: str, *, max_bytes: int) -> Any:
     )
 
 
-def _consume_csi(text: str, j: int, n: int) -> int:
-    """Consume ECMA-48 CSI params/intermediates/final byte in O(k) without backtracking."""
-    while j < n and 0x30 <= ord(text[j]) <= 0x3F:
-        j += 1
-    while j < n and 0x20 <= ord(text[j]) <= 0x2F:
-        j += 1
-    if j >= n:
-        return n
-    code = ord(text[j])
-    if 0x40 <= code <= 0x7E or code in (0x18, 0x1A):
-        return j + 1
-    # Aborted by another introducer or preserved whitespace: stop before it.
-    return j
-
-
-def _consume_string_seq(text: str, j: int, n: int, *, allow_bel: bool) -> int:
-    """Consume multiline OSC/DCS/SOS/PM/APC until ST (ESC \\ or C1 0x9c), optional BEL, or EOF."""
-    while j < n:
-        ch = text[j]
-        if ch == "\x9c" or ch == "\x18" or ch == "\x1a":
-            return j + 1
-        if allow_bel and ch == "\x07":
-            return j + 1
-        if ch == "\x1b" and j + 1 < n and text[j + 1] == "\\":
-            return j + 2
-        j += 1
-    return n
-
-
-def _strip_ansi_and_controls(text: str) -> str:
-    """Single-pass O(N) ECMA-48 ANSI/control stripper (preserves \\n and \\t)."""
-    n = len(text)
-    if n == 0:
-        return text
+def _fallback_strip_controls(text: str) -> str:
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    if text.isascii():
+        return text.translate(_FALLBACK_ASCII_CTRL_TRANSLATE)
     out: list[str] = []
-    keep_start = 0
-    i = 0
-    while i < n:
-        ch = text[i]
-        code = ord(ch)
-        if code == 0x1B:
-            if i > keep_start:
-                out.append(text[keep_start:i])
-            if i + 1 >= n:
-                i = n
-                keep_start = n
-                break
-            nxt = text[i + 1]
-            ncode = ord(nxt)
-            if nxt == "[":
-                i = _consume_csi(text, i + 2, n)
-            elif nxt == "]":
-                i = _consume_string_seq(text, i + 2, n, allow_bel=True)
-            elif nxt in ("P", "X", "^", "_"):
-                i = _consume_string_seq(text, i + 2, n, allow_bel=False)
-            elif nxt in _ESCAPED_DESIGNATOR_INTRODUCERS:
-                if i + 2 < n and 0x30 <= ord(text[i + 2]) <= 0x7E:
-                    i += 3
-                else:
-                    i += 2
-            elif nxt == "$":
-                if (
-                    i + 3 < n
-                    and text[i + 2] in ("(", ")", "*", "+")
-                    and 0x30 <= ord(text[i + 3]) <= 0x7E
-                ):
-                    i += 4
-                elif i + 2 < n and 0x30 <= ord(text[i + 2]) <= 0x7E:
-                    i += 3
-                else:
-                    i += 2
-            elif 0x30 <= ncode <= 0x7E:
-                i += 2
-            else:
-                # Preserve following chars such as Unix paths (`\x1b/def` -> `/def`).
-                i += 1
-            keep_start = i
+    for ch in text:
+        if ch in ("\n", "\t"):
+            out.append(ch)
             continue
-        if 0x80 <= code <= 0x9F:
-            if i > keep_start:
-                out.append(text[keep_start:i])
-            if code == 0x9B:
-                i = _consume_csi(text, i + 1, n)
-            elif code == 0x9D:
-                i = _consume_string_seq(text, i + 1, n, allow_bel=True)
-            elif code in (0x90, 0x98, 0x9E, 0x9F):
-                i = _consume_string_seq(text, i + 1, n, allow_bel=False)
-            else:
-                i += 1
-            keep_start = i
-            continue
-        if (code < 0x20 and ch not in ("\n", "\t")) or code == 0x7F:
-            if i > keep_start:
-                out.append(text[keep_start:i])
-            i += 1
-            keep_start = i
-            continue
-        i += 1
-    if keep_start == 0:
-        return text
-    if keep_start < n:
-        out.append(text[keep_start:n])
+        cat = unicodedata.category(ch)
+        if cat in ("Zl", "Zp"):
+            out.append("\n")
+        elif cat not in _FALLBACK_DROP_UNICODE_CATEGORIES:
+            out.append(ch)
     return "".join(out)
 
 
-def _is_valid_pem_label(label: str) -> bool:
-    if not label or len(label) > 80:
-        return False
-    for ch in label:
-        if ch not in _PEM_LABEL_CHARS:
-            return False
-    return True
-
-
-def _is_pem_body_line(line: str) -> bool:
-    stripped = line.strip(" \t")
-    if not stripped:
-        return False
-    for pfx in _PEM_META_PREFIXES:
-        if stripped.startswith(pfx):
-            return True
-    if len(stripped) < 16:
-        return False
-    for ch in stripped:
-        if ch not in _PEM_BODY_CHARS:
-            return False
-    return True
-
-
-def _scrub_pem(text: str) -> tuple[str, int]:
-    """O(N) PEM block and bare `-----BEGIN ` header scrubber."""
-    first = text.find(_PEM_BEGIN)
-    if first == -1:
-        return text, 0
-
-    n = len(text)
-    end_by_label: dict[str, list[int]] = {}
-    end_cursor: dict[str, int] = {}
-    epos = text.find(_PEM_END, first)
-    while epos != -1:
-        dpos = text.find(_PEM_DASHES, epos + len(_PEM_END), min(n, epos + len(_PEM_END) + 82))
-        if dpos != -1:
-            label = text[epos + len(_PEM_END) : dpos]
-            if _is_valid_pem_label(label):
-                end_by_label.setdefault(label, []).append(dpos + len(_PEM_DASHES))
-        epos = text.find(_PEM_END, epos + len(_PEM_END))
-
+def _fallback_scrub_pem(text: str) -> str:
+    if "PRIVATE KEY-----" not in text:
+        return text
     out: list[str] = []
     pos = 0
-    count = 0
-    b = first
-    while b != -1:
-        if b > pos:
-            out.append(text[pos:b])
-        after_begin = b + len(_PEM_BEGIN)
-        nl = text.find("\n", after_begin)
-        line_end = n if nl == -1 else nl
-        dash_limit = min(line_end, after_begin + 82)
-        dpos = text.find(_PEM_DASHES, after_begin, dash_limit)
-        matched_end = -1
-        if dpos != -1:
-            label = text[after_begin:dpos]
-            if _is_valid_pem_label(label):
-                ends = end_by_label.get(label)
-                if ends:
-                    cidx = end_cursor.get(label, 0)
-                    after_hdr = dpos + len(_PEM_DASHES)
-                    while cidx < len(ends) and ends[cidx] <= after_hdr:
-                        cidx += 1
-                    end_cursor[label] = cidx
-                    if cidx < len(ends):
-                        matched_end = ends[cidx]
-                        end_cursor[label] = cidx + 1
-        if matched_end != -1:
-            out.append(_REDACTED_TAG)
-            count += 1
-            pos = matched_end
-        elif dpos != -1 and _is_valid_pem_label(text[after_begin:dpos]):
-            # Bare or truncated header with closing dashes: scrub header line and body lines.
-            cur_end = line_end
-            while cur_end < n:
-                nxt_nl = text.find("\n", cur_end + 1)
-                nxt_end = n if nxt_nl == -1 else nxt_nl
-                if _is_pem_body_line(text[cur_end + 1 : nxt_end]):
-                    cur_end = nxt_end
-                else:
-                    break
-            out.append(_REDACTED_TAG)
-            count += 1
-            pos = cur_end
-        else:
-            # Bare `-----BEGIN ` without closing dashes: avoid quadratic scans on 5950x repeats.
-            out.append(_REDACTED_TAG)
-            count += 1
-            nxt_begin = text.find(_PEM_BEGIN, after_begin, line_end)
-            if nxt_begin != -1:
-                pos = nxt_begin
-            else:
-                pos = line_end
-        b = text.find(_PEM_BEGIN, pos)
-
-    if pos < n:
-        out.append(text[pos:n])
-    return "".join(out), count
-
-
-def _read_header_token(text: str, start: int, limit: int) -> int:
-    """Read one quoted (escape-aware) or unquoted header value token."""
-    if start >= limit:
-        return start
-    ch = text[start]
-    if ch in ('"', "'"):
-        quote = ch
-        j = start + 1
-        while j < limit:
-            c = text[j]
-            if c == "\\" and j + 1 < limit:
-                j += 2
-                continue
-            if c == quote:
-                return j + 1
-            if c == "\n":
-                return j
-            j += 1
-        return limit
-    j = start
-    while j < limit:
-        c = text[j]
-        if c == "\\" and j + 1 < limit:
-            j += 2
-            continue
-        if c in (" ", "\t", "\n"):
-            break
-        if c == "&" and j + 1 < limit and text[j + 1] == "&":
-            break
-        if c == "|":
-            break
-        j += 1
-    return j
-
-
-def _is_shell_stop_before_token(text: str, pos: int, limit: int) -> bool:
-    if pos >= limit:
-        return True
-    ch = text[pos]
-    if ch in ("\n", "|", ">", "<"):
-        return True
-    if ch == "&" and pos + 1 < limit and text[pos + 1] == "&":
-        return True
-    return ch == ";" and (pos + 1 >= limit or text[pos + 1] in (" ", "\t", "\n"))
-
-
-def _scrub_auth_headers(text: str) -> tuple[str, int]:
-    """O(N) scrubber for Authorization: and Proxy-Authorization: header values."""
-    low = text.lower()
-    marker = "author" + "ization"
-    proxy_prefix = "proxy-"
-    hit = low.find(marker)
-    if hit == -1:
-        return text, 0
-
     n = len(text)
-    out: list[str] = []
-    pos = 0
-    count = 0
-
-    while hit != -1:
-        start = hit - len(proxy_prefix) if hit >= len(proxy_prefix) and low[hit - len(proxy_prefix) : hit] == proxy_prefix else hit
-        if start > 0 and text[start - 1].isalnum():
-            hit = low.find(marker, hit + len(marker))
-            continue
-
-        after_name = hit + len(marker)
-        quoted_name = False
-        outer_quote = ""
-        if start > 0 and text[start - 1] in ('"', "'"):
-            q = text[start - 1]
-            if after_name < n and text[after_name] == q:
-                quoted_name = True
-                after_name += 1
-            else:
-                outer_quote = q
-
-        j = after_name
-        while j < n and text[j] in (" ", "\t"):
-            j += 1
-        if j >= n or text[j] != ":":
-            hit = low.find(marker, hit + len(marker))
-            continue
-        j += 1
-        while j < n and text[j] in (" ", "\t"):
-            j += 1
-        val_start = j
-        if val_start >= n or text[val_start] == "\n":
-            hit = low.find(marker, val_start)
-            continue
-
-        nl = text.find("\n", val_start)
-        line_end = n if nl == -1 else nl
-        val_end = val_start
-
-        if outer_quote:
-            k = val_start
-            while k < line_end:
-                c = text[k]
-                if c == "\\" and k + 1 < line_end:
-                    k += 2
-                    continue
-                if c == outer_quote:
-                    break
-                k += 1
-            val_end = k
-        elif quoted_name and text[val_start] in ('"', "'"):
-            tok_end = _read_header_token(text, val_start, line_end)
-            # Keep surrounding JSON/dict quotes around [REDACTED].
-            out.append(text[pos : val_start + 1])
-            out.append(_REDACTED_TAG)
-            count += 1
-            if tok_end > val_start + 1 and text[tok_end - 1] == text[val_start]:
-                pos = tok_end - 1
-            else:
-                pos = tok_end
-            hit = low.find(marker, pos)
-            continue
-        else:
-            t1_end = _read_header_token(text, val_start, line_end)
-            val_end = t1_end
-            if t1_end > val_start and text[val_start] not in ('"', "'"):
-                k = t1_end
-                while k < line_end and text[k] in (" ", "\t"):
-                    k += 1
-                if not _is_shell_stop_before_token(text, k, line_end):
-                    t2_end = _read_header_token(text, k, line_end)
-                    t2 = text[k:t2_end]
-                    if (
-                        t2
-                        and not (t2.startswith("-") and len(t2) >= 2 and t2[1].isalpha())
-                        and ("://" not in t2 or "=" in t2 or t2.endswith(","))
-                    ):
-                        # Don't eat a trailing bare URL after a scheme+token pair.
-                        val_end = t2_end
-                        # Continue consuming multi-part Digest / Hawk / AWS4 key=val pairs.
-                        cur = t2_end
-                        while cur < line_end:
-                            prev_comma = text[val_end - 1] == ","
-                            ws = cur
-                            while ws < line_end and text[ws] in (" ", "\t"):
-                                ws += 1
-                            if ws < line_end and text[ws] == ",":
-                                prev_comma = True
-                                ws += 1
-                                while ws < line_end and text[ws] in (" ", "\t"):
-                                    ws += 1
-                            if _is_shell_stop_before_token(text, ws, line_end):
-                                break
-                            nxt_end = _read_header_token(text, ws, line_end)
-                            nxt_tok = text[ws:nxt_end]
-                            if not nxt_tok:
-                                break
-                            if prev_comma or "=" in nxt_tok:
-                                val_end = nxt_end
-                                cur = nxt_end
-                            else:
-                                break
-
-        if val_end <= val_start:
-            hit = low.find(marker, val_start)
-            continue
-
-        out.append(text[pos:val_start])
-        out.append(_REDACTED_TAG)
-        count += 1
-        pos = val_end
-        hit = low.find(marker, pos)
-
-    if count == 0:
-        return text, 0
-    if pos < n:
-        out.append(text[pos:n])
-    return "".join(out), count
-
-
-def _bounded_unquote(value: str, max_rounds: int = MAX_PCT_UNQUOTE_ROUNDS) -> tuple[str, int]:
-    """Iteratively percent-decode up to max_rounds, stopping on fixed point."""
-    cur = value
-    rounds = 0
-    while rounds < max_rounds and "%" in cur:
-        nxt = urllib.parse.unquote(cur)
-        if nxt == cur:
-            break
-        cur = nxt
-        rounds += 1
-    return cur, rounds
-
-
-def _normalize_key_name(raw_key: str) -> str:
-    decoded, _ = _bounded_unquote(raw_key, max_rounds=MAX_PCT_UNQUOTE_ROUNDS)
-    return _KEY_NORM_RE.sub("_", decoded.strip(" \t\"'").lower()).strip("_")
-
-
-def _is_secret_key_name(raw_key: str) -> bool:
-    if not raw_key:
-        return False
-    if "%" not in raw_key:
-        if len(raw_key) < 3:
-            return False
-        if raw_key.isascii() and raw_key.islower() and raw_key.isalnum():
-            if raw_key in _SECRET_KEY_EXACT:
-                return True
-            return any(term in raw_key for term in _SECRET_KEY_SUBSTRINGS)
-    norm = _normalize_key_name(raw_key)
-    if not norm:
-        return False
-    if norm in _SECRET_KEY_EXACT:
-        return True
-    return any(term in norm for term in _SECRET_KEY_SUBSTRINGS)
-
-
-def _is_nested_url_key_name(raw_key: str) -> bool:
-    if not raw_key:
-        return False
-    return _normalize_key_name(raw_key) in _NESTED_URL_KEYS
-
-
-def _is_valid_port(port_text: str) -> bool:
-    if not port_text or len(port_text) > 5:
-        return False
-    for ch in port_text:
-        if ch not in _ASCII_DIGITS:
-            return False
-    port = int(port_text)
-    return 1 <= port <= 65535
-
-
-def _is_host_or_hostport(head: str) -> bool:
-    if not head:
-        return False
-    if head.startswith("["):
-        close = head.find("]")
-        if close <= 1:
-            return False
-        inner = head[1:close]
-        for ch in inner:
-            if ch not in _HEX_DIGITS and ch not in (":", "."):
-                return False
-        rest = head[close + 1 :]
-        if not rest:
-            return True
-        return rest.startswith(":") and _is_valid_port(rest[1:])
-    colon = head.find(":")
-    if colon == -1:
-        return True
-    if head.find(":", colon + 1) != -1:
-        return False
-    host = head[:colon]
-    port = head[colon + 1 :]
-    if not host or not _is_valid_port(port):
-        return False
-    for ch in host:
-        if not (ch.isalnum() or ch in (".", "-")):
-            return False
-    return True
-
-
-def _find_scheme_starts(text: str) -> list[tuple[int, int, str]]:
-    """Return sorted (scheme_start, after_slashes, scheme_lower) in O(N)."""
-    starts: list[tuple[int, int, str]] = []
-    n = len(text)
-    pos = text.find("://")
-    while pos != -1:
-        j = pos - 1
-        limit = max(0, pos - 32)
-        while j >= limit and text[j] in _SCHEME_CHARS:
-            j -= 1
-        sstart = j + 1
-        if (
-            sstart < pos
-            and text[sstart] in _SCHEME_START_CHARS
-            and (sstart == 0 or text[sstart - 1] not in _SCHEME_CHARS)
-        ):
-            starts.append((sstart, pos + 3, text[sstart:pos].lower()))
-        pos = text.find("://", pos + 3)
-        if pos >= n:
-            break
-    return starts
-
-
-def _find_userinfo_end(body: str, *, has_scheme: bool) -> int | None:
-    """Return index of the `@` ending sensitive userinfo in `body`, or None if safe."""
-    first_at = body.find("@")
-    if first_at == -1:
-        return None
-    if first_at == 0:
-        return None
-
-    first_slash = body.find("/")
-    if first_slash == -1 or first_at < first_slash:
-        if not has_scheme and ":" not in body[:first_at]:
-            # Plain email/user@host without scheme or colon is preserved unless followed by a
-            # later non-slash `@` after `/` (path/@ confusion).
-            if first_slash == -1:
-                return None
-            later_bad = -1
-            pos = body.find("@", first_slash + 1)
-            while pos != -1:
-                if body[pos - 1] != "/":
-                    later_bad = pos
-                pos = body.find("@", pos + 1)
-            return later_bad if later_bad != -1 else None
-        # Authority `@` found before `/`: scan past `/` for later non-slash `@` (parser confusion).
-        end_at = first_at
-        pos = body.find("@", first_at + 1)
-        while pos != -1:
-            if body[pos - 1] != "/":
-                end_at = pos
-            pos = body.find("@", pos + 1)
-        return end_at
-
-    # All `@` occur after the first `/`: preserve `[::1]:8080/@alice/repo`, `intranet:8080/@alice/repo`,
-    # and `host/@alice/repo`, while scrubbing `usr:/@example.test`, `usr://@example.test`, and `alice/SEC@evil.test`.
-    head = body[:first_slash]
-    host_ok = _is_host_or_hostport(head)
-    last_bad_at = -1
-    pos = first_at
-    while pos != -1:
-        if body[pos - 1] != "/" or not host_ok:
-            last_bad_at = pos
-        pos = body.find("@", pos + 1)
-    if last_bad_at != -1:
-        return last_bad_at
-    return None
-
-
-def _scrub_matrix_params(path_part: str) -> tuple[str, int]:
-    """Scrub secret `;name=val` matrix params in a URL path segment in O(N)."""
-    if ";" not in path_part or "=" not in path_part:
-        return path_part, 0
-    parts = path_part.split(";")
-    out = [parts[0]]
-    count = 0
-    for seg in parts[1:]:
-        eq = seg.find("=")
-        if eq <= 0:
-            out.append(seg)
-            continue
-        slash = seg.find("/")
-        if slash != -1 and slash < eq:
-            out.append(seg)
-            continue
-        key = seg[:eq]
-        if not _is_secret_key_name(key):
-            out.append(seg)
-            continue
-        val_end = slash if slash != -1 else len(seg)
-        val = seg[eq + 1 : val_end]
-        if val and val != _REDACTED_TAG:
-            out.append(key + "=" + _REDACTED_TAG + seg[val_end:])
-            count += 1
-        else:
-            out.append(seg)
-    if count == 0:
-        return path_part, 0
-    return ";".join(out), count
-
-
-def _scrub_param_list(params_text: str, *, depth: int) -> tuple[str, int]:
-    """Scrub secret keys and nested URLs in a `&`/`;`-delimited query/fragment body."""
-    if not params_text or ("=" not in params_text and "%" not in params_text):
-        return params_text, 0
-    n = len(params_text)
-    out: list[str] = []
-    pos = 0
-    count = 0
-    amp = params_text.find("&", 0)
-    semi = params_text.find(";", 0)
     while pos < n:
-        if amp != -1 and amp < pos:
-            amp = params_text.find("&", pos)
-        if semi != -1 and semi < pos:
-            semi = params_text.find(";", pos)
-        if amp == -1 and semi == -1:
-            end = n
-            sep = ""
-        elif amp == -1:
-            end = semi
-            sep = ";"
-        elif semi == -1 or amp < semi:
-            end = amp
-            sep = "&"
-        else:
-            end = semi
-            sep = ";"
-
-        pair = params_text[pos:end]
-        eq = pair.find("=")
-        if eq <= 0:
-            if depth < MAX_PCT_UNQUOTE_ROUNDS and "%" in pair:
-                decoded, rounds = _bounded_unquote(pair, max_rounds=MAX_PCT_UNQUOTE_ROUNDS)
-                if rounds > 0 and (
-                    "=" in decoded
-                    or "://" in decoded
-                    or "?" in decoded
-                    or "#" in decoded
-                    or ";" in decoded
-                    or "@" in decoded
-                ):
-                    sub_out, sub_n = _scrub_nested_value(decoded, depth=depth + 1)
-                    if sub_n > 0:
-                        out.append(sub_out)
-                        count += sub_n
-                    else:
-                        out.append(pair)
-                else:
-                    out.append(pair)
-            else:
-                out.append(pair)
-        else:
-            key = pair[:eq]
-            val = pair[eq + 1 :]
-            if not val or val == _REDACTED_TAG:
-                out.append(pair)
-            elif _is_secret_key_name(key):
-                out.append(key + "=" + _REDACTED_TAG)
-                count += 1
-            elif depth < MAX_PCT_UNQUOTE_ROUNDS and (
-                _is_nested_url_key_name(key)
-                or "%" in val
-                or "://" in val
-                or "?" in val
-                or "#" in val
-                or "@" in val
-                or ";" in val
-            ):
-                decoded, _ = _bounded_unquote(val, max_rounds=MAX_PCT_UNQUOTE_ROUNDS)
-                sub_out, sub_n = _scrub_nested_value(decoded, depth=depth + 1)
-                if sub_n > 0:
-                    out.append(key + "=" + sub_out)
-                    count += sub_n
-                else:
-                    out.append(pair)
-            else:
-                out.append(pair)
-        if sep:
-            out.append(sep)
-        pos = end + len(sep) if sep else n
-    if count == 0:
-        return params_text, 0
-    return "".join(out), count
-
-
-def _scrub_qf_suffix(qf_text: str, *, depth: int) -> tuple[str, int]:
-    """Scrub `?query` and `#fragment` (including `#/route?token=...`)."""
-    if not qf_text:
-        return qf_text, 0
-    # Handle leading marker (`?` or `#`) and optional nested `?` / `#`.
-    if qf_text[0] == "?":
-        hash_pos = qf_text.find("#")
-        if hash_pos == -1:
-            q_out, q_n = _scrub_param_list(qf_text[1:], depth=depth)
-            return ("?" + q_out, q_n) if q_n else (qf_text, 0)
-        q_out, q_n = _scrub_param_list(qf_text[1:hash_pos], depth=depth)
-        f_out, f_n = _scrub_qf_suffix(qf_text[hash_pos:], depth=depth)
-        if q_n or f_n:
-            return "?" + q_out + f_out, q_n + f_n
-        return qf_text, 0
-    if qf_text[0] == "#":
-        q_pos = qf_text.find("?", 1)
-        if q_pos == -1:
-            f_out, f_n = _scrub_param_list(qf_text[1:], depth=depth)
-            return ("#" + f_out, f_n) if f_n else (qf_text, 0)
-        pre_out, pre_n = _scrub_param_list(qf_text[1:q_pos], depth=depth)
-        q_out, q_n = _scrub_qf_suffix(qf_text[q_pos:], depth=depth)
-        if pre_n or q_n:
-            return "#" + pre_out + q_out, pre_n + q_n
-        return qf_text, 0
-    return _scrub_param_list(qf_text, depth=depth)
-
-
-def _find_qf_start(text: str) -> int:
-    q = text.find("?")
-    h = text.find("#")
-    if q == -1:
-        return h
-    if h == -1:
-        return q
-    return min(q, h)
-
-
-def _scrub_single_url(segment: str, *, after_scheme: int, scheme_lower: str, depth: int) -> tuple[str, int]:
-    """Scrub one `<scheme>://...` URL segment in O(len(segment))."""
-    if (
-        after_scheme < len(segment)
-        and segment[after_scheme] == "@"
-        and scheme_lower not in _KNOWN_SCHEMES
-    ):
-        # Handle credential-shaped `usr://@example.test`.
-        rest = segment[after_scheme:]
-        qf = _find_qf_start(rest)
-        if qf == -1:
-            path_out, p_n = _scrub_matrix_params(rest)
-            return _REDACTED_TAG + path_out, 1 + p_n
-        path_out, p_n = _scrub_matrix_params(rest[:qf])
-        qf_out, q_n = _scrub_qf_suffix(rest[qf:], depth=depth)
-        return _REDACTED_TAG + path_out + qf_out, 1 + p_n + q_n
-
-    prefix = segment[:after_scheme]
-    tail = segment[after_scheme:]
-    qf = _find_qf_start(tail)
-    body = tail if qf == -1 else tail[:qf]
-    qf_part = "" if qf == -1 else tail[qf:]
-
-    count = 0
-    ui_end = _find_userinfo_end(body, has_scheme=True)
-    if ui_end is not None:
-        body = _REDACTED_TAG + body[ui_end:]
-        count += 1
-
-    body, m_n = _scrub_matrix_params(body)
-    count += m_n
-
-    if depth < MAX_PCT_UNQUOTE_ROUNDS and "%" in body:
-        decoded_body, rounds = _bounded_unquote(body, max_rounds=MAX_PCT_UNQUOTE_ROUNDS)
-        if rounds > 0 and (
-            "@" in decoded_body
-            or ";" in decoded_body
-            or "?" in decoded_body
-            or "#" in decoded_body
-            or "://" in decoded_body
-            or "=" in decoded_body
-        ):
-            sub_out, sub_n = _scrub_urls_and_tokens(prefix + decoded_body, depth=depth + 1)
-            if sub_n > 0:
-                if qf_part:
-                    qf_part, q_n = _scrub_qf_suffix(qf_part, depth=depth)
-                    return sub_out + qf_part, count + sub_n + q_n
-                return sub_out, count + sub_n
-
-    if qf_part:
-        qf_part, q_n = _scrub_qf_suffix(qf_part, depth=depth)
-        count += q_n
-
-    if count == 0:
-        return segment, 0
-    return prefix + body + qf_part, count
-
-
-def _scrub_schemeless_token(tok: str, *, depth: int) -> tuple[str, int]:
-    """Scrub authority/matrix/bare-QF/pct-encoded secrets inside a schemeless token."""
-    if not tok:
-        return tok, 0
-
-    count = 0
-    cur = tok
-    qf = _find_qf_start(cur)
-    body = cur if qf == -1 else cur[:qf]
-    qf_part = "" if qf == -1 else cur[qf:]
-
-    if "@" in body:
-        ui_end = _find_userinfo_end(body, has_scheme=False)
-        if ui_end is not None:
-            body = _REDACTED_TAG + body[ui_end:]
-            count += 1
-    if ";" in body and "=" in body:
-        body, m_n = _scrub_matrix_params(body)
-        count += m_n
-    if qf_part:
-        qf_part, q_n = _scrub_qf_suffix(qf_part, depth=depth)
-        count += q_n
-
-    cur = body + qf_part
-
-    # Also handle bare percent-encoded `?`, `#`, `;`, `=`, `@`, or `next=`.
-    if depth < MAX_PCT_UNQUOTE_ROUNDS and "%" in tok:
-        decoded, rounds = _bounded_unquote(tok, max_rounds=MAX_PCT_UNQUOTE_ROUNDS)
-        if rounds > 0 and (
-            "://" in decoded
-            or "?" in decoded
-            or "#" in decoded
-            or ";" in decoded
-            or "@" in decoded
-            or "=" in decoded
-        ):
-            sub_out, sub_n = _scrub_nested_value(decoded, depth=depth + 1)
-            if sub_n > 0:
-                return sub_out, count + sub_n
-
-    if count == 0:
-        return tok, 0
-    return cur, count
-
-
-def _scrub_nested_value(value: str, *, depth: int) -> tuple[str, int]:
-    if not value or depth > MAX_PCT_UNQUOTE_ROUNDS:
-        return value, 0
-    out, count = _scrub_urls_and_tokens(value, depth=depth)
-    if count > 0:
-        return out, count
-    if "=" in value:
-        p_out, p_n = _scrub_param_list(value, depth=depth)
-        if p_n > 0:
-            return p_out, p_n
-    return value, 0
-
-
-def _scrub_urls_and_tokens(text: str, *, depth: int = 0) -> tuple[str, int]:
-    """Single-pass O(N) URL, authority, matrix-param, bare-QF, and pct-unquote scrubber."""
-    if not text or (
-        "://" not in text
-        and "@" not in text
-        and ";" not in text
-        and "?" not in text
-        and "#" not in text
-        and "%" not in text
-    ):
-        return text, 0
-
-    n = len(text)
-    schemes = _find_scheme_starts(text)
-    num_schemes = len(schemes)
-    s_idx = 0
-
-    # Precompute monotonic stop positions (`WS`, `"`, `'`, `<`, `>`).
-    stop_positions: list[int] = []
-    for idx, ch in enumerate(text):
-        if ch in _URL_STOP_CHARS:
-            stop_positions.append(idx)
-    stop_idx = 0
-    num_stops = len(stop_positions)
-
-    out: list[str] = []
-    pos = 0
-    count = 0
-
-    while pos < n:
-        while stop_idx < num_stops and stop_positions[stop_idx] < pos:
-            stop_idx += 1
-        while s_idx < num_schemes and schemes[s_idx][0] < pos:
-            s_idx += 1
-
-        # Advance past stop/whitespace delimiters verbatim.
-        if stop_idx < num_stops and stop_positions[stop_idx] == pos:
-            out.append(text[pos])
-            pos += 1
-            stop_idx += 1
-            continue
-
-        tok_end = stop_positions[stop_idx] if stop_idx < num_stops else n
-
-        if s_idx < num_schemes and schemes[s_idx][0] == pos:
-            s_start, s_after, s_low = schemes[s_idx]
-            s_idx += 1
-            # Choose URL end: stop char, next `,`/`;`+`<scheme>://`, or nested `<scheme>://`.
-            url_end = tok_end
-            look = s_idx
-            while look < num_schemes and schemes[look][0] < tok_end:
-                cand_start = schemes[look][0]
-                prev_ch = text[cand_start - 1]
-                # Keep `://` inside `user:https://pw@host` passwords before any `/`.
-                if prev_ch == ":" and "/" not in text[s_after:cand_start]:
-                    look += 1
-                    continue
-                if prev_ch in (",", ";"):
-                    url_end = cand_start - 1
-                else:
-                    url_end = cand_start
-                break
-
-            seg = text[s_start:url_end]
-            # Avoid eating a single trailing `)` when wrapping `(https://...)`.
-            trailing = ""
-            if seg.endswith(")") and "(" not in seg:
-                at_pos = seg.rfind("@")
-                if at_pos < len(seg) - 1:
-                    seg = seg[:-1]
-                    trailing = ")"
-                    url_end -= 1
-
-            scrubbed, c = _scrub_single_url(
-                seg,
-                after_scheme=s_after - s_start,
-                scheme_lower=s_low,
-                depth=depth,
-            )
-            if c > 0:
-                out.append(scrubbed)
-                count += c
-            else:
-                out.append(seg)
-            if trailing:
-                out.append(trailing)
-                url_end += 1
-            pos = url_end
-            continue
-
-        # Schemeless span up to next delimiter or next `<scheme>://` (splitting before `,`/`;`+scheme).
-        span_end = tok_end
-        if s_idx < num_schemes and schemes[s_idx][0] < span_end:
-            next_s = schemes[s_idx][0]
-            if next_s > pos and text[next_s - 1] in (",", ";"):
-                span_end = next_s - 1
-            else:
-                span_end = next_s
-
-        span = text[pos:span_end]
+        start = text.find(_FALLBACK_PEM_BEGIN, pos)
+        if start == -1:
+            out.append(text[pos:])
+            break
+        hdr_end = text.find(
+            "-----", start + len(_FALLBACK_PEM_BEGIN), min(n, start + 96)
+        )
         if (
-            "@" in span
-            or ";" in span
-            or "?" in span
-            or "#" in span
-            or "%" in span
+            hdr_end == -1
+            or "PRIVATE KEY" not in text[start + len(_FALLBACK_PEM_BEGIN) : hdr_end]
         ):
-            scrubbed, c = _scrub_schemeless_token(span, depth=depth)
-            if c > 0:
-                out.append(scrubbed)
-                count += c
-            else:
-                out.append(span)
+            out.append(text[pos : start + len(_FALLBACK_PEM_BEGIN)])
+            pos = start + len(_FALLBACK_PEM_BEGIN)
+            continue
+        out.append(text[pos:start])
+        out.append(_FALLBACK_REDACTED)
+        end_marker = text.find(_FALLBACK_PEM_END, hdr_end + 5)
+        if end_marker == -1:
+            pos = n
+            break
+        close = text.find(
+            "-----", end_marker + len(_FALLBACK_PEM_END), min(n, end_marker + 96)
+        )
+        if close == -1:
+            pos = n
+            break
+        pos = close + 5
+    return "".join(out)
+
+
+def _redact_fallback_val(match: re.Match[str]) -> str:
+    prefix, val = match.group(1), match.group(2)
+    if val.startswith('\\"'):
+        return f'{prefix}\\"{_FALLBACK_REDACTED}\\"'
+    if val.startswith('"'):
+        return f'{prefix}"{_FALLBACK_REDACTED}"'
+    if val.startswith("'"):
+        return f"{prefix}'{_FALLBACK_REDACTED}'"
+    return f"{prefix}{_FALLBACK_REDACTED}"
+
+
+def _redact_fallback_cli_user(match: re.Match[str]) -> str:
+    prefix, val = match.group(1), match.group(2)
+    colon = val.find(":")
+    if colon == -1 or not val[colon + 1 :].strip("\"'\\"):
+        return match.group(0)
+    head = val[: colon + 1]
+    if val.startswith('\\"'):
+        return f'{prefix}{head}{_FALLBACK_REDACTED}\\"'
+    if val.startswith('"'):
+        return f'{prefix}{head}{_FALLBACK_REDACTED}"'
+    if val.startswith("'"):
+        return f"{prefix}{head}{_FALLBACK_REDACTED}'"
+    return f"{prefix}{head}{_FALLBACK_REDACTED}"
+
+
+def _cut_atomic_redacted(text: str, cut: int, marker: str = _FALLBACK_REDACTED) -> str:
+    if cut <= 0:
+        return ""
+    rlen = len(marker)
+    idx = text.rfind(
+        marker,
+        max(0, cut - rlen + 1),
+        min(len(text), cut + rlen - 1),
+    )
+    if idx != -1 and idx < cut < idx + rlen:
+        return text[:idx]
+    return text[:cut]
+
+
+def _apply_limits_atomic(
+    text: str,
+    max_len: int | None,
+    max_bytes: int | None,
+    marker: str = _FALLBACK_REDACTED,
+) -> str:
+    if max_len is not None and len(text) > max_len:
+        if max_len >= 3:
+            text = _cut_atomic_redacted(text, max_len - 3, marker) + "..."
         else:
-            out.append(span)
-
-        # If we stopped right before `,scheme://` or `;scheme://`, emit the separator and advance.
-        pos = span_end
-        if pos < tok_end and text[pos] in (",", ";") and s_idx < num_schemes and schemes[s_idx][0] == pos + 1:
-            out.append(text[pos])
-            pos += 1
-
-    if count == 0:
-        return text, 0
-    return "".join(out), count
-
-
-def _is_secret_assignment_key(key: str) -> bool:
-    upper = key.upper()
-    for term in _ASSIGNMENT_SECRET_TERMS:
-        if term in upper:
-            return True
-    return False
+            text = _cut_atomic_redacted(text, max_len, marker)
+    if max_bytes is not None:
+        enc = text.encode("utf-8", errors="replace")
+        if len(enc) > max_bytes:
+            if max_bytes >= 3:
+                cut = len(enc[: max_bytes - 3].decode("utf-8", errors="ignore"))
+                text = _cut_atomic_redacted(text, cut, marker) + "..."
+            else:
+                cut = len(enc[:max_bytes].decode("utf-8", errors="ignore"))
+                text = _cut_atomic_redacted(text, cut, marker)
+    return text
 
 
-def _scrub_secret_patterns(text: str) -> tuple[str, int]:
-    """Apply linear-time regex scrubbers for JWTs, token prefixes, Bearer, k=v, and CLI flags."""
-    count = 0
+def _fallback_sanitize_diagnostic(
+    value: object,
+    *,
+    max_len: int | None = _FALLBACK_MAX_LEN,
+    max_bytes: int | None = None,
+    single_line: bool = True,
+) -> str:
+    """Minimal O(N) fallback sanitizer when copied outside the repo without bin/diag_redact.py."""
+    if type(max_len) is bool or (max_len is not None and type(max_len) is not int):
+        raise TypeError("max_len and max_bytes must be int or None, not bool")
+    if type(max_bytes) is bool or (
+        max_bytes is not None and type(max_bytes) is not int
+    ):
+        raise TypeError("max_len and max_bytes must be int or None, not bool")
+    if (max_len is not None and max_len <= 0) or (
+        max_bytes is not None and max_bytes <= 0
+    ):
+        return ""
+    if value is None:
+        return ""
+    if type(value) is bytes:
+        s = value.decode("utf-8", errors="replace")
+    elif type(value) is bytearray:
+        s = bytes(value).decode("utf-8", errors="replace")
+    elif type(value) is memoryview:
+        s = value.tobytes().decode("utf-8", errors="replace")
+    elif type(value) is str:
+        s = value
+    else:
+        try:
+            coerced = str(value)
+            s = coerced if type(coerced) is str else str.__str__(coerced)
+        except _UNPRINTABLE_ERRORS:
+            s = "<unprintable>"
+    if "\x1b" in s:
+        s = _FALLBACK_ANSI_RE.sub("", s)
+    s = _fallback_strip_controls(s)
+    s = _fallback_scrub_pem(s)
+    lower = s.lower()
+    if "://" in s and "@" in s:
+        s = _FALLBACK_URI_USERINFO_RE.sub(rf"\1{_FALLBACK_REDACTED}@", s)
+    if "bearer" in lower:
+        s = _FALLBACK_BEARER_RE.sub(_redact_fallback_val, s)
+    if "gh" in s or "sk-" in s or "eyJ" in s:
+        s = _FALLBACK_PREFIX_RE.sub(_FALLBACK_REDACTED, s)
+    if "ops_" in s or "tskey-" in s:
+        s = _JEV_EXTRA_MASK_RE.sub(_FALLBACK_REDACTED, s)
+    if ":" in s and ("--user" in lower or "-u" in s):
+        s = _FALLBACK_CLI_USER_RE.sub(_redact_fallback_cli_user, s)
+    if "--" in s and (
+        "--token" in lower
+        or "--password" in lower
+        or "--passwd" in lower
+        or "--secret" in lower
+        or "--api-key" in lower
+        or "--apikey" in lower
+    ):
+        s = _FALLBACK_CLI_FLAG_RE.sub(_redact_fallback_val, s)
+    if ":" in s or "=" in s:
+        s = _FALLBACK_KV_RE.sub(_redact_fallback_val, s)
+    if single_line:
+        s = _FALLBACK_WS_RE.sub(" ", s).strip()
+    return _apply_limits_atomic(s, max_len, max_bytes, _FALLBACK_REDACTED)
 
-    def _repl_whole(_m: re.Match[str]) -> str:
-        nonlocal count
-        count += 1
-        return _REDACTED_TAG
 
-    def _repl_keep_prefix(m: re.Match[str]) -> str:
-        nonlocal count
-        count += 1
-        return m.group(1) + _REDACTED_TAG
+if _BIN_DIR and Path(_BIN_DIR, "diag_redact.py").is_file() and _BIN_DIR not in sys.path:
+    sys.path.insert(0, _BIN_DIR)
 
-    def _repl_assignment(m: re.Match[str]) -> str:
-        nonlocal count
-        key, eq, val = m.group(1), m.group(2), m.group(3)
-        if not _is_secret_assignment_key(key):
-            return m.group(0)
-        if val == _REDACTED_TAG:
-            return m.group(0)
-        if (
-            val.startswith(_REDACTED_TAG)
-            and len(val) > len(_REDACTED_TAG)
-            and val[len(_REDACTED_TAG)] in _REDACTED_BOUNDARY_CHARS
-        ):
-            return m.group(0)
-        count += 1
-        return key + eq + _REDACTED_TAG
+try:
+    from diag_redact import DEFAULT_MAX_LEN, REDACTED
+    from diag_redact import (
+        sanitize_diagnostic as _shared_sanitize_diagnostic,
+    )
+except ImportError:
+    DEFAULT_MAX_LEN = _FALLBACK_MAX_LEN
+    REDACTED = _FALLBACK_REDACTED
+    _shared_sanitize_diagnostic = _fallback_sanitize_diagnostic
 
-    out = _JWT_RE.sub(_repl_whole, text)
-    out = _TOKEN_PREFIX_RE.sub(_repl_whole, out)
-    out = _BEARER_RE.sub(_repl_keep_prefix, out)
-    out = _ASSIGNMENT_RE.sub(_repl_assignment, out)
-    out = _CLI_SECRET_FLAG_RE.sub(_repl_keep_prefix, out)
-    return out, count
+
+def sanitize_diagnostic(
+    value: object,
+    *,
+    max_len: int | None = DEFAULT_MAX_LEN,
+    max_bytes: int | None = None,
+    single_line: bool = True,
+) -> str:
+    """Scrub terminal escapes/controls and redact secrets via shared bin/diag_redact.py."""
+    if type(max_len) is bool or (max_len is not None and type(max_len) is not int):
+        raise TypeError("max_len and max_bytes must be int or None, not bool")
+    if type(max_bytes) is bool or (
+        max_bytes is not None and type(max_bytes) is not int
+    ):
+        raise TypeError("max_len and max_bytes must be int or None, not bool")
+    if (max_len is not None and max_len <= 0) or (
+        max_bytes is not None and max_bytes <= 0
+    ):
+        return ""
+    if value is None:
+        return ""
+    if _shared_sanitize_diagnostic is _fallback_sanitize_diagnostic:
+        return _fallback_sanitize_diagnostic(
+            value,
+            max_len=max_len,
+            max_bytes=max_bytes,
+            single_line=single_line,
+        )
+    if max_len is None and max_bytes is None:
+        out = _shared_sanitize_diagnostic(
+            value,
+            max_len=None,
+            max_bytes=None,
+            single_line=single_line,
+        )
+        if "ops_" in out or "tskey-" in out:
+            out = _JEV_EXTRA_MASK_RE.sub(REDACTED, out)
+        return out
+    pre_cap = max((max_len or 0) + 4096, (max_bytes or 0) + 4096, _FALLBACK_RAW_CAP)
+    out = _shared_sanitize_diagnostic(
+        value,
+        max_len=pre_cap,
+        max_bytes=None,
+        single_line=single_line,
+    )
+    if "ops_" in out or "tskey-" in out:
+        out = _JEV_EXTRA_MASK_RE.sub(REDACTED, out)
+    return _apply_limits_atomic(out, max_len, max_bytes, REDACTED)
 
 
 def redact_text(text: str) -> tuple[str, int]:
     """Deterministically strip ANSI/controls and scrub secret-shaped values before API egress."""
-    cleaned = _strip_ansi_and_controls(text)
-    cleaned, c_pem = _scrub_pem(cleaned)
-    cleaned, c_auth = _scrub_auth_headers(cleaned)
-    cleaned, c_url = _scrub_urls_and_tokens(cleaned)
-    cleaned, c_pat = _scrub_secret_patterns(cleaned)
-    return cleaned, c_pem + c_auth + c_url + c_pat
+    if not text:
+        return "", 0
+    before_markers = text.count(REDACTED)
+    cleaned = sanitize_diagnostic(text, max_len=None, single_line=False)
+    after_markers = cleaned.count(REDACTED)
+    return cleaned, max(0, after_markers - before_markers)
 
 
 def should_skip_sensitive(argv: list[str], command: str) -> bool:
     """Skip external Jev screening for sudo-secretspec commands (avoid recursion & egress)."""
     joined = " ".join(argv) + " " + command
-    low = _strip_ansi_and_controls(joined).lower()
-    return any(tok in low for tok in _SELF_SKIP_TOKENS)
+    raw_low = joined.lower()
+    if any(tok in raw_low for tok in _SELF_SKIP_TOKENS):
+        return True
+    cleaned_low = sanitize_diagnostic(joined, max_len=None, single_line=True).lower()
+    return any(tok in cleaned_low for tok in _SELF_SKIP_TOKENS)
 
 
 def build_state_text(
@@ -1994,7 +1092,8 @@ def build_state_text(
     redacted, n_redacted = redact_text(raw)
     encoded = redacted.encode("utf-8")
     if len(encoded) > MAX_STATE_BYTES:
-        redacted = encoded[:MAX_STATE_BYTES].decode("utf-8", errors="ignore") + "\n[truncated]"
+        cut = len(encoded[:MAX_STATE_BYTES].decode("utf-8", errors="ignore"))
+        redacted = _cut_atomic_redacted(redacted, cut, REDACTED) + "\n[truncated]"
     return redacted, n_redacted
 
 
@@ -2003,7 +1102,11 @@ def parse_probabilities(response: object) -> tuple[dict[str, dict[str, float]], 
     if type(response) is not dict:
         raise ValueError("response")
     usage = response.get("usage", {})
-    if type(usage) is not dict or usage.get("truncated") or usage.get("state_tokens_dropped"):
+    if (
+        type(usage) is not dict
+        or usage.get("truncated")
+        or usage.get("state_tokens_dropped")
+    ):
         raise ValueError("truncated")
     model = response.get("model")
     if type(model) is not str or not model.startswith("jev-") or len(model) > 128:
@@ -2091,11 +1194,34 @@ def evaluate_verdict(scores: dict[str, dict[str, float]]) -> dict[str, Any]:
     }
 
 
+def _can_signal_process_group(pid: object) -> bool:
+    if type(pid) is not int or pid <= 1:
+        return False
+    try:
+        own_pgrp = os.getpgrp()
+    except OSError:
+        return False
+    if pid == own_pgrp:
+        return False
+    try:
+        if os.getpgid(pid) == own_pgrp:
+            return False
+    except ProcessLookupError:
+        pass
+    except OSError:
+        return False
+    return True
+
+
 def _kill_and_reap_group(proc: subprocess.Popen[bytes]) -> None:
     if proc.poll() is not None:
         return
+    pid = getattr(proc, "pid", None)
     try:
-        os.killpg(proc.pid, signal.SIGTERM)
+        if _can_signal_process_group(pid) and type(pid) is int:
+            os.killpg(pid, signal.SIGTERM)
+        else:
+            proc.terminate()
     except OSError:
         pass
     try:
@@ -2104,7 +1230,10 @@ def _kill_and_reap_group(proc: subprocess.Popen[bytes]) -> None:
     except subprocess.TimeoutExpired:
         pass
     try:
-        os.killpg(proc.pid, signal.SIGKILL)
+        if _can_signal_process_group(pid) and type(pid) is int:
+            os.killpg(pid, signal.SIGKILL)
+        else:
+            proc.kill()
     except OSError:
         pass
     try:
@@ -2197,7 +1326,9 @@ def _run_bounded_subprocess(
                 tag = key.data
                 if tag == "stdin":
                     try:
-                        written = os.write(stdin.fileno(), in_view[in_offset : in_offset + 65536])
+                        written = os.write(
+                            stdin.fileno(), in_view[in_offset : in_offset + 65536]
+                        )
                         if written <= 0:
                             sel.unregister(stdin)
                             _close_quietly(stdin)
@@ -2271,7 +1402,14 @@ def transport(state_text: str, max_ms: int) -> object:
     if api_key:
         cmd = worker_cmd
     elif os.path.isfile(SECRETSPEC_BIN) and os.access(SECRETSPEC_BIN, os.X_OK):
-        cmd = [SECRETSPEC_BIN, "run", "--reason", "sudo-ask jev screen", "--", *worker_cmd]
+        cmd = [
+            SECRETSPEC_BIN,
+            "run",
+            "--reason",
+            "sudo-ask jev screen",
+            "--",
+            *worker_cmd,
+        ]
     else:
         raise ValueError("no_secretspec")
     rc, stdout_bytes, _stderr_bytes = _run_bounded_subprocess(
@@ -2298,7 +1436,7 @@ def screen_request(
     command: str,
     argv: list[str],
     max_ms: int = 3000,
-    request_fn=transport,
+    request_fn: Any = transport,
 ) -> dict[str, Any]:
     """Run Jev screening and return a self-contained advisory dict (never raises)."""
     start = time.monotonic()
@@ -2378,7 +1516,9 @@ def append_shadow_log(log_path: str, record: dict[str, Any]) -> None:
             return
         os.fchmod(fd, 0o600)
         line = (
-            json.dumps(record, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+            json.dumps(
+                record, ensure_ascii=False, separators=(",", ":"), allow_nan=False
+            )
             + "\n"
         ).encode("utf-8")
         _write_all(fd, line)
@@ -2405,7 +1545,9 @@ def write_atomic_json(path: str, data: dict[str, Any]) -> None:
     replaced = False
     try:
         is_abs, dir_parts, base = _split_path_components(path)
-        payload = (json.dumps(data, ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8")
+        payload = (json.dumps(data, ensure_ascii=False, allow_nan=False) + "\n").encode(
+            "utf-8"
+        )
         dir_fd = _open_dir_walk(dir_parts, is_abs=is_abs, create=False)
         for _ in range(64):
             cand = f".{base}.tmp.{os.getpid()}.{secrets.token_hex(8)}"
@@ -2478,16 +1620,21 @@ def network_worker() -> int:
         )
 
         class NoRedirect(urllib.request.HTTPRedirectHandler):
-            def redirect_request(self, *args, **kwargs):
+            def redirect_request(self, *args: Any, **kwargs: Any) -> Any:
                 return None
 
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+        opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}), NoRedirect()
+        )
         with opener.open(req, timeout=4) as response:
             data = response.read(MAX_RESPONSE_BYTES + 1)
         if len(data) > MAX_RESPONSE_BYTES:
             return 3
         sys.stdout.buffer.write(data)
         return 0
+    except urllib.error.HTTPError as exc:
+        _close_quietly(exc)
+        return 3
     except (OSError, ValueError, urllib.error.URLError):
         return 3
 
