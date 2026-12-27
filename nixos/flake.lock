@@ -95,11 +95,11 @@
         "rev": "a6e80a2b62dc363d56567e48e145ebb79cdd90ee",
         "revCount": 134,
         "type": "git",
-        "url": "https://forgejo.mit.edu/SIPB/nixathena.git"
+        "url": "https://github.com/sipb/nixathena.git"
       },
       "original": {
         "type": "git",
-        "url": "https://forgejo.mit.edu/SIPB/nixathena.git"
+        "url": "https://github.com/sipb/nixathena.git"
       }
     },
     "nixpkgs": {
