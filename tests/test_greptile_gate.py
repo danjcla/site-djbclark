@@ -575,6 +575,53 @@ def test_tool_text_json_guard_error_not_swallowed(gate, monkeypatch):
         gate.mcp("initialize", {})
 
 
+def _init_rpc(rid: int) -> bytes:
+    return json.dumps(
+        {
+            "jsonrpc": "2.0",
+            "id": rid,
+            "result": {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {"tools": {"listChanged": False}},
+                "serverInfo": {"name": "greptile", "version": "1.0.0"},
+            },
+        }
+    ).encode("utf-8")
+
+
+def test_initialize_without_content_ok_for_trigger_and_status(
+    gate, monkeypatch, capsys
+):
+    monkeypatch.setenv("GREPTILE_API_KEY", _make_fake_key())
+
+    op_trig = _FakeOpener(
+        [_FakeResp(_init_rpc(1)), _FakeResp(_rpc_json(2, {"triggered": True}))]
+    )
+    monkeypatch.setattr(gate, "_build_opener", lambda: op_trig)
+    monkeypatch.setattr(sys, "argv", ["greptile-gate.py", "trigger", "7"])
+    gate.main()
+    assert json.loads(capsys.readouterr().out.strip()) == {"ok": True}
+    assert len(op_trig.requests) == 2
+
+    op_stat = _FakeOpener(
+        [_FakeResp(_init_rpc(1)), _FakeResp(_rpc_json(2, {"codeReviews": []}))]
+    )
+    monkeypatch.setattr(gate, "_build_opener", lambda: op_stat)
+    monkeypatch.setattr(sys, "argv", ["greptile-gate.py", "status", "7"])
+    gate.main()
+    assert json.loads(capsys.readouterr().out.strip()) == {"status": "NONE"}
+    assert len(op_stat.requests) == 2
+
+
+def test_tool_call_without_content_still_rejected(gate, monkeypatch):
+    monkeypatch.setenv("GREPTILE_API_KEY", _make_fake_key())
+    monkeypatch.setattr(
+        gate, "_build_opener", lambda: _FakeOpener([_FakeResp(_init_rpc(2))])
+    )
+    with pytest.raises(gate._JsonGuardError, match="empty"):
+        gate.tool("list_code_reviews", {})
+
+
 # --------------------------------------------------------------------------- validation
 
 

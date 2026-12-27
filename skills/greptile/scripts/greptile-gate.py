@@ -785,6 +785,11 @@ def mcp(
     txt = "".join(parts)
     if result.get("isError"):
         raise RuntimeError(sanitize_diag(txt, limit=200, secret=api_key))
+    if method == "initialize" and not txt:
+        # Normal MCP initialize results ({protocolVersion, capabilities,
+        # serverInfo}) carry no tool `content`; tool-call payloads below keep
+        # the strict (non-empty) JSON guard.
+        return result
     try:
         return parse_json_strict(txt)
     except _JsonGuardError:
