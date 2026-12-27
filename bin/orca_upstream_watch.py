@@ -40,7 +40,6 @@ import argparse
 import json
 import re
 import subprocess
-import sys
 from typing import Any
 
 REPO = "stablyai/orca"
@@ -48,7 +47,7 @@ ISSUES = (16226, 20560, 2654, 21867)
 
 
 def gh_json(args: list[str]) -> Any:
-    out = subprocess.run(["gh", *args], capture_output=True, text=True, timeout=120)
+    out = subprocess.run(["gh", *args], capture_output=True, text=True, timeout=120, check=False)
     if out.returncode != 0:
         raise RuntimeError(out.stderr.strip()[:200] or "gh failed")
     return json.loads(out.stdout or "null")
@@ -60,7 +59,7 @@ def installed_version() -> str | None:
         out = subprocess.run(
             ["defaults", "read", "/Applications/Orca.app/Contents/Info.plist",
              "CFBundleShortVersionString"],
-            capture_output=True, text=True, timeout=30)
+            capture_output=True, text=True, timeout=30, check=False)
         v = out.stdout.strip()
         return v or None
     except (OSError, subprocess.SubprocessError):

@@ -21,7 +21,7 @@ import sys
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Self
+from typing import Self
 
 REPOSITORIES = ("stayturgid", "site-public-djbclark", "site-private-djbclark")
 # Live-data directories (operational data, not code/config) a deploy checkout
@@ -66,7 +66,7 @@ class ReleasePlan:
 
 
 def run(*args: str, cwd: Path, check: bool = True) -> subprocess.CompletedProcess[str]:
-    result = subprocess.run(args, cwd=cwd, capture_output=True, text=True, check=False)
+    result = subprocess.run(args, cwd=cwd, capture_output=True, text=True, check=False, timeout=300)
     if check and result.returncode != 0:
         detail = (result.stderr or result.stdout).strip()
         raise ReleaseError(f"{' '.join(args)} failed in {cwd}: {detail}")

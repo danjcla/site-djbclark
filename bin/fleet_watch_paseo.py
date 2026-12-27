@@ -69,7 +69,7 @@ def call(cli, *args, timeout=20, env=None):
     kwargs = {"capture_output": True, "text": True, "timeout": timeout}
     if env is not None:
         kwargs["env"] = env
-    result = subprocess.run([cli, *args], **kwargs)
+    result = subprocess.run([cli, *args], check=False, **kwargs)
     if result.returncode:
         raise ValueError(f"Paseo {args[0]} exited {result.returncode}")
     return json.loads(result.stdout)
@@ -699,7 +699,7 @@ def upstream_busy(task, max_age=None):
 def check_headroom(min_headroom=10.0):
     aiuse_bin = os.environ.get("FLEET_WATCH_AIUSE") or shutil.which("aiuse") or str(Path.home() / ".local/bin/aiuse")
     try:
-        res = subprocess.run([aiuse_bin, "--available", "--json"], capture_output=True, text=True, timeout=20)
+        res = subprocess.run([aiuse_bin, "--available", "--json"], capture_output=True, text=True, timeout=20, check=False)
     except (OSError, UnicodeError, subprocess.TimeoutExpired) as error:
         raise QuotaUnavailable(f"aiuse unavailable: {error}") from error
     if res.returncode:
@@ -751,8 +751,8 @@ def resolve_workspace(cli, target_dir, explicit=None):
                 return ws_id
             if matches:
                 return matches[0]
-    except Exception:
-        pass
+    except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+        print(f"fleet_watch_paseo: workspace lookup failed: {exc}", file=sys.stderr)
     return None
 
 
@@ -820,7 +820,7 @@ def dispatch(name, brief, cwd=".", provider="claude/sonnet", mode="bypassPermiss
     argv.extend(["--", prompt_text])
 
     try:
-        result = subprocess.run(argv, capture_output=True, text=True, timeout=120, env=clean_env())
+        result = subprocess.run(argv, capture_output=True, text=True, timeout=120, env=clean_env(), check=False)
         failure = f"paseo run exited {result.returncode}: {(result.stderr or result.stdout).strip()}" if result.returncode else None
     except subprocess.TimeoutExpired:
         result, failure = None, "paseo run timed out"

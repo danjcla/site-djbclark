@@ -119,6 +119,8 @@ def fetch_search_page(query: str, page: int, per_page: int = SEARCH_PAGE_SIZE) -
         ],
         capture_output=True,
         text=True,
+        check=False,
+        timeout=60,
     )
     if proc.returncode != 0:
         err = (proc.stderr or proc.stdout or "").strip()

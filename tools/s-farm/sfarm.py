@@ -193,7 +193,7 @@ def is_locked(path):
 
 
 def marker(farm):
-    r = subprocess.run(["xattr", "-p", XATTR, str(farm)], capture_output=True, text=True)
+    r = subprocess.run(["xattr", "-p", XATTR, str(farm)], capture_output=True, text=True, check=False, timeout=10)
     return r.stdout.strip() if r.returncode == 0 else None
 
 

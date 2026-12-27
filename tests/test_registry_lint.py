@@ -481,6 +481,49 @@ class TelegramInboxLiteralsTest(unittest.TestCase):
         registry_lint.lint_telegram_inbox_literals(findings)
         self.assertEqual(findings, [])
 
+    @patch("registry_lint.shutil.which", return_value="/usr/bin/rg")
+    def test_strict_records_finding_on_rg_timeout(self, mock_which):
+        timeout_err = registry_lint.subprocess.TimeoutExpired(["rg"], 30)
+        with patch("registry_lint.subprocess.run", side_effect=timeout_err):
+            findings: list[str] = []
+            registry_lint.lint_telegram_inbox_literals(findings, strict=True)
+        self.assertEqual(len(findings), 1)
+        self.assertIn("rg failed to run", findings[0])
+
+    @patch("registry_lint.shutil.which", return_value="/usr/bin/rg")
+    def test_strict_main_exits_nonzero_on_rg_timeout(self, mock_which):
+        timeout_err = registry_lint.subprocess.TimeoutExpired(["rg"], 30)
+        out = io.StringIO()
+        err = io.StringIO()
+        with (
+            patch("registry_lint.sys.argv", ["registry_lint.py", "--strict"]),
+            patch("registry_lint.lint_ports"),
+            patch("registry_lint.lint_role_default_ports"),
+            patch("registry_lint.lint_paths"),
+            patch("registry_lint.lint_generated_paths"),
+            patch("registry_lint.lint_telegram_inbox_schema"),
+            patch("registry_lint.lint_telegram_inbox_env"),
+            patch("registry_lint.subprocess.run", side_effect=timeout_err),
+            contextlib.redirect_stdout(out),
+            contextlib.redirect_stderr(err),
+        ):
+            rc = registry_lint.main()
+        self.assertEqual(rc, 1)
+        self.assertNotIn("registry-lint: OK", out.getvalue())
+        self.assertIn("registry-lint: FAIL:", out.getvalue())
+        self.assertIn("rg failed to run", out.getvalue())
+
+    @patch("registry_lint.shutil.which", return_value="/usr/bin/rg")
+    def test_default_mode_skips_on_rg_timeout(self, mock_which):
+        timeout_err = registry_lint.subprocess.TimeoutExpired(["rg"], 30)
+        with (
+            patch("registry_lint.subprocess.run", side_effect=timeout_err),
+            patch("registry_lint.TELEGRAM_INBOX_LITERAL_GUARD_HARD_FAIL", False),
+        ):
+            findings: list[str] = []
+            registry_lint.lint_telegram_inbox_literals(findings, strict=False)
+        self.assertEqual(findings, [])
+
 
 if __name__ == '__main__':
     unittest.main()
