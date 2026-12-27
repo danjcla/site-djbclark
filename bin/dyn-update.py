@@ -35,7 +35,7 @@ def current_ips(hostname: str) -> list[str]:
     """What the public resolvers currently say. Used to avoid a pointless `nochg`."""
     try:
         out = subprocess.run(["dig", "+short", "A", hostname, "@1.1.1.1"],
-                             capture_output=True, text=True, timeout=20).stdout
+                             capture_output=True, text=True, timeout=20, check=False).stdout
     except Exception:
         return []
     return [l.strip() for l in out.splitlines()

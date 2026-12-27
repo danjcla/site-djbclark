@@ -173,6 +173,7 @@ def verify(record_path: Path, run: str, *, after_rollback: bool) -> dict:
         stderr=subprocess.PIPE,
         text=True,
         timeout=35,
+        check=False,
     )
     if probe.returncode:
         raise ValueError(f"Tailscale held-state check failed: {probe.stderr.strip()}")

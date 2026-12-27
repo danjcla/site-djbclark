@@ -81,8 +81,8 @@ def main():
     missing = sorted(closure - present)
     with ThreadPoolExecutor(max_workers=12) as pool:
         available = list(pool.map(public_cache, missing))
-    substitutes = [path for path, cached in zip(missing, available) if cached]
-    custom = [path for path, cached in zip(missing, available) if not cached]
+    substitutes = [path for path, cached in zip(missing, available, strict=True) if cached]
+    custom = [path for path, cached in zip(missing, available, strict=True) if not cached]
     output = Path(os.environ["RUNNER_TEMP"], "hub-closure")
     output.mkdir()
     archive = output / "custom.nar.gz"

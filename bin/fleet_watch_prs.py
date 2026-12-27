@@ -310,7 +310,7 @@ class Watcher:
 
     # ---- gh and hermes -----------------------------------------------
     def gh(self, args):
-        return subprocess.run([self.gh_bin] + args, capture_output=True, text=True, timeout=self.timeout)
+        return subprocess.run([self.gh_bin] + args, capture_output=True, text=True, timeout=self.timeout, check=False)
 
     def whoami(self, state):
         env = os.environ.get('FLEET_WATCH_PRS_SELF')
@@ -338,13 +338,13 @@ class Watcher:
             if not target:
                 try:
                     inbox = Path(__file__).resolve().parent / 'inbox-target'
-                    target = subprocess.run([str(inbox), 'fleet-watch'], capture_output=True, text=True, timeout=5).stdout.strip()
+                    target = subprocess.run([str(inbox), 'fleet-watch'], capture_output=True, text=True, timeout=5, check=False).stdout.strip()
                 except (OSError, subprocess.SubprocessError):
                     target = ''
             env['HERMES_PING_TARGET'] = target or DEFAULT_TARGET
         try:
             r = subprocess.run([str(Path.home() / '.local/bin/hermes-ping'), message], env=env,
-                               capture_output=True, text=True, timeout=60)
+                               capture_output=True, text=True, timeout=60, check=False)
         except (OSError, subprocess.SubprocessError) as error:
             log_line(self.dir, 'hermes-ping FAILED (%s) for: %s' % (type(error).__name__, message))
             return False
@@ -361,8 +361,8 @@ class Watcher:
                      '-f', 'owner=' + owner, '-f', 'repo=' + name])
         try:
             repository = json.loads(r.stdout)['data']['repository']
-        except (ValueError, KeyError, TypeError):
-            raise ValueError('graphql failed rc=%d: %s' % (r.returncode, clean(r.stderr or r.stdout)))
+        except (ValueError, KeyError, TypeError) as err:
+            raise ValueError('graphql failed rc=%d: %s' % (r.returncode, clean(r.stderr or r.stdout))) from err
         if not isinstance(repository, dict):
             raise ValueError('graphql returned no repository')
         return repository
@@ -404,7 +404,7 @@ class Watcher:
         try:
             advisory = json.loads(body)
         except ValueError:
-            raise ValueError('advisory response is not JSON')
+            raise ValueError('advisory response is not JSON') from None
         if not isinstance(advisory, dict) or not isinstance(advisory.get('state'), str):
             raise ValueError('advisory response has no state')
         return self.advisory_snapshot(advisory), new_etag
@@ -655,7 +655,7 @@ class Watcher:
         now = self.clock()
         groups = {}
         for kind in ('prs', 'issues', 'discussions'):
-            for key, entry in sorted(state[kind].items()):
+            for _key, entry in sorted(state[kind].items()):
                 if entry.get('active', True):
                     groups.setdefault(entry['repo'], {'prs': [], 'issues': [], 'discussions': []})[kind].append(entry['number'])
         advisories = [(k, e) for k, e in sorted(state['advisories'].items()) if e.get('active', True)]
@@ -785,7 +785,7 @@ class Watcher:
         try:
             repository = self.graphql_repository(repo, ''.join(QUERY_KIND % {'n': n} for n in numbers))
         except (OSError, subprocess.SubprocessError) as error:
-            raise ValueError('cannot check %s with GitHub (%s)' % (repo, type(error).__name__))
+            raise ValueError('cannot check %s with GitHub (%s)' % (repo, type(error).__name__)) from error
         problems = []
         for n in numbers:
             node = repository.get('x%d' % n)
@@ -805,7 +805,7 @@ class Watcher:
         try:
             repository = self.graphql_repository(repo, ''.join(QUERY_DISCUSSION_KIND % {'n': n} for n in numbers))
         except (OSError, subprocess.SubprocessError) as error:
-            raise ValueError('cannot check %s with GitHub (%s)' % (repo, type(error).__name__))
+            raise ValueError('cannot check %s with GitHub (%s)' % (repo, type(error).__name__)) from error
         problems = []
         for n in numbers:
             node = repository.get('d%d' % n)
