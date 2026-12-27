@@ -1335,6 +1335,23 @@ class SanitizerDelegationAndGuardTests(unittest.TestCase):
             iso._cut_atomic_fallback_redacted("abc [REDACTED] xyz", 10), "abc "
         )
 
+        # OSC/DCS/SOS/PM/APC escape stripping and /services/T webhook path redaction.
+        self.assertEqual(iso._sanitize_text("\x1b]0;title\x07ok"), "ok")
+        self.assertEqual(iso._sanitize_text("\x1b]0;title\x1b\\ok"), "ok")
+        self.assertEqual(iso._sanitize_text("\x1bP1;dcs\x1b\\ok"), "ok")
+        self.assertEqual(iso._sanitize_text("\x9d0;osc\x9cok"), "ok")
+        self.assertEqual(iso._sanitize_text("\x90dcs\x9cok"), "ok")
+        self.assertEqual(iso._sanitize_text("\x1b]0;unterm\x1b[31mok"), "ok")
+        hook_url = _join(
+            "https://hooks.",
+            "slack.",
+            "com/services/T00000000/B00000000/",
+            "FAKEHOOK99887766",
+        )
+        hook_out = iso._sanitize_text(hook_url)
+        self.assertNotIn("FAKEHOOK99887766", hook_out)
+        self.assertIn("/services/T00000000/B00000000/[REDACTED]", hook_out)
+
         # No pre-redaction 512-byte slicing when max_len=None.
         long_msg = "prefix " + ("z" * 2000) + " " + gh_tok
         long_out = iso._sanitize_text(long_msg)
@@ -1351,6 +1368,9 @@ class SanitizerDelegationAndGuardTests(unittest.TestCase):
             "--user " * 20_000,
             "--token " + "x" * 50_000,
             '{"Authorization": "Bearer ' + '\\"' * 10_000 + '"}',
+            "\x1b]" * 20_000 + "ok",
+            "\x1bP" * 20_000 + "ok",
+            "\x9d" * 20_000 + "ok",
         ):
             t0 = time.process_time()
             out = iso._fallback_sanitize_diagnostic(payload, max_len=128)

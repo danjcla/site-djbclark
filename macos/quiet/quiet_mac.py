@@ -332,13 +332,9 @@ _FALLBACK_PLACEHOLDERS = frozenset(
     }
 )
 _FALLBACK_ANSI_INTRODUCERS = ("\x1b", "\x90", "\x98", "\x9b", "\x9d", "\x9e", "\x9f")
-_FALLBACK_ANSI_RE = re.compile(
-    r"\x1b\][^\x07\x9c\x1b\r\n]*(?:\x07|\x9c|\x1b\\|(?=[\x1b\r\n]|\Z))"
-    r"|\x1b[PX^_][^\x1b\x9c\r\n]*(?:\x1b\\|\x9c|(?=[\x1b\r\n]|\Z))"
-    r"|\x9d[^\x07\x9c\x1b\r\n]*(?:\x9c|\x07|\x1b\\|(?=[\x1b\r\n]|\Z))"
-    r"|[\x90\x98\x9e\x9f][^\x9c\x1b\r\n]*(?:\x9c|\x1b\\|(?=[\x1b\r\n]|\Z))"
-    r"|(?:\x1b\[|\x9b)[\x30-\x3f]*[\x20-\x2f]*[\x40-\x7e]?"
-    r"|\x1b[\x20-\x7e]?"
+_FALLBACK_STRING_SEQ_C1 = ("\x90", "\x98", "\x9d", "\x9e", "\x9f")
+_FALLBACK_CSI_RE = re.compile(
+    r"(?:\x1b\[|\x9b)[\x30-\x3f]*[\x20-\x2f]*[\x40-\x7e]?|\x1b[\x20-\x7e]?"
 )
 _FALLBACK_WS_RE = re.compile(r"[ \t\n\u00a0\u1680\u2000-\u200a\u202f\u205f\u3000]+")
 _FALLBACK_PEM_BEGIN_RE = re.compile(
@@ -386,9 +382,7 @@ _FALLBACK_MASKED_RE = re.compile(
     r"|(?:AKIA|ASIA)[0-9A-Z]{16}(?![0-9A-Z])"
     r")"
 )
-_FALLBACK_SLACK_RE = re.compile(
-    r"(hooks\.slack\.com(?:/|%2[fF])services(?:/|%2[fF]))[A-Za-z0-9/_%-]+"
-)
+_FALLBACK_SLACK_RE = re.compile(r"(/services/T[A-Z0-9]+/B[A-Z0-9]+/)[A-Za-z0-9]+")
 
 
 def _load_shared_sanitizer() -> Callable[..., str] | None:
@@ -431,6 +425,57 @@ def _fallback_coerce(value: object, *, capped: bool) -> str:
         return "<unprintable>"
 
 
+def _fallback_strip_osc_dcs(text: str) -> str:
+    """Strip OSC/DCS/SOS/PM/APC escape sequences in a single linear O(N) pass."""
+    length = len(text)
+    out: list[str] = []
+    pos = 0
+    while pos < length:
+        esc = text.find("\x1b", pos)
+        best = esc
+        for c1 in _FALLBACK_STRING_SEQ_C1:
+            idx = text.find(c1, pos)
+            if idx != -1 and (best == -1 or idx < best):
+                best = idx
+        if best == -1:
+            out.append(text[pos:])
+            break
+        ch = text[best]
+        if ch == "\x1b":
+            if best + 1 >= length:
+                out.append(text[pos:])
+                break
+            nxt = text[best + 1]
+            if nxt == "]":
+                allow_bel = True
+                scan = best + 2
+            elif nxt in ("P", "X", "^", "_"):
+                allow_bel = False
+                scan = best + 2
+            else:
+                out.append(text[pos : best + 1])
+                pos = best + 1
+                continue
+        else:
+            allow_bel = ch == "\x9d"
+            scan = best + 1
+        out.append(text[pos:best])
+        while scan < length:
+            cur = text[scan]
+            if (allow_bel and cur == "\x07") or cur == "\x9c":
+                scan += 1
+                break
+            if cur in ("\r", "\n"):
+                break
+            if cur == "\x1b":
+                if scan + 1 < length and text[scan + 1] == "\\":
+                    scan += 2
+                break
+            scan += 1
+        pos = scan
+    return "".join(out)
+
+
 def _fallback_strip_controls(text: str, *, keep_newlines: bool) -> str:
     text = (
         text.replace("\r\n", "\n")
@@ -439,7 +484,9 @@ def _fallback_strip_controls(text: str, *, keep_newlines: bool) -> str:
         .replace("\u2029", "\n")
     )
     if any(ch in text for ch in _FALLBACK_ANSI_INTRODUCERS):
-        text = _FALLBACK_ANSI_RE.sub("", text)
+        text = _fallback_strip_osc_dcs(text)
+        if "\x1b" in text or "\x9b" in text:
+            text = _FALLBACK_CSI_RE.sub("", text)
     if not text.isascii() or any(
         (ord(ch) < 0x20 and ch not in ("\n", "\t")) or ord(ch) == 0x7F for ch in text
     ):
@@ -580,7 +627,7 @@ def _fallback_sanitize_diagnostic(
         s = _FALLBACK_CLI_FLAG_RE.sub(_redact_fallback_val, s)
     if ":" in s or "=" in s:
         s = _FALLBACK_KV_RE.sub(_redact_fallback_val, s)
-    if "hooks.slack.com" in s:
+    if "/services/T" in s:
         s = _FALLBACK_SLACK_RE.sub(rf"\1{_FALLBACK_REDACTED}", s)
     if single_line:
         s = _FALLBACK_WS_RE.sub(" ", s).strip()
