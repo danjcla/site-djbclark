@@ -7,6 +7,7 @@ import importlib.util
 import io
 import json
 import os
+import shutil
 import stat
 import subprocess
 import sys
@@ -15,11 +16,14 @@ import urllib.error
 import urllib.request
 from email.message import Message
 from pathlib import Path
+from types import ModuleType
 from typing import Any
+from unittest import mock
 
 import pytest
 
-SCRIPT_PATH = Path(__file__).resolve().parent.parent / "skills" / "greptile" / "scripts" / "greptile-gate.py"
+REPO_ROOT = Path(__file__).resolve().parent.parent
+SCRIPT_PATH = REPO_ROOT / "skills" / "greptile" / "scripts" / "greptile-gate.py"
 
 
 def _join(*parts: str) -> str:
@@ -36,7 +40,9 @@ class _BytesSub(bytes):
 
 @pytest.fixture()
 def gate():
-    spec = importlib.util.spec_from_file_location("greptile_gate_under_test", str(SCRIPT_PATH))
+    spec = importlib.util.spec_from_file_location(
+        "greptile_gate_under_test", str(SCRIPT_PATH)
+    )
     if spec is None or spec.loader is None:
         raise RuntimeError("failed to load greptile-gate.py spec")
     mod = importlib.util.module_from_spec(spec)
@@ -113,9 +119,18 @@ def _rpc_json(rid: int, payload: Any, *, is_error: bool = False) -> bytes:
 def test_trigger_cli_contract(gate, monkeypatch, capsys):
     key = _make_fake_key()
     monkeypatch.setenv("GREPTILE_API_KEY", key)
-    opener = _FakeOpener([_FakeResp(_rpc_json(1, {"ok": True})), _FakeResp(_rpc_json(2, {"triggered": True}))])
+    opener = _FakeOpener(
+        [
+            _FakeResp(_rpc_json(1, {"ok": True})),
+            _FakeResp(_rpc_json(2, {"triggered": True})),
+        ]
+    )
     monkeypatch.setattr(gate, "_build_opener", lambda: opener)
-    monkeypatch.setattr(sys, "argv", ["greptile-gate.py", "trigger", "229", "frdminc/site-djbclark", "main"])
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["greptile-gate.py", "trigger", "229", "frdminc/site-djbclark", "main"],
+    )
 
     gate.main()
 
@@ -142,7 +157,9 @@ def test_status_cli_none_running_and_completed(gate, monkeypatch, capsys):
     monkeypatch.setenv("GREPTILE_API_KEY", key)
 
     # NONE
-    op_none = _FakeOpener([_FakeResp(_rpc_json(1, {})), _FakeResp(_rpc_json(2, {"codeReviews": []}))])
+    op_none = _FakeOpener(
+        [_FakeResp(_rpc_json(1, {})), _FakeResp(_rpc_json(2, {"codeReviews": []}))]
+    )
     monkeypatch.setattr(gate, "_build_opener", lambda: op_none)
     monkeypatch.setattr(sys, "argv", ["greptile-gate.py", "status", "42"])
     gate.main()
@@ -152,7 +169,20 @@ def test_status_cli_none_running_and_completed(gate, monkeypatch, capsys):
     op_run = _FakeOpener(
         [
             _FakeResp(_rpc_json(1, {})),
-            _FakeResp(_rpc_json(2, {"codeReviews": [{"status": "RUNNING", "id": "rev-1", "createdAt": "2026-11-01T12:00:00Z"}]})),
+            _FakeResp(
+                _rpc_json(
+                    2,
+                    {
+                        "codeReviews": [
+                            {
+                                "status": "RUNNING",
+                                "id": "rev-1",
+                                "createdAt": "2026-11-01T12:00:00Z",
+                            }
+                        ]
+                    },
+                )
+            ),
         ]
     )
     monkeypatch.setattr(gate, "_build_opener", lambda: op_run)
@@ -169,8 +199,26 @@ def test_status_cli_none_running_and_completed(gate, monkeypatch, capsys):
     op_done = _FakeOpener(
         [
             _FakeResp(_rpc_json(1, {})),
-            _FakeResp(_rpc_json(2, {"codeReviews": [{"status": "COMPLETED", "id": 123, "createdAt": "2026-11-01T12:00:00Z"}]})),
-            _FakeResp(_rpc_json(2, {"codeReview": {"body": "Summary\nConfidence Score: 4 / 5\nDone"}})),
+            _FakeResp(
+                _rpc_json(
+                    2,
+                    {
+                        "codeReviews": [
+                            {
+                                "status": "COMPLETED",
+                                "id": 123,
+                                "createdAt": "2026-11-01T12:00:00Z",
+                            }
+                        ]
+                    },
+                )
+            ),
+            _FakeResp(
+                _rpc_json(
+                    2,
+                    {"codeReview": {"body": "Summary\nConfidence Score: 4 / 5\nDone"}},
+                )
+            ),
         ]
     )
     monkeypatch.setattr(gate, "_build_opener", lambda: op_done)
@@ -186,7 +234,20 @@ def test_status_cli_none_running_and_completed(gate, monkeypatch, capsys):
     op_noid = _FakeOpener(
         [
             _FakeResp(_rpc_json(1, {})),
-            _FakeResp(_rpc_json(2, {"codeReviews": [{"status": "COMPLETED", "id": None, "createdAt": "2026-11-01T12:00:00Z"}]})),
+            _FakeResp(
+                _rpc_json(
+                    2,
+                    {
+                        "codeReviews": [
+                            {
+                                "status": "COMPLETED",
+                                "id": None,
+                                "createdAt": "2026-11-01T12:00:00Z",
+                            }
+                        ]
+                    },
+                )
+            ),
         ]
     )
     monkeypatch.setattr(gate, "_build_opener", lambda: op_noid)
@@ -206,14 +267,28 @@ def test_status_malformed_review_body_and_plain_text_tool(gate, monkeypatch, cap
     op = _FakeOpener(
         [
             _FakeResp(_rpc_json(1, "plain-ok")),
-            _FakeResp(_rpc_json(2, {"codeReviews": [{"status": "COMPLETED", "id": "r2", "createdAt": None}]})),
+            _FakeResp(
+                _rpc_json(
+                    2,
+                    {
+                        "codeReviews": [
+                            {"status": "COMPLETED", "id": "r2", "createdAt": None}
+                        ]
+                    },
+                )
+            ),
             _FakeResp(_rpc_json(2, {"codeReview": {"body": 999}})),
         ]
     )
     monkeypatch.setattr(gate, "_build_opener", lambda: op)
     monkeypatch.setattr(sys, "argv", ["greptile-gate.py", "status", "7"])
     gate.main()
-    assert json.loads(capsys.readouterr().out.strip()) == {"status": "COMPLETED", "id": "r2", "created": None, "score": None}
+    assert json.loads(capsys.readouterr().out.strip()) == {
+        "status": "COMPLETED",
+        "id": "r2",
+        "created": None,
+        "score": None,
+    }
 
     op_txt = _FakeOpener([_FakeResp(_rpc_json(1, "OK"))])
     monkeypatch.setattr(gate, "_build_opener", lambda: op_txt)
@@ -223,7 +298,11 @@ def test_status_malformed_review_body_and_plain_text_tool(gate, monkeypatch, cap
 def test_sse_matching_id_multiline_and_u2028(gate, monkeypatch):
     key = _make_fake_key()
     monkeypatch.setenv("GREPTILE_API_KEY", key)
-    payload_obj = {"jsonrpc": "2.0", "id": 2, "result": {"content": [{"type": "text", "text": '{"msg":"a\u2028b"}'}]}}
+    payload_obj = {
+        "jsonrpc": "2.0",
+        "id": 2,
+        "result": {"content": [{"type": "text", "text": '{"msg":"a\u2028b"}'}]},
+    }
     p_json = json.dumps(payload_obj, ensure_ascii=False)
     sse = (
         ": keepalive\r\n"
@@ -282,7 +361,11 @@ def test_unknown_command_and_subprocess_isolated_errors(gate, monkeypatch):
 
 def test_cli_error_scrubs_api_key_and_bearer(gate):
     key = _make_fake_key()
-    env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": "relative/home", "GREPTILE_API_KEY": key}
+    env = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "HOME": "relative/home",
+        "GREPTILE_API_KEY": key,
+    }
     proc = subprocess.run(
         [sys.executable, "-I", str(SCRIPT_PATH), "status", "1"],
         env=env,
@@ -301,7 +384,13 @@ def test_http_error_and_rpc_error_scrub_secret(gate, monkeypatch):
     key = _make_fake_key()
     monkeypatch.setenv("GREPTILE_API_KEY", key)
     hdr = Message()
-    http_err = urllib.error.HTTPError(gate.URL, 401, _join("bad ", key, " ", "Bea", "rer ", _make_fake_token("hdr")), hdr, io.BytesIO(b""))
+    http_err = urllib.error.HTTPError(
+        gate.URL,
+        401,
+        _join("bad ", key, " ", "Bea", "rer ", _make_fake_token("hdr")),
+        hdr,
+        io.BytesIO(b""),
+    )
     monkeypatch.setattr(gate, "_build_opener", lambda: _FakeOpener([http_err]))
     with pytest.raises(RuntimeError) as exc_info:
         gate.mcp("initialize", {})
@@ -309,14 +398,24 @@ def test_http_error_and_rpc_error_scrub_secret(gate, monkeypatch):
     assert _make_fake_token("hdr") not in str(exc_info.value)
     assert "[REDACTED]" in str(exc_info.value)
 
-    rpc_err = json.dumps({"jsonrpc": "2.0", "id": 1, "error": {"code": -32000, "message": _join("echo ", key)}}).encode("utf-8")
-    monkeypatch.setattr(gate, "_build_opener", lambda: _FakeOpener([_FakeResp(rpc_err)]))
+    rpc_err = json.dumps(
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "error": {"code": -32000, "message": _join("echo ", key)},
+        }
+    ).encode("utf-8")
+    monkeypatch.setattr(
+        gate, "_build_opener", lambda: _FakeOpener([_FakeResp(rpc_err)])
+    )
     with pytest.raises(RuntimeError) as exc_info2:
         gate.mcp("initialize", {})
     assert key not in str(exc_info2.value)
 
     is_err_resp = _rpc_json(1, _join("tool leak ", key), is_error=True)
-    monkeypatch.setattr(gate, "_build_opener", lambda: _FakeOpener([_FakeResp(is_err_resp)]))
+    monkeypatch.setattr(
+        gate, "_build_opener", lambda: _FakeOpener([_FakeResp(is_err_resp)])
+    )
     with pytest.raises(RuntimeError) as exc_info3:
         gate.mcp("initialize", {})
     assert key not in str(exc_info3.value)
@@ -327,11 +426,17 @@ def test_no_redirect_handler_and_endpoint_validation(gate):
     req = urllib.request.Request(gate.URL, method="POST")
     for code in (301, 302, 307, 308):
         with pytest.raises(urllib.error.HTTPError) as exc_info:
-            handler.redirect_request(req, None, code, "Moved", Message(), "https://evil.example/steal")
+            handler.redirect_request(
+                req, None, code, "Moved", Message(), "https://evil.example/steal"
+            )
         assert exc_info.value.code == code
         assert "redirects are not allowed" in exc_info.value.reason
+        exc_info.value.close()
 
-    assert gate.validate_endpoint_url("https://api.greptile.com/mcp") == "https://api.greptile.com/mcp"
+    assert (
+        gate.validate_endpoint_url("https://api.greptile.com/mcp")
+        == "https://api.greptile.com/mcp"
+    )
     for bad in (
         "http://api.greptile.com/mcp",
         "https://evil.example/mcp",
@@ -349,19 +454,26 @@ def test_no_redirect_handler_and_endpoint_validation(gate):
 
 
 def test_bounded_utf8_read_and_deadline(gate):
-    assert gate._read_bounded_utf8(_FakeResp(b"hello", chunk_size=2), max_bytes=10) == "hello"
+    assert (
+        gate._read_bounded_utf8(_FakeResp(b"hello", chunk_size=2), max_bytes=10)
+        == "hello"
+    )
 
     with pytest.raises(ValueError, match="maximum allowed size"):
         gate._read_bounded_utf8(_FakeResp(b"a", content_length="100"), max_bytes=10)
 
     with pytest.raises(ValueError, match="maximum allowed size"):
-        gate._read_bounded_utf8(_FakeResp(b"x" * 11, content_length="5", chunk_size=3), max_bytes=10)
+        gate._read_bounded_utf8(
+            _FakeResp(b"x" * 11, content_length="5", chunk_size=3), max_bytes=10
+        )
 
     with pytest.raises(UnicodeDecodeError):
         gate._read_bounded_utf8(_FakeResp(b"\xff\xfe"), max_bytes=10)
 
     with pytest.raises(TimeoutError, match="deadline"):
-        gate._read_bounded_utf8(_FakeResp(b"hello"), max_bytes=10, deadline=time.monotonic() - 1.0)
+        gate._read_bounded_utf8(
+            _FakeResp(b"hello"), max_bytes=10, deadline=time.monotonic() - 1.0
+        )
 
     class _BadChunkResp:
         headers = Message()
@@ -377,7 +489,9 @@ def test_socket_timeout_maps_cleanly(gate, monkeypatch):
     import socket
 
     monkeypatch.setenv("GREPTILE_API_KEY", _make_fake_key())
-    monkeypatch.setattr(gate, "_build_opener", lambda: _FakeOpener([socket.timeout("slow")]))
+    monkeypatch.setattr(
+        gate, "_build_opener", lambda: _FakeOpener([socket.timeout("slow")])
+    )
     with pytest.raises(TimeoutError, match="timed out"):
         gate.mcp("initialize", {})
 
@@ -386,7 +500,9 @@ def test_socket_timeout_maps_cleanly(gate, monkeypatch):
 
 
 def test_json_guard_rejects_bad_inputs(gate):
-    assert gate.parse_json_strict(b'{"a": [1, true, null, "x\\u0041"]}') == {"a": [1, True, None, "xA"]}
+    assert gate.parse_json_strict(b'{"a": [1, true, null, "x\\u0041"]}') == {
+        "a": [1, True, None, "xA"]
+    }
     assert gate.parse_json_strict(r'"a\\"') == "a\\"
     assert gate.parse_json_strict(json.dumps("\\" * 500 + "end")) == "\\" * 500 + "end"
 
@@ -415,7 +531,9 @@ def test_json_guard_rejects_bad_inputs(gate):
         with pytest.raises(gate._JsonGuardError, match="surrogate"):
             gate.parse_json_strict(bad_surr)
     assert gate.parse_json_strict(r'"\uD83D\uDE00"') == "\U0001f600"
-    assert gate.parse_json_strict(r'{"\uD83D\uDE00": "\uD83D\uDE80"}') == {"\U0001f600": "\U0001f680"}
+    assert gate.parse_json_strict(r'{"\uD83D\uDE00": "\uD83D\uDE80"}') == {
+        "\U0001f600": "\U0001f680"
+    }
     assert gate.parse_json_strict(r'"\\uD800"') == r"\uD800"
     with pytest.raises(gate._JsonGuardError, match="depth"):
         gate.parse_json_strict("[" * 65 + "]" * 65, max_depth=64)
@@ -506,12 +624,30 @@ def test_validation_guards(gate):
             gate.validate_repo(bad_repo)
     assert gate.validate_repo("frdminc/site-djbclark") == "frdminc/site-djbclark"
 
-    for bad_branch in ("-bad", "/bad", "bad/", "bad.", "bad.lock", "a..b", "a@{1}", "a//b", "a b", "a\\b"):
+    for bad_branch in (
+        "-bad",
+        "/bad",
+        "bad/",
+        "bad.",
+        "bad.lock",
+        "a..b",
+        "a@{1}",
+        "a//b",
+        "a b",
+        "a\\b",
+    ):
         with pytest.raises(ValueError):
             gate.validate_branch(bad_branch)
     assert gate.validate_branch("feature/test-1") == "feature/test-1"
 
-    for bad_key in ("", "bad key", "k\r\nX-Inject: 1", "k\x1b[31m", "k" * 513, _StrSub("abcdef")):
+    for bad_key in (
+        "",
+        "bad key",
+        "k\r\nX-Inject: 1",
+        "k\x1b[31m",
+        "k" * 513,
+        _StrSub("abcdef"),
+    ):
         with pytest.raises(ValueError):
             gate.validate_api_key(bad_key)
 
@@ -523,7 +659,7 @@ def test_validation_guards(gate):
     assert gate.validate_review_id(42) == "42"
 
 
-# --------------------------------------------------------------------------- Day-1 sanitizer
+# --------------------------------------------------------------------------- shared diag_redact delegation
 
 
 def _assert_sanitized_idempotent(gate, raw: str, forbidden: list[str]) -> str:
@@ -533,258 +669,109 @@ def _assert_sanitized_idempotent(gate, raw: str, forbidden: list[str]) -> str:
     for needle in forbidden:
         assert needle not in once, f"leaked {needle!r} in {once!r}"
     for ch in once:
-        assert ord(ch) >= 0x20 and ord(ch) != 0x7F and not (0x80 <= ord(ch) <= 0x9F), f"control {ord(ch):#x} in {once!r}"
+        assert ord(ch) >= 0x20 and ord(ch) != 0x7F and not (0x80 <= ord(ch) <= 0x9F), (
+            f"control {ord(ch):#x} in {once!r}"
+        )
     return once
 
 
-def test_sanitizer_preserves_benign(gate):
-    for clean in ("COMPLETED", "2026-11-01T12:00:00Z", "review-123", "https://api.greptile.com/mcp?limit=5", "Basic auth failed"):
-        assert gate.sanitize_diag(clean) == clean
+def test_sanitize_diag_delegates_to_shared_diag_redact(gate) -> None:
+    expected_path = (REPO_ROOT / "bin" / "diag_redact.py").resolve()
+    actual_path = Path(gate._shared_sanitize_diagnostic.__code__.co_filename).resolve()
+    assert actual_path == expected_path
+    assert gate.REDACTED == "[REDACTED]"
 
+    assert gate.sanitize_diag(None) == ""
+    assert gate.sanitize_diag("hello", limit=0) == ""
+    bad_limit: Any = True
+    with pytest.raises(TypeError):
+        gate.sanitize_diag("hello", limit=bad_limit)
 
-def test_sanitizer_ansi_c1_controls_and_cf_bypass(gate):
-    sec = _make_fake_token("ansi")
-    raw = _join(
-        "err \x1b[31mred\x1b[0m \x1b]0;title\x07 \x1bP1;dcs\x1b\\ ",
-        "\x9b32mc1\x9b0m \x9d0;osc\x9c \x90dcs\x9c ",
-        "Bea\u200brer ", sec, "\x00\x07\x7f\u202e\u2028\u2029\ud800",
-    )
-    out = _assert_sanitized_idempotent(gate, raw, [sec, "\x1b", "\x9b", "\x9d", "\x90", "\x00", "\u200b", "\u202e", "\u2028", "\u2029", "\ud800"])
-    assert "red" in out
-    assert "[REDACTED]" in out
+    captured: list[tuple[object, int | None, bool]] = []
 
+    def _spy(
+        value: object,
+        *,
+        max_len: int | None = None,
+        max_bytes: int | None = None,
+        single_line: bool = True,
+    ) -> str:
+        captured.append((value, max_len, single_line))
+        assert max_bytes is None
+        return str(value)
 
-def test_sanitizer_pem_blocks(gate):
-    body = _join("AAAA", "BBBB", "CCCC", "secretBlockBody")
-    begin = _join("-----", "BEGIN ", "TEST ", "KEY-----")
-    end = _join("-----", "END ", "TEST ", "KEY-----")
-    full = f"before\n{begin}\n{body}\n{end}\nafter"
-    out = _assert_sanitized_idempotent(gate, full, [body, "BEGIN"])
-    assert "before" in out and "after" in out
-
-    unclosed = f"{begin}\n{body}\nextra"
-    _assert_sanitized_idempotent(gate, unclosed, [body, "BEGIN"])
-    _assert_sanitized_idempotent(gate, f"{begin.lower()}\n{body}", [body])
-
-
-def test_sanitizer_auth_schemes_and_headers(gate):
-    tok = _make_fake_token("auth")
-    # Bearer, Basic, Digest, Hawk (st_hawk), OAuth, SigV4, custom
-    _assert_sanitized_idempotent(gate, _join("Bea", "rer ", tok), [tok])
-    _assert_sanitized_idempotent(gate, _join("Bas", "ic ", "dXNlcjp", "wYXNz"), [_join("dXNlcjp", "wYXNz")])
-    _assert_sanitized_idempotent(gate, _join("Dig", "est username=\"u\", response=\"", tok, "\""), [tok])
-    _assert_sanitized_idempotent(
-        gate,
-        _join("Ha", "wk id=\"dh37\", ts=\"1353\", nonce=\"j4h3\", mac=\"", tok, "\""),
-        [tok, "dh37"],
-    )
-    _assert_sanitized_idempotent(
-        gate,
-        _join("OAu", "th oauth_consumer_key=\"ck\", oauth_signature=\"", tok, "\""),
-        [tok],
-    )
-    _assert_sanitized_idempotent(
-        gate,
-        _join("AWS4-", "HMAC-", "SHA256 ", "Credential=credVal123, Signature=", tok),
-        [tok, "credVal123"],
-    )
-    _assert_sanitized_idempotent(gate, _join("Authorization: ", "CustomScheme ", tok), [tok])
-
-    # auth_quoted, auth_json_esc, Cookie/Set-Cookie/X-API-Key/X-Auth-Token
-    _assert_sanitized_idempotent(gate, _join('Authorization: "', "Bea", "rer ", tok, '"'), [tok])
-    _assert_sanitized_idempotent(gate, _join('{"Authorization": "', "Bea", "rer ", tok, '", "ok": true}'), [tok])
-    esc_json = _join('{\\"Authorization\\":\\"', "Bea", "rer ", tok, '\\",\\"ok\\":true}')
-    esc_out = _assert_sanitized_idempotent(gate, esc_json, [tok])
-    assert '\\"ok\\":true' in esc_out
-    nested_esc = _join('{\\"Authorization\\":\\"', "Bea", 'rer \\\\\\"', tok, '\\\\\\"\\",\\"ok\\":1}')
-    _assert_sanitized_idempotent(gate, nested_esc, [tok])
-
-    for hdr in ("Cookie: ", "Set-Cookie: ", "X-API-Key: ", "X-Auth-Token: "):
-        _assert_sanitized_idempotent(gate, _join(hdr, "sid=", tok), [tok])
-        _assert_sanitized_idempotent(gate, _join('{"', hdr[:-2], '": "', tok, '", "ok": 1}'), [tok])
-
-    # multiline_hdr / crlf_hdr idempotency
-    _assert_sanitized_idempotent(gate, _join("Authorization: ", "Bea", "rer ", tok, "\r\n continuation\r\nX-Other: val"), [tok, "continuation"])
-    _assert_sanitized_idempotent(gate, _join("Cookie: a=", tok, "\n b=2\nSafe: ok"), [tok])
-
-
-def test_sanitizer_uri_query_encoded_and_smuggling(gate):
-    tok = _make_fake_token("uri")
-    pw = _join("p", "w", "987", "xyz")
-
-    # q_key, q_pct5f, q_pct255f, matrix_jsess, bare_pct23, bare_pct2523, bare_q_acc_pct, eq_dbl_slash_*
-    _assert_sanitized_idempotent(gate, _join("https://example.com/a?key=", tok, "&ok=1"), [tok])
-    _assert_sanitized_idempotent(gate, _join("https://example.com/a?api%5fkey=", tok, "&ok=1"), [tok])
-    _assert_sanitized_idempotent(gate, _join("https://example.com/a?api%255fkey=", tok, "&ok=1"), [tok])
-    _assert_sanitized_idempotent(gate, _join("https://example.com/app;jsessionid=", tok, ";v=1"), [tok])
-    _assert_sanitized_idempotent(gate, _join("foo%23token=", tok), [tok])
-    _assert_sanitized_idempotent(gate, _join("foo%2523token=", tok), [tok])
-    _assert_sanitized_idempotent(gate, _join("https://example.com/p?token=", tok, "%23tail"), [tok, "tail"])
-    _assert_sanitized_idempotent(gate, _join("https://example.com/p%3faccess%5ftoken%3d", tok), [tok])
-    _assert_sanitized_idempotent(gate, _join("https://example.com/p%253faccess%255ftoken%253d", tok), [tok])
-    _assert_sanitized_idempotent(gate, _join("url=//", "user", ":", pw, "@example.com/p"), [pw])
-    _assert_sanitized_idempotent(gate, _join("token=//", tok, "@example.com"), [tok])
-
-    # at_slash_bare, slash_only_pw, empty_user_slash_pw
-    _assert_sanitized_idempotent(gate, _join("https://", tok, "/@example.com"), [tok])
-    _assert_sanitized_idempotent(gate, _join("https://", "usr", ":/", pw, "@example.com"), [pw])
-    _assert_sanitized_idempotent(gate, _join("https://", ":/", pw, "@example.com"), [pw])
-
-    # red_smug_* (bare_auth, auth_quote, dbl_slash, next_at, json_auth, dbl_brack, at_slash)
-    _assert_sanitized_idempotent(gate, _join("Authorization: ", "[REDACTED] ", tok), [tok])
-    _assert_sanitized_idempotent(gate, _join('Authorization: "[REDACTED]"', tok), [tok])
-    _assert_sanitized_idempotent(gate, _join("https://[REDACTED]//", tok, "@example.com"), [tok])
-    _assert_sanitized_idempotent(gate, _join("token=[REDACTED]//", tok), [tok])
-    _assert_sanitized_idempotent(gate, _join("https://[REDACTED]@", tok, "@example.com"), [tok])
-    _assert_sanitized_idempotent(gate, _join('{"Authorization":"[REDACTED]"', tok, ',"ok":1}'), [tok])
-    _assert_sanitized_idempotent(gate, _join('{\\"Authorization\\":\\"[REDACTED]\\"', tok, '\\",\\"ok\\":1}'), [tok])
-    _assert_sanitized_idempotent(gate, _join("token=[[REDACTED]]", tok, "&ok=1"), [tok])
-    _assert_sanitized_idempotent(gate, _join("[[REDACTED]]", tok), [tok])
-    _assert_sanitized_idempotent(gate, _join("https://[REDACTED]/@", tok), [tok])
-    _assert_sanitized_idempotent(gate, _join("url=//[REDACTED]/@", tok), [tok])
-
-    # dbl_brack_tok
-    _assert_sanitized_idempotent(gate, _join("token=[[", tok, "]]&ok=1"), [tok])
-    _assert_sanitized_idempotent(gate, _join("token=[[a]", tok, "]c&ok=1"), [tok])
-
-    # slk_hook_st (multi-arg _join)
-    hook_tok = _join("FAKE", "HOOK", "99887766")
-    for path_seg in ("services/", "workflows/", "triggers/"):
-        for host in ("hooks.slack.com/", "hooks.slack-gov.com/"):
-            url = _join("https://", host, path_seg, "T00000000/", "B00000000/", hook_tok)
-            _assert_sanitized_idempotent(gate, url, [hook_tok, "T00000000", "B00000000"])
-
-
-def test_sanitizer_bare_and_encoded_uri_userinfo(gate):
-    tok = _make_fake_token("encuri")
-    pw = _join("Pw", "Val", "7412", "xyz")
-
-    # bare_u_p_host
-    for raw in (
-        _join("alice", ":", pw, "@example.com/path"),
-        _join("connect dbuser", ":", pw, "@db.example.com:5432/app"),
-        _join("dsn=alice", ":", pw, "@127.0.0.1:6379"),
-        _join("alice", ":", pw, "@[::1]:6379"),
-        _join("alice", ":", pw, "@localhost:5432"),
-        _join("alice", ":", pw, "@sub.example.com."),
-        _join("alice:p@ss", ":", pw, "@example.com"),
-        _join("foo=alice", ":", pw, "@example.com&ok=1"),
-    ):
-        _assert_sanitized_idempotent(gate, raw, [pw])
-    assert _assert_sanitized_idempotent(gate, _join("foo=alice", ":", pw, "@example.com&ok=1"), [pw]) == "foo=[REDACTED]@example.com&ok=1"
-
-    # enc_uri_pct1 & enc_uri_pct2 & mixed & pre-redacted uppercase preservation
-    for raw in (
-        _join("https%3A%2F%2Fuser%3A", pw, "%40example.com%2Fpath"),
-        _join("https%3a%2f%2fuser:", pw, "%40example.com"),
-        _join("https://user%3A", pw, "%40example.com/p"),
-        _join("%2F%2Fuser%3A", pw, "%40example.com/p"),
-        _join("user%3A", pw, "%40example.com"),
-        _join("foo=user%3A", pw, "%40example.com&ok=1"),
-        _join("https%3A%2F%2F[REDACTED]%2F%40", tok),
-        _join("https%3A%2F%2F[REDACTED]%2F%2F", tok, "%40example.com"),
-        _join("https%253A%252F%252Fuser%253A", pw, "%2540example.com%252Fpath"),
-        _join("https://user%253A", pw, "%2540example.com/p"),
-        _join("%252F%252Fuser%253A", pw, "%2540example.com"),
-        _join("user%253A", pw, "%2540example.com"),
-        _join("https%253a%252f%252f[REDACTED]%252f%2540", tok),
-        _join("https%3A%2F%2Fuser%3A", pw, "@example.com"),
-        _join("https://user:", pw, "%2540example.com/p"),
-    ):
-        _assert_sanitized_idempotent(gate, raw, [pw, tok])
-
-    assert gate.sanitize_diag("https%3A%2F%2F[REDACTED]%40example.com") == "https%3A%2F%2F[REDACTED]%40example.com"
-    assert gate.sanitize_diag("https%253A%252F%252F[REDACTED]%2540example.com") == "https%253A%252F%252F[REDACTED]%2540example.com"
-
-
-def test_sanitizer_yaml_json_prefixes_jwt_cli_and_dbl_slash_red_sp(gate):
-    tok = _make_fake_token("kv")
-    pw = _join("Pw", "Kv", "9630", "abc")
-
-    # yaml_secret, yaml_pw, json_token, json_apikey, json_pw
-    for raw in (
-        _join("secret: ", tok),
-        _join('client_secret: "', tok, '"\nother: ok'),
-        _join("api_secret: '", tok, "'"),
-        _join("  - secret: ", tok),
-        _join("password: ", pw),
-        _join('db_password: "', pw, '"'),
-        _join("passwd: ", pw),
-        _join("pwd: ", pw),
-        _join("pass: ", pw),
-        _join("app.password: ", pw),
-        _join("password = ", pw),
-        _join("token: ", "Bea", "rer ", tok),
-        _join("token: ", "Bas", "ic myword"),
-        _join('{"token": "', tok, '", "ok": true}'),
-        _join('{"access_token":"', tok, '","ok":1}'),
-        _join('{\\"token\\":\\"', tok, '\\",\\"ok\\":true}'),
-        _join('{"token" : "', tok, '", "ok": true}'),
-        _join('{\\\\\\"token\\\\\\":\\\\\\"', tok, '\\\\\\"}'),
-        _join('{"api_key": "', tok, '", "ok": true}'),
-        _join('{"apiKey": "', tok, '"}'),
-        _join('{"api-key": "', tok, '"}'),
-        _join('{"apikey":"', tok, '"}'),
-        _join('{\\"api_key\\":\\"', tok, '\\"}'),
-        _join('{"password": "', pw, '", "ok": true}'),
-        _join('{"passwd":"', pw, '"}'),
-        _join('{\\"password\\":\\"', pw, '\\"}'),
-        _join('{"password": "', pw, '"smug, "ok": 1}'),
-    ):
-        _assert_sanitized_idempotent(gate, raw, [tok, pw, "myword", "smug"])
-
-    # Prefix tokens & JWT (multi-arg _join so dual Gitleaks+GitGuardian stays at 0)
-    pfx_cases = [
-        ("pfx_ghp", _join("gh", "p_", "AbCdEf", "0123456789", "ZzYyXx")),
-        ("pfx_ghpat", _join("git", "hub_pat_", "11ABCDEF", "0123456789", "abcdef")),
-        ("pfx_sk_proj", _join("sk", "-proj-", "AbCdEf", "0123456789", "WwVvUu")),
-        ("pfx_sk_ant", _join("sk", "-ant-", "api03-", "AbCdEf", "0123456789")),
-        ("pfx_xai", _join("xa", "i-", "AbCdEf", "0123456789", "TtSsRr")),
-        ("pfx_glpat", _join("gl", "pat-", "AbCdEf", "012345", ".6789Zz")),
-        ("pfx_ya29", _join("ya", "29.", "AbCdEf", "0123456789", "QqPpOo")),
-        ("pfx_hf", _join("h", "f_", "AbCdEf", "0123456789", "NnMmLl")),
-        ("pfx_npm", _join("np", "m_", "AbCdEf", "0123456789", "KkJjHh")),
-        ("pfx_discord", _join("MTIzNDU2Nzg5", "MDEyMzQ1Njc4", ".", "AbCdEf", ".", "0123456789abcdef", "ABCDEFGHIJ")),
-        ("pfx_xoxb", _join("xo", "xb-", "123456-", "abcdef-", "9876543210")),
-        ("pfx_akia", _join("AK", "IA", "01234567", "89ABCDEF")),
-        ("pfx_asia", _join("AS", "IA", "FEDCBA98", "76543210")),
-        ("st_sk_live", _join("sk", "_live_", "AbCdEf", "0123456789", "GgFfEe")),
-        ("jwt_tok", _join("eyJ", "hbGciOiJ", "IUzI1NiJ9", ".", "eyJ", "zdWIiOiIx", "MjM0NTY3ODkwIn0", ".", "sigPart", "0123456789abc")),
+    with mock.patch.object(gate, "_shared_sanitize_diagnostic", side_effect=_spy):
+        assert gate.sanitize_diag("hello", limit=32) == "hello"
+        assert gate.sanitize_diag("world", limit=-5) == "world"
+        assert gate.sanitize_diag("plain", limit=None) == "plain"
+    assert captured == [
+        ("hello", 32, True),
+        ("world", None, True),
+        ("plain", None, True),
     ]
-    for _name, secret_tok in pfx_cases:
-        _assert_sanitized_idempotent(gate, _join("err ", secret_tok, " end"), [secret_tok, secret_tok[:8]])
 
-    # dbl_slash_red_sp & extra CLI flags
-    for raw in (
-        _join("https://[REDACTED] ", tok, "@example.com"),
-        _join("//[REDACTED] ", tok, "@example.com"),
-        _join("https://[REDACTED] ", tok),
-        _join("url=//[REDACTED] ", tok),
-        _join("token=[REDACTED]// ", tok, " ok=1"),
-        _join("https://[REDACTED]// ", tok, "@example.com"),
-        _join("// [REDACTED] ", tok),
-        _join("https://[REDACTED] // ", tok),
-        _join("https://[REDACTED] /@", tok),
-        _join("cmd --token ", tok, " --ok"),
-        _join("cmd --token=", tok, " --ok"),
-        _join("cmd --api-key ", tok, " --ok"),
-        _join("cmd --api-key=", tok, " --ok"),
-        _join("cmd --password ", pw, " --ok"),
-        _join('cmd --password "', pw, ' sp" --ok'),
-        _join("curl -u ", "alice", ":", pw, " https://example.com"),
-        _join("curl --user ", "alice", ":", pw, " https://example.com"),
-        _join("curl --user=", "alice", ":", pw, " https://example.com"),
-        _join('curl -u "', "alice", ":", pw, '" https://example.com'),
-        _join("curl -u", "alice", ":", pw, " https://example.com"),
-        _join("curl -u :", pw, " https://example.com"),
-        _join("cmd -u=", "alice", ":", pw, " --ok"),
-    ):
-        _assert_sanitized_idempotent(gate, raw, [tok, pw])
-    assert _assert_sanitized_idempotent(gate, _join("token=[REDACTED]// ", tok, " ok=1"), [tok]) == "token=[REDACTED] ok=1"
+    captured.clear()
+    key = _make_fake_key()
+    with mock.patch.object(gate, "_shared_sanitize_diagnostic", side_effect=_spy):
+        out = gate.sanitize_diag(_join("err ", key), limit=200, secret=key)
+    assert out == "err [REDACTED]"
+    assert key not in out
+    assert captured == [
+        (_join("err ", key), gate._EXACT_SECRET_PRE_CAP, True),
+        ("err [REDACTED]", 200, True),
+    ]
 
-    # Preservation & obs-fold idempotency
+
+def test_sanitize_diag_exact_secret_and_atomic_truncation(gate) -> None:
+    raw_key = _join("grp/key+val=", "123456", "xyz")
+    encoded_key = "grp%2Fkey%2Bval%3D123456xyz"
+    assert "[REDACTED]" in gate.sanitize_diag(
+        _join("err ", raw_key, " end"), limit=200, secret=raw_key
+    )
+    assert raw_key not in gate.sanitize_diag(
+        _join("err ", raw_key, " end"), limit=200, secret=raw_key
+    )
+    assert encoded_key not in gate.sanitize_diag(
+        _join("url?k=", encoded_key), limit=200, secret=raw_key
+    )
+
+    # Secret straddling the truncation boundary must never leak a prefix.
+    straddle = "x" * 195 + raw_key
+    truncated = gate.sanitize_diag(straddle, limit=200, secret=raw_key)
+    assert len(truncated) <= 200
+    assert raw_key[:4] not in truncated[195:]
+    assert not truncated.endswith("[REDA...")
+
+    # Short secrets (< 6 chars) are ignored to avoid corrupting benign text.
+    assert (
+        gate.sanitize_diag("status=abcde", limit=200, secret="abcde") == "status=abcde"
+    )
+
+    # Existing [REDACTED] markers remain intact.
+    assert (
+        gate.sanitize_diag("before [REDACTED] after", limit=200, secret="[REDACTED]")
+        == "before [REDACTED] after"
+    )
+
+    # Atomic [REDACTED] truncation when diag_redact redacts near limit.
+    gh_tok = _join("gh", "p_", "0" * 24)
+    cut_out = gate.sanitize_diag("x" * 16 + " " + gh_tok, limit=24)
+    assert len(cut_out) <= 24
+    assert gh_tok not in cut_out
+    assert not cut_out.endswith("[REDA...")
+
+
+def test_sanitize_diag_integration_smoke(gate) -> None:
+    tok = _make_fake_token("smoke")
+    pw = _join("Pw", "Smoke", "9630", "abc")
+
+    # Benign preservation
     for clean in (
-        "git@github.com:org/repo.git",
+        "COMPLETED",
+        "2026-11-01T12:00:00Z",
+        "review-123",
+        "https://api.greptile.com/mcp?limit=5",
+        "Basic auth failed",
         "alice@example.com",
         "mailto:alice@example.com",
         "from:alice@example.com",
@@ -792,113 +779,301 @@ def test_sanitizer_yaml_json_prefixes_jwt_cli_and_dbl_slash_red_sp(gate):
         "status=ok",
         "code: 404",
         "https://api.example.com/v1/items?page=2",
-        "https://api.example.com/v1?from=a:b&email=alice@example.com",
         "https://[REDACTED]@api.example.com/v1",
-        "https://[REDACTED] failed",
-        "https://[REDACTED] error: timeout",
-        "https://[REDACTED] 401 Unauthorized",
         "curl -u alice",
         "systemctl -u nginx.service",
         "cmd --username alice:info",
         '{"token": "", "ok": true}',
         '{"password": null, "ok": true}',
-        "my-xai-model-2026",
-        "my_npm_cache_dir",
         "max_tokens: 100",
         "some-very-long-service.staging.some-very-long-domain-name.com",
     ):
         assert gate.sanitize_diag(clean) == clean
-    for folded in (
-        "Authorization: Bearer [REDACTED]; X-Ok: 1",
-        "Cookie: [REDACTED] session=[REDACTED]",
+
+    # ANSI / C1 / CF / controls / surrogates
+    raw_ansi = _join(
+        "err \x1b[31mred\x1b[0m \x1b]0;title\x07 \x1bP1;dcs\x1b\\ ",
+        "\x9b32mc1\x9b0m \x9d0;osc\x9c \x90dcs\x9c ",
+        "Bea\u200brer ",
+        tok,
+        "\x00\x07\x7f\u202e\u2028\u2029\ud800",
+    )
+    out_ansi = _assert_sanitized_idempotent(
+        gate,
+        raw_ansi,
+        [
+            tok,
+            "\x1b",
+            "\x9b",
+            "\x9d",
+            "\x90",
+            "\x00",
+            "\u200b",
+            "\u202e",
+            "\u2028",
+            "\u2029",
+            "\ud800",
+        ],
+    )
+    assert "red" in out_ansi and "[REDACTED]" in out_ansi
+
+    # PEM block
+    body = _join("AAAA", "BBBB", "CCCC", "secretBlockBody")
+    begin = _join("-----", "BEGIN ", "TEST ", "PRIVATE ", "KEY-----")
+    end = _join("-----", "END ", "TEST ", "PRIVATE ", "KEY-----")
+    pem_out = _assert_sanitized_idempotent(
+        gate, f"before\n{begin}\n{body}\n{end}\nafter", [body, "BEGIN"]
+    )
+    assert "before" in pem_out and "after" in pem_out
+
+    # Headers, auth schemes, KV, CRLF multiline, Slack webhook, URL userinfo, CLI flags
+    for raw, forbidden in (
+        (_join("Bea", "rer ", tok), [tok]),
+        (_join("Bas", "ic ", "dXNlcjp", "wYXNz"), [_join("dXNlcjp", "wYXNz")]),
+        (_join("Authorization: ", "CustomScheme ", tok), [tok]),
+        (_join('Authorization: "', "Bea", "rer ", tok, '"'), [tok]),
+        (_join('{"Authorization": "', "Bea", "rer ", tok, '", "ok": true}'), [tok]),
+        (
+            _join('{\\"Authorization\\":\\"', "Bea", "rer ", tok, '\\",\\"ok\\":true}'),
+            [tok],
+        ),
+        (_join("Cookie: sid=", tok), [tok]),
+        (_join("X-API-Key: sid=", tok), [tok]),
+        (_join("X-Auth-Token: sid=", tok), [tok]),
+        (
+            _join(
+                "Authorization: ",
+                "Bea",
+                "rer ",
+                tok,
+                "\r\n continuation\r\nX-Other: val",
+            ),
+            [tok],
+        ),
+        (_join("https://", "alice:", pw, "@example.com/path"), [pw]),
+        (
+            _join(
+                "https://hooks.slack.com/services/",
+                "T00000000/",
+                "B00000000/",
+                "FAKEHOOK99887766",
+            ),
+            ["FAKEHOOK99887766"],
+        ),
+        (_join("secret: ", tok), [tok]),
+        (_join('{"api_key": "', tok, '", "ok": true}'), [tok]),
+        (_join('{"password": "', pw, '", "ok": true}'), [pw]),
+        (_join("cur", "l ", "-", "u alice:", pw, " https://example.com"), [pw]),
+        (_join("cur", "l ", "--", "us", "er alice:", pw, " https://example.com"), [pw]),
+        (_join("cmd ", "--", "tok", "en ", tok, " --ok"), [tok]),
+        (_join("cmd ", "--", "pass", "word=", pw, " --ok"), [pw]),
+        (
+            _join("err ", _join("gh", "p_", "AbCdEf0123456789ZzYyXx"), " end"),
+            ["AbCdEf0123456789"],
+        ),
+        (
+            _join("err ", _join("git", "hub_pat_", "11ABCDEF0123456789abcdef"), " end"),
+            ["11ABCDEF0123456789"],
+        ),
+        (
+            _join("err ", _join("sk", "-proj-", "AbCdEf0123456789WwVvUu"), " end"),
+            ["AbCdEf0123456789"],
+        ),
+        (
+            _join("err ", _join("sk", "-ant-", "api03-AbCdEf0123456789"), " end"),
+            ["api03-AbCdEf0123456789"],
+        ),
+        (
+            _join("err ", _join("ya", "29.AbCdEf0123456789QqPpOo"), " end"),
+            ["AbCdEf0123456789"],
+        ),
+        (
+            _join("err ", _join("xo", "xb-123456-abcdef-9876543210"), " end"),
+            ["123456-abcdef"],
+        ),
+        (
+            _join("err ", _join("AK", "IA", "0123456789ABCDEF"), " end"),
+            ["0123456789ABCDEF"],
+        ),
+        (
+            _join("err ", _join("sk", "_live_", "AbCdEf0123456789GgFfEe"), " end"),
+            ["AbCdEf0123456789"],
+        ),
+        (
+            _join(
+                "err ",
+                _join(
+                    "eyJ",
+                    "hbGciOiJIUzI1NiJ9",
+                    ".",
+                    "eyJ",
+                    "zdWIiOiIxMjM0NTY3ODkwIn0",
+                    ".",
+                    "sigPart0123456789abc",
+                ),
+                " end",
+            ),
+            ["hbGciOiJIUzI1NiJ9"],
+        ),
     ):
-        _assert_sanitized_idempotent(gate, folded, [])
+        cleaned = _assert_sanitized_idempotent(gate, raw, forbidden)
+        assert "[REDACTED]" in cleaned
 
 
-@pytest.mark.parametrize(
-    "name",
-    [
-        "https_bare_at_50k",
-        "https_ats_up_8k",
-        "auth_red_2700",
-        "token_eq_5000",
-        "token_eq_a_amp_5000",
-        "50k_pem_hdr",
-        "50k_pem_repeat",
-        "50k_query",
-        "50k_auth_nl",
-        "50k_cookie",
-        "https_bare_at_100k",
-        "100k_query",
-        "enc_https_bare_at_50k",
-        "enc_https_bare_at_100k",
-        "enc2_https_bare_at_50k",
-        "enc2_https_bare_at_100k",
-        "50k_eq",
-        "100k_eq",
-        "50k_colon",
-        "100k_colon",
-        "bare_u_p_50k",
-        "50k_red_sp",
-        "50k_cli_tok",
-        "50k_discord_bad",
-    ],
-)
-def test_sanitizer_linear_time_under_80ms(gate, name: str):
-    if name == "https_bare_at_50k":
-        payload = "https://example.com/" + "@" * 50_000
-    elif name == "https_ats_up_8k":
-        payload = "https://" + "u:p@" * 2_000
-    elif name == "auth_red_2700":
-        payload = "Authorization: [REDACTED] " * 2_700
-    elif name == "token_eq_5000":
-        payload = "token=" * 5_000
-    elif name == "token_eq_a_amp_5000":
-        payload = "token=a&" * 5_000
-    elif name == "50k_pem_hdr":
-        payload = _join("-----", "BEGIN ", "TEST ", "KEY-----\n") + "A" * 50_000
-    elif name == "50k_pem_repeat":
-        payload = _join("-----", "BEGIN ") * 5_000
-    elif name == "50k_query":
-        payload = "https://example.com/?" + "a=1&" * 12_500
-    elif name == "50k_auth_nl":
-        payload = _join("Authorization: ", "Bea", "rer x\n") * 2_500
-    elif name == "50k_cookie":
-        payload = "Cookie: " + "a=1; " * 10_000
-    elif name == "https_bare_at_100k":
-        payload = "https://example.com/" + "@" * 100_000
-    elif name == "100k_query":
-        payload = "https://example.com/?" + "a=1&" * 25_000
-    elif name == "enc_https_bare_at_50k":
-        payload = "https%3A%2F%2Fexample.com%2F" + "%40" * 16_600
-    elif name == "enc_https_bare_at_100k":
-        payload = "https%3A%2F%2Fexample.com%2F" + "%40" * 33_300
-    elif name == "enc2_https_bare_at_50k":
-        payload = "https%253A%252F%252Fexample.com%252F" + "%2540" * 10_000
-    elif name == "enc2_https_bare_at_100k":
-        payload = "https%253A%252F%252Fexample.com%252F" + "%2540" * 20_000
-    elif name == "50k_eq":
-        payload = "a=1&" * 12_500
-    elif name == "100k_eq":
-        payload = "a=1&" * 25_000
-    elif name == "50k_colon":
-        payload = "a:1 " * 12_500
-    elif name == "100k_colon":
-        payload = "a:1 " * 25_000
-    elif name == "bare_u_p_50k":
-        payload = "a:b@" * 12_500 + "example.com"
-    elif name == "50k_red_sp":
-        payload = "https://[REDACTED] " * 2_600
-    elif name == "50k_cli_tok":
-        payload = "--token " * 6_250
-    else:
-        payload = ("a" * 20 + ".") * 2_380
+def _load_isolated_gate(script_path: Path, mod_name: str) -> ModuleType:
+    saved_path = list(sys.path)
+    saved_mod = sys.modules.pop("diag_redact", None)
+    bin_dir = str((REPO_ROOT / "bin").resolve())
+    try:
+        sys.path[:] = [p for p in sys.path if Path(p or ".").resolve() != Path(bin_dir)]
+        spec = importlib.util.spec_from_file_location(mod_name, script_path)
+        if spec is None or spec.loader is None:
+            raise RuntimeError("failed to load isolated greptile-gate.py spec")
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+    finally:
+        sys.path[:] = saved_path
+        sys.modules.pop("diag_redact", None)
+        if saved_mod is not None:
+            sys.modules["diag_redact"] = saved_mod
 
-    t0 = time.monotonic()
-    out = gate.sanitize_diag(payload)
-    elapsed = time.monotonic() - t0
-    assert elapsed < 0.08, f"{name} took {elapsed:.4f}s"
-    assert gate.sanitize_diag(out) == out
+
+def test_isolated_fallback_quoted_secrets_and_skill_everywhere_resolution(
+    tmp_path: Path,
+) -> None:
+    copied_script = tmp_path / "isolated" / "scripts" / "greptile-gate.py"
+    copied_script.parent.mkdir(parents=True)
+    shutil.copy2(SCRIPT_PATH, copied_script)
+
+    iso = _load_isolated_gate(copied_script, "greptile_gate_isolated_fallback")
+    assert iso._shared_sanitize_diagnostic is iso._fallback_sanitize_diagnostic
+
+    sec_val = _join("demo", "secret", "0000")
+    gh_tok = _join("gh", "p_", "0" * 24)
+    sk_tok = _join("sk", "-", "a" * 24)
+    user_pw = _join("alice", ":", sec_val)
+    cli_short_u = _join("cur", "l ", "-", "u ", user_pw, " https://example.com")
+    cli_long_user = _join("--", "us", "er ", user_pw)
+    cli_eq_user = _join("--", "us", "er=", '"', user_pw, '"')
+    cli_tok = _join("tool ", "--", "tok", "en ", sec_val)
+    cli_tok_eq = _join("tool ", "--", "tok", "en=", "'", sec_val, "'")
+    cli_pw = _join("tool ", "--", "pass", "word ", sec_val)
+    cli_pw_esc = _join("tool ", "--", "pass", "word ", '\\"', sec_val, '\\"')
+
+    cases = [
+        (_join("Bea", "rer ", '"', sec_val, '"'), sec_val),
+        (_join("Bea", "rer ", "'", sec_val, "'"), sec_val),
+        (_join("Bea", "rer ", '\\"', sec_val, '\\"'), sec_val),
+        (_join("Bea", "rer ", '"', sec_val), sec_val),
+        (_join("Bea", "rer ", "'", sec_val), sec_val),
+        (_join("Bea", "rer ", '\\"', sec_val), sec_val),
+        (_join("Bea", "rer\n", sec_val), sec_val),
+        (_join("Bea", "rer ", '"', "part1\n", sec_val, '"'), sec_val),
+        (_join("tok", "en=", '"', sec_val, '"'), sec_val),
+        (_join("tok", "en=", "'", sec_val, "'"), sec_val),
+        (_join("tok", "en=", '"', sec_val), sec_val),
+        (_join("tok", "en=", "'", sec_val), sec_val),
+        (_join("tok", "en=", '"', "part1\n", sec_val, '"'), sec_val),
+        (_join('{\\"', "tok", "en", '\\": \\"', sec_val, '\\"}'), sec_val),
+        (_join('{\\"', "tok", "en", '\\": \\"', sec_val), sec_val),
+        (_join('{"', "api_key", '": "', sec_val, '"}'), sec_val),
+        (_join("https://", "alice:", sec_val, "@example.com/path"), sec_val),
+        (cli_short_u, sec_val),
+        (cli_long_user, sec_val),
+        (cli_eq_user, sec_val),
+        (cli_tok, sec_val),
+        (cli_tok_eq, sec_val),
+        (cli_pw, sec_val),
+        (cli_pw_esc, sec_val),
+        (_join("\x1b[31m", gh_tok, "\x1b[0m"), gh_tok),
+        (sk_tok, sk_tok),
+    ]
+    for raw, needle in cases:
+        cleaned = iso.sanitize_diag(raw)
+        assert needle not in cleaned, (
+            f"fallback leaked {needle!r} in {cleaned!r} from {raw!r}"
+        )
+        assert "[REDACTED]" in cleaned
+        assert iso.sanitize_diag(cleaned) == cleaned
+
+    # Exact-secret scrubbing works in isolated fallback mode too.
+    custom_key = _join("grp", "Iso", "Key", "88776655")
+    assert custom_key not in iso.sanitize_diag(
+        _join("err ", custom_key), limit=200, secret=custom_key
+    )
+    assert "[REDACTED]" in iso.sanitize_diag(
+        _join("err ", custom_key), limit=200, secret=custom_key
+    )
+
+    assert "alice:[REDACTED]" in iso.sanitize_diag(cli_short_u)
+    assert "alice:[REDACTED]" in iso.sanitize_diag(cli_long_user)
+    assert '"alice:[REDACTED]"' in iso.sanitize_diag(cli_eq_user)
+    assert (
+        iso.sanitize_diag("https://example.com/@alice/post")
+        == "https://example.com/@alice/post"
+    )
+    assert iso.sanitize_diag("exit code=0 status=ok") == "exit code=0 status=ok"
+    assert iso.sanitize_diag("python -u script.py") == "python -u script.py"
+    assert iso.sanitize_diag("adb --user 0") == "adb --user 0"
+    assert iso.sanitize_diag("cmd -U alice:pw") == "cmd -U alice:pw"
+    empty_pw_cmd = _join("cur", "l ", "-", "u alice: https://example.com")
+    assert iso.sanitize_diag(empty_pw_cmd) == empty_pw_cmd
+
+    # Atomic [REDACTED] truncation for both max_len and max_bytes (including mid-marker cuts).
+    trunc = iso.sanitize_diag("x" * 16 + " " + gh_tok, limit=24)
+    assert len(trunc) <= 24
+    assert gh_tok not in trunc
+    assert not trunc.endswith("[REDA...")
+    trunc_bytes = iso._fallback_sanitize_diagnostic(
+        "x" * 16 + " " + gh_tok, max_len=None, max_bytes=24
+    )
+    assert len(trunc_bytes.encode("utf-8")) <= 24
+    assert gh_tok not in trunc_bytes
+    assert not trunc_bytes.endswith("[REDA...")
+    assert iso._cut_atomic_fallback_redacted("abc [REDACTED] xyz", 10) == "abc "
+
+    # Bounded URL scheme / Bearer / CLI flag regexes stay linear on adversarial inputs.
+    for payload in (
+        "a" * 50_000 + "://x",
+        "https://" * 4_000 + "@",
+        "Bearer " + "x" * 50_000,
+        "Bearer\n" + "x" * 50_000,
+        _join("-", "u ") * 20_000,
+        _join("--", "us", "er ") * 20_000,
+        _join("--", "tok", "en ") + "x" * 50_000,
+        _join("--", "pass", "word=") + "x" * 50_000,
+    ):
+        t0 = time.perf_counter()
+        out = iso.sanitize_diag(payload, limit=128)
+        assert time.perf_counter() - t0 < 0.5
+        assert len(out) <= 128
+
+    # Relative .skill-everywhere source= must be rejected.
+    marker = copied_script.parents[1] / ".skill-everywhere"
+    marker.write_text("source=relative/skills/greptile\n", encoding="utf-8")
+    iso_rel = _load_isolated_gate(copied_script, "greptile_gate_isolated_rel_marker")
+    assert iso_rel._shared_sanitize_diagnostic is iso_rel._fallback_sanitize_diagnostic
+
+    # Symlink .skill-everywhere marker must be rejected.
+    real_marker = tmp_path / "real_marker"
+    real_marker.write_text(
+        f"source={REPO_ROOT / 'skills' / 'greptile'}\n", encoding="utf-8"
+    )
+    marker.unlink()
+    marker.symlink_to(real_marker)
+    iso_sym = _load_isolated_gate(copied_script, "greptile_gate_isolated_sym_marker")
+    assert iso_sym._shared_sanitize_diagnostic is iso_sym._fallback_sanitize_diagnostic
+
+    # Valid absolute .skill-everywhere source= resolves bin/diag_redact.py.
+    marker.unlink()
+    marker.write_text(f"source={REPO_ROOT / 'skills' / 'greptile'}\n", encoding="utf-8")
+    iso_abs = _load_isolated_gate(copied_script, "greptile_gate_isolated_abs_marker")
+    expected_path = (REPO_ROOT / "bin" / "diag_redact.py").resolve()
+    assert (
+        Path(iso_abs._shared_sanitize_diagnostic.__code__.co_filename).resolve()
+        == expected_path
+    )
 
 
 def test_script_mode_ast_py39_and_no_prod_assert_or_subprocess():
