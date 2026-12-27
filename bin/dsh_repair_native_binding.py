@@ -27,7 +27,6 @@ Exit codes:
 
 from __future__ import annotations
 
-import os
 import shutil
 import subprocess
 import sys
@@ -176,6 +175,7 @@ console.log(
     proc = subprocess.run(
         [node, "-e", script, str(bin_js)],
         check=False,
+        timeout=120,
     )
     return int(proc.returncode)
 
@@ -189,8 +189,6 @@ def main() -> int:
     if bin_js is None:
         print(f"[dsh-repair] could not resolve bin.js from {shim}", file=sys.stderr)
         return 1
-    # Ensure the shim's directory (and thus typical agent PATH) wins for node.
-    env_path = os.environ.get("PATH", "")
     print(f"[dsh-repair] probing via {bin_js}")
     return _node_probe_and_repair(bin_js)
 

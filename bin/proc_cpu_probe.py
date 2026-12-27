@@ -53,7 +53,7 @@ def main(argv: list[str] | None = None) -> int:
            "-n", "30", "-o", "cpu", "-stats", "pid,command,cpu"]
     try:
         out = subprocess.run(cmd, capture_output=True, text=True,
-                             timeout=a.samples * (a.interval + 10)).stdout
+                             timeout=a.samples * (a.interval + 10), check=False).stdout
     except (OSError, subprocess.TimeoutExpired) as e:
         print(f"top failed: {e}")
         return EX_TEMPFAIL

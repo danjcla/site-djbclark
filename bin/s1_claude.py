@@ -95,7 +95,7 @@ def repo_scope(cwd: str | None) -> str:
     try:
         result = subprocess.run(
             ["git", "-C", cwd, "rev-parse", "--show-toplevel"],
-            capture_output=True, text=True, timeout=10,
+            capture_output=True, text=True, timeout=10, check=False,
         )
         if result.returncode == 0 and result.stdout.strip():
             return Path(result.stdout.strip()).name
