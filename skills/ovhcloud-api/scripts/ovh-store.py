@@ -570,7 +570,7 @@ def _build_clean_env(source_env: Mapping[str, str] | None = None) -> dict[str, s
     return clean
 
 
-def _resolve_secretspec_binary(clean_env: Mapping[str, str]) -> str:
+def _resolve_store_binary(clean_env: Mapping[str, str]) -> str:
     raw_path = clean_env.get("PATH", "")
     abs_entries = [
         entry for entry in raw_path.split(os.pathsep) if entry and os.path.isabs(entry)
@@ -592,6 +592,9 @@ def _resolve_secretspec_binary(clean_env: Mapping[str, str]) -> str:
     ):
         raise ValueError("sudo-secretspec is not an executable regular file")
     return validated
+
+
+_resolve_secretspec_binary = _resolve_store_binary
 
 
 def _kill_process_group(proc: Any) -> None:
@@ -648,8 +651,8 @@ def _close_quietly(stream: Any) -> None:
             pass
 
 
-def _run_secretspec_set(
-    secretspec_bin: str,
+def _run_store_command(
+    store_bin: str,
     name: str,
     value: str,
     *,
@@ -657,7 +660,7 @@ def _run_secretspec_set(
     timeout: float = DEFAULT_TIMEOUT_SECONDS,
     max_output_bytes: int = MAX_SUBPROCESS_OUTPUT_BYTES,
 ) -> tuple[int, bytes, bytes]:
-    bin_path = _validate_path_env(secretspec_bin, "sudo-secretspec", require_abs=True)
+    bin_path = _validate_path_env(store_bin, "sudo-secretspec", require_abs=True)
     valid_name = _validate_credential_name(name)
     valid_value = _validate_credential_value(valid_name, value)
     timeout_f = _validate_timeout(timeout)
@@ -671,6 +674,7 @@ def _run_secretspec_set(
     argv = [bin_path, "set", valid_name, "--reason", DEFAULT_REASON]
     input_bytes = valid_value.encode("utf-8", errors="strict")
 
+    sel: selectors.BaseSelector | None = None
     proc = subprocess.Popen(
         argv,
         stdin=subprocess.PIPE,
@@ -681,14 +685,14 @@ def _run_secretspec_set(
         start_new_session=True,
         env=dict(env),
     )
-    deadline = time.monotonic() + timeout_f
-    stdout_chunks: list[bytes] = []
-    stderr_chunks: list[bytes] = []
-    stdout_len = 0
-    stderr_len = 0
-    written = 0
-    sel = selectors.DefaultSelector()
     try:
+        deadline = time.monotonic() + timeout_f
+        stdout_chunks: list[bytes] = []
+        stderr_chunks: list[bytes] = []
+        stdout_len = 0
+        stderr_len = 0
+        written = 0
+        sel = selectors.DefaultSelector()
         if proc.stdin is not None:
             if input_bytes:
                 os.set_blocking(proc.stdin.fileno(), False)
@@ -774,11 +778,11 @@ def _run_secretspec_set(
             ) from None
         return rc, b"".join(stdout_chunks), b"".join(stderr_chunks)
     except BaseException:
-        if proc.poll() is None:
-            _kill_process_group(proc)
+        _kill_process_group(proc)
         raise
     finally:
-        sel.close()
+        if sel is not None:
+            sel.close()
         for pipe in (proc.stdin, proc.stdout, proc.stderr):
             _close_quietly(pipe)
 
@@ -845,9 +849,9 @@ def main(
     try:
         timeout_f = _validate_timeout(timeout)
         clean_env = _build_clean_env(env)
-        secretspec_bin = _resolve_secretspec_binary(clean_env)
-        rc, stdout_bytes, stderr_bytes = _run_secretspec_set(
-            secretspec_bin,
+        store_bin = _resolve_store_binary(clean_env)
+        rc, stdout_bytes, stderr_bytes = _run_store_command(
+            store_bin,
             name,
             value,
             env=clean_env,
@@ -870,6 +874,12 @@ def main(
         return 1
 
     if rc != 0:
+        if 1 <= rc <= 255:
+            exit_status = rc
+        elif -127 <= rc <= -1:
+            exit_status = 128 + (-rc)
+        else:
+            exit_status = 1
         raw_err = stderr_bytes.decode("utf-8", errors="replace").strip()
         if not raw_err and stdout_bytes:
             raw_err = stdout_bytes.decode("utf-8", errors="replace").strip()
@@ -879,12 +889,8 @@ def main(
         elif rc < 0:
             print(f"FAILED {name}: terminated by signal {-rc}", file=sys.stderr)
         else:
-            print(f"FAILED {name}: exited with status {rc}", file=sys.stderr)
-        if 1 <= rc <= 255:
-            return rc
-        if -127 <= rc <= -1:
-            return 128 + (-rc)
-        return 1
+            print(f"FAILED {name}: exited with status {exit_status}", file=sys.stderr)
+        return exit_status
 
     # Length only, never the value.
     print(f"OK {name}: stored, len={len(value)}, shape={described}")

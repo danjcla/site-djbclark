@@ -14,6 +14,7 @@ import subprocess
 import sys
 import textwrap
 import time
+from collections.abc import Callable
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from types import ModuleType
@@ -586,6 +587,122 @@ def test_subprocess_broken_pipe_secret_redaction_and_exit_code(tmp_path: Path) -
     assert "[REDACTED]" in err
 
 
+_DEAD_PROC_STATES: frozenset[str] = frozenset({"Z", "X", "x"})
+
+
+def _proc_stat_state_and_pgrp(pid: int) -> tuple[str, int] | None:
+    raw = Path(f"/proc/{pid}/stat").read_text(encoding="ascii", errors="ignore")
+    rparen = raw.rfind(")")
+    if rparen == -1:
+        return None
+    fields = raw[rparen + 2 :].split()
+    if len(fields) < 3:
+        return None
+    return fields[0], int(fields[2])
+
+
+def _pid_missing(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    except PermissionError:
+        return False
+    return False
+
+
+def _is_pid_terminated(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    except PermissionError:
+        return False
+    if Path("/proc").is_dir():
+        try:
+            info = _proc_stat_state_and_pgrp(pid)
+        except (FileNotFoundError, ProcessLookupError):
+            return _pid_missing(pid)
+        except (OSError, ValueError):
+            return False
+        return info is not None and info[0] in _DEAD_PROC_STATES
+    try:
+        res = subprocess.run(
+            ["ps", "-o", "stat=", "-p", str(pid)],
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    state = res.stdout.strip()
+    if res.returncode != 0 and not state:
+        return _pid_missing(pid)
+    return state.startswith("Z")
+
+
+def _is_pgrp_terminated(pgid: int) -> bool:
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return True
+    except PermissionError:
+        return False
+    proc_root = Path("/proc")
+    if proc_root.is_dir():
+        try:
+            entries = list(proc_root.iterdir())
+        except OSError:
+            return False
+        for entry in entries:
+            if not entry.name.isdigit():
+                continue
+            try:
+                info = _proc_stat_state_and_pgrp(int(entry.name))
+            except (FileNotFoundError, ProcessLookupError, ValueError):
+                continue
+            except OSError:
+                return False
+            if (
+                info is not None
+                and info[1] == pgid
+                and info[0] not in _DEAD_PROC_STATES
+            ):
+                return False
+        return True
+    try:
+        res = subprocess.run(
+            ["ps", "-axo", "pgid=,stat="],
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    if res.returncode != 0:
+        return False
+    for line in res.stdout.splitlines():
+        parts = line.split()
+        if len(parts) < 2 or not parts[0].isdigit():
+            continue
+        if int(parts[0]) == pgid and not parts[1].startswith("Z"):
+            return False
+    return True
+
+
+def _wait_until_terminated(check_fn: Callable[[], bool], timeout: float = 1.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while True:
+        if check_fn():
+            return True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.0:
+            return False
+        time.sleep(min(0.02, remaining))
+
+
 def test_subprocess_timeout_kills_process_group(tmp_path: Path) -> None:
     bin_dir = tmp_path / "bin"
     pid_file = tmp_path / "grandchild.pid"
@@ -614,16 +731,9 @@ def test_subprocess_timeout_kills_process_group(tmp_path: Path) -> None:
 
     if pid_file.exists():
         gc_pid = int(pid_file.read_text(encoding="utf-8").strip())
-        deadline = time.monotonic() + 1.0
-        alive = True
-        while time.monotonic() < deadline:
-            try:
-                os.kill(gc_pid, 0)
-            except ProcessLookupError:
-                alive = False
-                break
-            time.sleep(0.05)
-        assert not alive, "grandchild process was not killed with process group"
+        assert _wait_until_terminated(
+            lambda: _is_pid_terminated(gc_pid), timeout=1.0
+        ), "grandchild process was not killed with process group"
 
 
 def test_subprocess_output_cap_kills_flooding_child(tmp_path: Path) -> None:
@@ -768,10 +878,12 @@ def test_kill_process_group_kills_sigterm_ignoring_descendant() -> None:
         try:
             MOD._kill_process_group(proc)
             assert proc.poll() is not None
-            with pytest.raises(ProcessLookupError):
-                os.kill(child_pid, 0)
-            with pytest.raises(ProcessLookupError):
-                os.killpg(proc.pid, 0)
+            assert _wait_until_terminated(
+                lambda: _is_pid_terminated(child_pid), timeout=1.0
+            ), f"descendant pid {child_pid} still alive"
+            assert _wait_until_terminated(
+                lambda: _is_pgrp_terminated(proc.pid), timeout=1.0
+            ), f"process group {proc.pid} still has live members"
         finally:
             for sig_fn in (
                 lambda: os.killpg(proc.pid, signal.SIGKILL),
@@ -781,6 +893,144 @@ def test_kill_process_group_kills_sigterm_ignoring_descendant() -> None:
                     sig_fn()
                 except OSError:
                     pass
+
+
+def test_is_pid_and_pgrp_terminated_distinguish_zombie_from_live(
+    tmp_path: Path,
+) -> None:
+    stat_file = tmp_path / "stat"
+    stat_file.write_text("42 (weird ) name) Z 1 42 42 0\n", encoding="ascii")
+    with (
+        mock.patch.object(os, "kill"),
+        mock.patch.object(
+            Path, "read_text", return_value=stat_file.read_text(encoding="ascii")
+        ),
+    ):
+        assert _is_pid_terminated(42) is True
+
+    with (
+        mock.patch.object(os, "kill"),
+        mock.patch.object(Path, "read_text", return_value="42 (sleep) S 1 42 42 0\n"),
+    ):
+        assert _is_pid_terminated(42) is False
+
+    with mock.patch.object(os, "kill", side_effect=ProcessLookupError):
+        assert _is_pid_terminated(42) is True
+
+    with (
+        mock.patch.object(os, "killpg"),
+        mock.patch.object(Path, "iterdir", return_value=[Path("/proc/42")]),
+        mock.patch.object(
+            Path, "read_text", return_value="42 (weird ) name) Z 1 42 42 0\n"
+        ),
+    ):
+        assert _is_pgrp_terminated(42) is True
+
+    with (
+        mock.patch.object(os, "killpg"),
+        mock.patch.object(Path, "iterdir", return_value=[Path("/proc/42")]),
+        mock.patch.object(Path, "read_text", return_value="42 (sleep) S 1 42 42 0\n"),
+    ):
+        assert _is_pgrp_terminated(42) is False
+
+    with mock.patch.object(os, "killpg", side_effect=ProcessLookupError):
+        assert _is_pgrp_terminated(42) is True
+
+
+def test_run_store_command_selector_failure_cleans_up_child(tmp_path: Path) -> None:
+    class _FakePipe:
+        def __init__(self) -> None:
+            self.closed = False
+
+        def close(self) -> None:
+            self.closed = True
+
+    class _FakeProc:
+        def __init__(self) -> None:
+            self.pid = os.getpgrp() + 100_001
+            self.stdin = _FakePipe()
+            self.stdout = _FakePipe()
+            self.stderr = _FakePipe()
+
+        def poll(self) -> int | None:
+            return None
+
+    fake_proc = _FakeProc()
+    bin_path = str(tmp_path / "sudo-secretspec")
+    env = {"HOME": str(tmp_path), "PATH": str(tmp_path)}
+    with (
+        mock.patch.object(MOD.subprocess, "Popen", return_value=fake_proc),
+        mock.patch.object(
+            MOD.selectors, "DefaultSelector", side_effect=OSError("enfile")
+        ),
+        mock.patch.object(MOD, "_kill_process_group") as kill_mock,
+        pytest.raises(OSError, match="enfile"),
+    ):
+        MOD._run_store_command(bin_path, "OVH_ENDPOINT", "ovh-us", env=env)
+    kill_mock.assert_called_once_with(fake_proc)
+    assert fake_proc.stdin.closed
+    assert fake_proc.stdout.closed
+    assert fake_proc.stderr.closed
+
+
+def test_run_store_command_interrupt_kills_group_even_after_leader_exit(
+    tmp_path: Path,
+) -> None:
+    class _FakePipe:
+        def __init__(self) -> None:
+            self.closed = False
+
+        def fileno(self) -> int:
+            return 99
+
+        def close(self) -> None:
+            self.closed = True
+
+    class _FakeProc:
+        def __init__(self) -> None:
+            self.pid = os.getpgrp() + 100_002
+            self.stdin = _FakePipe()
+            self.stdout = _FakePipe()
+            self.stderr = _FakePipe()
+
+        def poll(self) -> int | None:
+            # Leader already exited while a descendant still holds a pipe open.
+            return 0
+
+    class _FakeSelector:
+        def __init__(self) -> None:
+            self.closed = False
+            self._map: dict[int, object] = {}
+
+        def register(self, fileobj: Any, events: int, data: Any = None) -> None:
+            self._map[id(fileobj)] = (fileobj, events, data)
+
+        def get_map(self) -> dict[int, object]:
+            return self._map
+
+        def select(self, timeout: float | None = None) -> list[Any]:
+            raise KeyboardInterrupt
+
+        def close(self) -> None:
+            self.closed = True
+
+    fake_proc = _FakeProc()
+    fake_sel = _FakeSelector()
+    bin_path = str(tmp_path / "sudo-secretspec")
+    env = {"HOME": str(tmp_path), "PATH": str(tmp_path)}
+    with (
+        mock.patch.object(MOD.subprocess, "Popen", return_value=fake_proc),
+        mock.patch.object(MOD.os, "set_blocking"),
+        mock.patch.object(MOD.selectors, "DefaultSelector", return_value=fake_sel),
+        mock.patch.object(MOD, "_kill_process_group") as kill_mock,
+        pytest.raises(KeyboardInterrupt),
+    ):
+        MOD._run_store_command(bin_path, "OVH_ENDPOINT", "ovh-us", env=env)
+    kill_mock.assert_called_once_with(fake_proc)
+    assert fake_sel.closed
+    assert fake_proc.stdin.closed
+    assert fake_proc.stdout.closed
+    assert fake_proc.stderr.closed
 
 
 # --- Shared bin/diag_redact.py delegation, exact-secret scrubbing, and portability ---
