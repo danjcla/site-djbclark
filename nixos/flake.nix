@@ -21,7 +21,7 @@
   };
   # Our headless Athena + pushed-ticket OpenAFS modules (extracted 2026-10-16 from the in-tree
   # copies); its nixathena follows ours, so the host keeps building the one locked nixathena.
-  # Temporary public GitHub mirror of forgejo.mit.edu/djbclark/athena-nixos while Forgejo is blocked.
+  # Hosted on GitHub (migrated from retired Forgejo repo athena-nixos).
   inputs.athena-nixos = {
     url = "github:frdminc/athena-nixos";
     inputs.nixpkgs.follows = "nixpkgs";
