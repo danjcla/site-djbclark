@@ -338,6 +338,112 @@ def test_parse_baseline_guards():
             ec._parse_baseline(_encode_baseline(payload))
 
 
+def _encode_baseline_text(raw_text: str) -> str:
+    return base64.b64encode(gzip.compress(raw_text.encode("utf-8"))).decode("ascii")
+
+
+def test_parse_baseline_whitespace_and_control_char_guards():
+    payload = {"system": BASELINE_SYS, "paths": [BASELINE_SYS, DEP_PATH_C], "extra": 1}
+
+    # Legal JSON whitespace outside strings must succeed.
+    pretty = json.dumps(payload, indent=2)
+    tab_crlf = (
+        '{\r\n\t"system": "'
+        + BASELINE_SYS
+        + '",\r\n\t"paths": [\r\n\t\t"'
+        + BASELINE_SYS
+        + '",\r\n\t\t"'
+        + DEP_PATH_C
+        + '"\r\n\t]\r\n}\r\n'
+    )
+    for good_text in [
+        pretty,
+        pretty + "\n",
+        json.dumps(payload) + "\n",
+        json.dumps(payload) + "\r\n",
+        tab_crlf,
+    ]:
+        sys_path, present = ec._parse_baseline(_encode_baseline_text(good_text))
+        _assert_equal(sys_path, BASELINE_SYS)
+        _assert_equal(present, {BASELINE_SYS, DEP_PATH_C})
+
+    # Disallowed control chars outside strings still fail closed before parsing.
+    for bad_ws in ["\x00", "\x0b", "\x0c", "\x1b", "\x7f", "\x80"]:
+        bad_doc = json.dumps(payload) + bad_ws
+        with pytest.raises(ValueError, match="disallowed control characters"):
+            ec._parse_baseline(_encode_baseline_text(bad_doc))
+
+    # Raw unescaped control chars (including \t, \r, \n) inside strings fail closed.
+    for raw_ctrl in ["\t", "\r", "\n", "\x00", "\x1b", "\x7f", "\x80"]:
+        bad_val = (
+            '{"system": "'
+            + BASELINE_SYS
+            + '", "paths": ["'
+            + BASELINE_SYS
+            + '"], "note": "a'
+            + raw_ctrl
+            + 'b"}'
+        )
+        with pytest.raises(ValueError, match="disallowed control characters"):
+            ec._parse_baseline(_encode_baseline_text(bad_val))
+        bad_key = (
+            '{"system": "'
+            + BASELINE_SYS
+            + '", "paths": ["'
+            + BASELINE_SYS
+            + '"], "k'
+            + raw_ctrl
+            + '": "v"}'
+        )
+        with pytest.raises(ValueError, match="disallowed control characters"):
+            ec._parse_baseline(_encode_baseline_text(bad_key))
+
+    # Invalid backslash-newline escape inside a string fails closed via strict JSON parsing.
+    bad_escape = (
+        '{"system": "'
+        + BASELINE_SYS
+        + '", "paths": ["'
+        + BASELINE_SYS
+        + '"], "note": "a\\\nb"}'
+    )
+    with pytest.raises(ValueError, match="invalid baseline JSON"):
+        ec._parse_baseline(_encode_baseline_text(bad_escape))
+
+    # Escaped control chars and lone surrogates inside strings still fail closed.
+    for esc in [
+        "\\t",
+        "\\r",
+        "\\n",
+        "\\u0000",
+        "\\u001b",
+        "\\u007f",
+        "\\u0080",
+        "\\ud800",
+    ]:
+        bad_escaped_val = (
+            '{"system": "'
+            + BASELINE_SYS
+            + '", "paths": ["'
+            + BASELINE_SYS
+            + '"], "note": "a'
+            + esc
+            + 'b"}'
+        )
+        with pytest.raises(ValueError, match="disallowed characters"):
+            ec._parse_baseline(_encode_baseline_text(bad_escaped_val))
+        bad_escaped_key = (
+            '{"system": "'
+            + BASELINE_SYS
+            + '", "paths": ["'
+            + BASELINE_SYS
+            + '"], "k'
+            + esc
+            + '": "v"}'
+        )
+        with pytest.raises(ValueError, match="disallowed characters"):
+            ec._parse_baseline(_encode_baseline_text(bad_escaped_key))
+
+
 def test_cache_url_and_redirect_guards():
     valid_url = _join("https://cache.nixos.org/", SAMPLE_HASH_A, ".narinfo")
     expected_path = _join("/", SAMPLE_HASH_A, ".narinfo")

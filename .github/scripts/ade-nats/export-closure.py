@@ -87,6 +87,9 @@ _COMMIT_SHA_RE = re.compile(r"[0-9a-f]{40}", re.ASCII)
 _CACHE_PATH_RE = re.compile(r"/[a-z0-9]{32}\.narinfo", re.ASCII)
 _BASE64_ASCII_RE = re.compile(r"[A-Za-z0-9+/=]+", re.ASCII)
 _CONTROL_OR_SURROGATE_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\ud800-\udfff]")
+_JSON_DISALLOWED_CONTROL_OR_SURROGATE_RE = re.compile(
+    r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\ud800-\udfff]"
+)
 
 
 class _HashingWriter:
@@ -210,6 +213,8 @@ def _check_json_depth(text: str, max_depth: int) -> None:
                 escape = True
             elif ch == '"':
                 in_string = False
+            elif ch in "\t\r\n":
+                raise ValueError("baseline JSON contains disallowed control characters")
             continue
         if ch == '"':
             in_string = True
@@ -294,11 +299,11 @@ def _parse_baseline(raw_b64: str) -> tuple[str, set[str]]:
         text = raw_json.decode("utf-8", errors="strict")
     except UnicodeDecodeError:
         raise ValueError("baseline JSON must be valid UTF-8") from None
-    if _CONTROL_OR_SURROGATE_RE.search(text) is not None:
+    if _JSON_DISALLOWED_CONTROL_OR_SURROGATE_RE.search(text) is not None:
         raise ValueError("baseline JSON contains disallowed control characters")
     _check_json_depth(text, MAX_JSON_DEPTH)
     try:
-        baseline = json.loads(text, parse_constant=_reject_json_constant)
+        baseline = json.loads(text, strict=True, parse_constant=_reject_json_constant)
     except (json.JSONDecodeError, RecursionError, ValueError):
         raise ValueError("invalid baseline JSON") from None
     _validate_parsed_json_strings(baseline)
