@@ -39,19 +39,22 @@ jobs:
       BUILD_SOURCE: ${{ inputs.published_master && './build-source' || '.' }}
       TARGET_HOST: ${{ inputs.target_host || 'vps-hub' }}
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         if: inputs.published_master != ''
         with:
           ref: ${{ inputs.published_master }}
           path: build-source
+          persist-credentials: false
       - name: Validate bounded deployment target
         run: |
           python3 - <<'PYCODE'
           import os
           assert os.environ['TARGET_HOST'] == 'vps-hub'
           PYCODE
-      - uses: cachix/install-nix-action@master
+      - uses: cachix/install-nix-action@6318fe6cd5deb648d66c8525c509e1bf68284989 # master
         with:
           extra_nix_config: |
             experimental-features = nix-command flakes
@@ -80,7 +83,7 @@ jobs:
           PUBLISHED_MASTER: ${{ inputs.published_master }}
           BASELINE_GZIP64: ${{ inputs.baseline_gzip64 }}
         run: python3 .github/scripts/ade-nats/export-closure.py
-      - uses: actions/upload-artifact@v6
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         if: inputs.published_master != '' && inputs.baseline_gzip64 != ''
         with:
           name: ${{ inputs.target_host || 'vps-hub' }}-nix-closure
@@ -93,29 +96,33 @@ jobs:
       BUILD_SOURCE: ${{ inputs.published_master && './build-source' || '.' }}
       TARGET_HOST: ${{ inputs.target_host || 'vps-hub' }}
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         if: inputs.published_master != ''
         with:
           ref: ${{ inputs.published_master }}
           path: build-source
+          persist-credentials: false
       - name: Validate bounded deployment target
         run: |
           python3 - <<'PYCODE'
           import os
           assert os.environ['TARGET_HOST'] == 'vps-hub'
           PYCODE
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          persist-credentials: false
           repository: djbclark/djbclark-ade
           # Provenance for this conformance run, not a runtime dependency pin.
           ref: 888a016342e49209931407cf6bc8aa85ec6b26a8
           path: coordination-proof
-      - uses: cachix/install-nix-action@master
+      - uses: cachix/install-nix-action@6318fe6cd5deb648d66c8525c509e1bf68284989 # master
         with:
           extra_nix_config: |
             experimental-features = nix-command flakes
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: lts/*
       - name: Build the broker package from the selected deployment source
@@ -129,7 +136,7 @@ jobs:
           timeout 180 npm install --ignore-scripts
           npm ls --all
           NATS_SERVER="$RUNNER_TEMP/hub-nats-package/bin/nats-server" timeout 180 npm test
-      - uses: actions/upload-artifact@v6
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         if: always()
         with:
           name: hub-coordination-dependencies
