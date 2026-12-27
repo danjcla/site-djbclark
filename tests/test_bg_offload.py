@@ -1655,6 +1655,10 @@ def test_a_private_repo_with_legacy_forgejo_and_github_routes_is_refused_fail_cl
     _never_ran(s, r)
     assert r.stderr.startswith("bg: private repo has no automatic bg-offload CI route:")
     assert PRIVATE_REFUSAL_HINT in r.stderr
+    assert "no CI route was found to run it there now:" not in r.stderr
+    assert "FORGEJO UNREACHABLE" not in r.stderr
+    assert "fix Forgejo" not in r.stderr
+    assert "forgejo-ci" not in r.stderr
     assert s.read("runner.calls") == "" and _gh_runs(s) == []
     assert not (s.state / "fj.ran").exists() and _no_forgejo_ci_run_ref(s)
 
@@ -1705,6 +1709,76 @@ def test_unreadable_visibility_is_no_route_for_this_run(s):
     assert "could not read whether djbclark/stubrepo is public or private" in r.stderr
     assert s.read("runner.calls") == ""
     assert not (s.state / "fj.ran").exists() and _no_forgejo_ci_run_ref(s)
+
+
+def test_implicit_ci_private_repo_refusal_omits_approve_local_hint(s):
+    lw = s.home / "src" / "djbclark-ade" / "bin" / "load-watch"
+    lw.write_text(f"""#!/usr/bin/env bash
+case "$1" in
+  ci) printf 'ci\\tno sudo-ask\\timplicit:%s\\n' "$2"; exit 0 ;;
+  admit) exit 75 ;;
+esac
+exit 0
+""")
+    lw.chmod(0o755)
+    (s.state / "repo.private").write_text("true\n")
+    r = s.bg(_build(s))
+    _never_ran(s, r)
+    assert r.stderr.startswith("bg: private repo has no automatic bg-offload CI route:")
+    assert "run this private repo's CI via ci-resources private-runner workflows" in r.stderr
+    assert "approve-local" not in r.stderr
+    assert "no CI route was found to run it there now:" not in r.stderr
+    assert s.read("runner.calls") == "" and _gh_runs(s) == []
+
+
+def test_private_repo_flip_after_cached_public_probe_still_fails_closed(s):
+    assert _probe(s, BG_OFFLOAD_PROBE_TTL="300").returncode == 0
+    (s.state / "repo.private").write_text("true\n")
+    assert _probe(s, BG_OFFLOAD_PROBE_TTL="300").returncode == 0  # still cached as public
+    r = s.bg(_build(s), BG_OFFLOAD_PROBE_TTL="300")
+    _never_ran(s, r)
+    assert "private repo has no automatic bg-offload CI route:" in r.stderr
+    assert "the offload was refused" in r.stderr
+    assert s.read("runner.calls") == "" and _gh_runs(s) == []
+
+
+def test_held_targeted_run_in_private_repo_never_offloads_to_github(s):
+    (s.state / "repo.private").write_text("true\n")
+    s.codes([75, 0])
+    r = s.bg(BG_OFFLOAD_AFTER="1", BG_MAX_WAIT="10")
+    assert r.returncode == 0, r.stderr
+    assert s.marker.exists()
+    assert "no CI route to hand it to if the load gate holds it: private repo has no automatic bg-offload CI route:" in r.stderr
+    assert s.read("runner.calls") == "" and _gh_runs(s) == []
+
+
+def test_direct_bg_offload_fails_closed_for_private_unreadable_and_non_github(s):
+    (s.state / "repo.private").write_text("true\n")
+    r = _offload(s, s.work)
+    assert r.returncode == 69, r.stderr
+    assert "private repo has no automatic bg-offload CI route:" in r.stderr
+    assert s.read("runner.calls") == "" and _gh_runs(s) == []
+
+    (s.state / "repo.private").write_text("null\n")
+    r = _offload(s, s.work)
+    assert r.returncode == 69, r.stderr
+    assert "could not read whether djbclark/stubrepo is public or private" in r.stderr
+    assert s.read("runner.calls") == "" and _gh_runs(s) == []
+
+    before = len(s.read("gh.repoview").splitlines())
+    assert _probe(s, BG_OFFLOAD_PROBE_TTL="300").returncode == 69
+    assert _probe(s, BG_OFFLOAD_PROBE_TTL="300").returncode == 69
+    assert len(s.read("gh.repoview").splitlines()) == before + 2  # uncached transient failure
+
+    (s.state / "repo.private").write_text("false\n")
+    for alias_target in (
+        "git@github-work:djbclark/stubrepo.git",
+        "https://forgejo.mit.edu/djbclark/stubrepo.git",
+    ):
+        r = _offload(s, s.work, BG_OFFLOAD_URL_ALIAS=f"{s.remote} {alias_target}")
+        assert r.returncode == 69, (alias_target, r.stderr)
+        assert "is not one github.com repo" in r.stderr
+        assert s.read("runner.calls") == "" and _gh_runs(s) == []
 
 
 # N1 / N4: no workflow shape decides a route any more. The shapes that passed round 2's parser (multi-line, folded,

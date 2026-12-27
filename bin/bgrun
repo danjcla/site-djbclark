@@ -1353,7 +1353,11 @@ if [ "$bg_cheap_local" = 0 ] && [ "$bg_fleet_shadow" = 0 ] && [ -x "$lw" ] && [ 
       "private repo has no automatic bg-offload CI route:"*)
         # Fail closed: private repos never offload automatically to GitHub runners; say so first, greppably.
         echo "bg: $no_route" >&2
-        echo "bg: run this private repo's CI via ci-resources private-runner workflows (or request bgrun approve-local if local execution is required)" >&2
+        if [ "$bg_implicit_ci" = 1 ]; then
+          echo "bg: run this private repo's CI via ci-resources private-runner workflows" >&2
+        else
+          echo "bg: run this private repo's CI via ci-resources private-runner workflows (or request bgrun approve-local if local execution is required)" >&2
+        fi
         ;;
     esac
     echo "bg: $top runs full suites and builds on CI, never on this Mac (load-watch ci)." >&2
