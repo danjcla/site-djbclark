@@ -469,6 +469,63 @@ def test_toml_preparse_gate_and_py39_fallback() -> None:
         PREVIEW._strict_toml_loads("a = 1")
 
 
+def test_build_clean_env_optional_empty_and_strict_rejects(tmp_path: Path) -> None:
+    class StrSub(str):
+        pass
+
+    clean = PREVIEW._build_clean_env(
+        {
+            "HOME": str(tmp_path),
+            "PATH": "/usr/bin",
+            "TERM": "",
+            "COLORTERM": "",
+            "NO_COLOR": "",
+            "LANG": "",
+            "LC_ALL": "",
+            "LC_CTYPE": "",
+            "TZ": "",
+            "TMPDIR": "",
+            "XDG_CONFIG_HOME": "",
+            "XDG_CACHE_HOME": "",
+            "XDG_STATE_HOME": "",
+            "XDG_DATA_HOME": "",
+        }
+    )
+    assert clean["HOME"] == str(tmp_path)
+    assert clean["PATH"] == "/usr/bin"
+    for opt_key in (
+        "TERM",
+        "COLORTERM",
+        "NO_COLOR",
+        "LANG",
+        "LC_ALL",
+        "LC_CTYPE",
+        "TZ",
+    ):
+        assert clean[opt_key] == ""
+    for path_key in (
+        "TMPDIR",
+        "XDG_CONFIG_HOME",
+        "XDG_CACHE_HOME",
+        "XDG_STATE_HOME",
+        "XDG_DATA_HOME",
+    ):
+        assert path_key not in clean
+
+    for bad_env in (
+        {"HOME": "", "PATH": "/usr/bin"},
+        {"HOME": str(tmp_path), "PATH": ""},
+        {"HOME": str(tmp_path), "PATH": "/usr/bin", "TMPDIR": StrSub("")},
+        {"HOME": str(tmp_path), "PATH": "/usr/bin", "XDG_CONFIG_HOME": StrSub("")},
+        {"HOME": str(tmp_path), "PATH": "/usr/bin", "LC_ALL": StrSub("")},
+        {"HOME": str(tmp_path), "PATH": "/usr/bin", "TMPDIR": "relative/tmp"},
+        {"HOME": str(tmp_path), "PATH": "/usr/bin", "XDG_CONFIG_HOME": "rel/config"},
+        {"HOME": str(tmp_path), "PATH": "/usr/bin", "TMPDIR": "/tmp/../escape"},
+    ):
+        with pytest.raises(ValueError):
+            PREVIEW._build_clean_env(bad_env)
+
+
 def test_subprocess_guards_killpg_timeout_cap_and_shell_false(tmp_path: Path) -> None:
     env = _base_env(tmp_path)
     assert "SECRET" not in PREVIEW._build_clean_env(

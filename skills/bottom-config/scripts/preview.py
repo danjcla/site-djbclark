@@ -887,14 +887,16 @@ def _build_clean_env(source_env: Mapping[str, str] | None = None) -> dict[str, s
                     raise ValueError("PATH must not contain '..' segments")
             clean[key] = val
         elif key in _PATH_ENV_KEYS:
-            clean[key] = str(_validate_path_arg(raw_val, key))
+            if type(raw_val) is str and not raw_val:
+                continue
+            clean[key] = str(_validate_path_arg(raw_val, key, require_abs=True))
         elif key == "NO_COLOR":
             clean[key] = _require_exact_str(
                 raw_val, key, allow_empty=True, max_bytes=64
             )
         else:
             clean[key] = _require_exact_str(
-                raw_val, key, allow_empty=False, max_bytes=256
+                raw_val, key, allow_empty=True, max_bytes=256
             )
     return clean
 
