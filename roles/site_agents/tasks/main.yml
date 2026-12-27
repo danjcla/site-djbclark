@@ -10,6 +10,22 @@
   when: site_agents_hermes_m6_stage | bool
   tags: [never, hermes-m6-stage]
 
+- name: Activate reboot-safe Hermes M6 Mac schedules
+  ansible.builtin.include_tasks:
+    file: hermes-m6-active.yml
+    apply:
+      tags: [hermes-m6-active]
+  when: site_agents_hermes_m6_active | bool
+  tags: [hermes-m6-active]
+
+- name: Manage SiYuan reverse SSH tunnel for Hermes on vps-hub
+  ansible.builtin.include_tasks:
+    file: hermes-mac-bridge.yml
+    apply:
+      tags: [hermes-mac-bridge]
+  when: site_agents_hermes_mac_bridge_enabled | bool
+  tags: [hermes-mac-bridge]
+
 - name: Assert site_agents prerequisites
   ansible.builtin.assert:
     that:

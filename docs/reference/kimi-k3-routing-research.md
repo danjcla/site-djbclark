@@ -128,7 +128,7 @@ Herdr docs (`docs/reference/herdr-workstation.md`,
 on-box `~/.config/herdr/config.toml`:
 
 **Herdr does not itself choose models.** It launches and tracks agent CLI
-*processes* in panes (`claude`, `codex`, `opencode`, `grok`, `cursor-agent`,
+*processes* in panes (`claude`, `codex`, `opencode`, `grok`,
 `hermes`, `copilot`, plus the site-side Goose/Aider prototypes), and uses
 screen-detection manifests to report `working`/`blocked`/`done` state per
 pane. Model selection happens *inside* whichever CLI is running in that

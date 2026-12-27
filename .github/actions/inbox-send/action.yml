@@ -43,8 +43,9 @@ runs:
     # The sparse list must keep this action's own directory: the runner reads action.yml
     # again for the post step, which fails the job if the checkout removed it.
     - name: Check out the inbox register
-      uses: actions/checkout@v7
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       with:
+        persist-credentials: false
         sparse-checkout: |
           registry/telegram-inbox.env
           .github/actions/inbox-send/
