@@ -45,6 +45,13 @@ TERMINATE_TIMEOUT_S = 10.0
 KILL_TIMEOUT_S = 5.0
 STDERR_DRAIN_TIMEOUT_S = 5.0
 
+# On Python 3.9/3.10, asyncio.TimeoutError is distinct from built-in TimeoutError.
+_TIMEOUT_ERRORS: tuple[type[Exception], ...] = (
+    (TimeoutError,)
+    if issubclass(asyncio.TimeoutError, TimeoutError)
+    else (asyncio.TimeoutError, TimeoutError)
+)
+
 MAX_LABEL_BYTES = 4096
 MAX_LABEL_NAME_BYTES = 240
 MAX_WORKDIR_BYTES = 4096
@@ -457,19 +464,19 @@ async def _terminate_process_group(proc: asyncio.subprocess.Process) -> None:
             pass
         try:
             await asyncio.wait_for(proc.stdin.wait_closed(), 1.0)
-        except (TimeoutError, OSError, RuntimeError):
+        except _TIMEOUT_ERRORS + (OSError, RuntimeError):
             pass
 
     if proc.returncode is None:
         _signal_process_group(proc, signal.SIGTERM)
         try:
             await asyncio.wait_for(proc.wait(), TERMINATE_TIMEOUT_S)
-        except TimeoutError:
+        except _TIMEOUT_ERRORS:
             if proc.returncode is None:
                 _signal_process_group(proc, getattr(signal, "SIGKILL", signal.SIGTERM))
                 try:
                     await asyncio.wait_for(proc.wait(), KILL_TIMEOUT_S)
-                except (TimeoutError, ProcessLookupError, OSError):
+                except _TIMEOUT_ERRORS + (ProcessLookupError, OSError):
                     pass
         except (ProcessLookupError, OSError):
             pass
@@ -569,14 +576,21 @@ class TrialClient(Client):
 
     def _append_text(self, chunk: str) -> None:
         clean = _clean_surrogates(chunk)
+        if not clean:
+            return
         self.text.append(clean)
         self._text_chars += len(clean)
-        while self._text_chars > MAX_TEXT_BUFFER_CHARS and len(self.text) > 1:
-            dropped = self.text.pop(0)
-            self._text_chars -= len(dropped)
-        if self._text_chars > MAX_TEXT_BUFFER_CHARS and self.text:
-            self.text[0] = self.text[0][-MAX_TEXT_BUFFER_CHARS:]
-            self._text_chars = len(self.text[0])
+        excess = self._text_chars - MAX_TEXT_BUFFER_CHARS
+        while excess > 0 and self.text:
+            head = self.text[0]
+            if len(head) <= excess:
+                self.text.pop(0)
+                self._text_chars -= len(head)
+                excess -= len(head)
+            else:
+                self.text[0] = head[excess:]
+                self._text_chars -= excess
+                excess = 0
 
     async def request_permission(
         self, session_id: Any, tool_call: Any, options: Any, **kw: Any
@@ -756,7 +770,11 @@ async def _run_trial(
     try:
         try:
             proc = await spawn_fn(*cmd, **spawn_kwargs)
-        except (OSError, ValueError, TimeoutError, subprocess.SubprocessError) as exc:
+        except _TIMEOUT_ERRORS + (
+            OSError,
+            ValueError,
+            subprocess.SubprocessError,
+        ) as exc:
             spawn_failed = True
             out["error"] = _format_error(exc)
         else:
@@ -797,9 +815,8 @@ async def _run_trial(
                     if getattr(resp, "usage", None)
                     else None
                 )
-            except (
+            except _TIMEOUT_ERRORS + (
                 RequestError,
-                TimeoutError,
                 OSError,
                 ValueError,
                 TypeError,
@@ -817,7 +834,7 @@ async def _run_trial(
         if stderr_task is not None:
             try:
                 await asyncio.wait_for(stderr_task, STDERR_DRAIN_TIMEOUT_S)
-            except TimeoutError:
+            except _TIMEOUT_ERRORS:
                 stderr_task.cancel()
                 try:
                     await stderr_task

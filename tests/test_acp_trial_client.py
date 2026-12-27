@@ -621,3 +621,141 @@ def test_sanitize_delegates_to_shared_diag_redact(
     monkeypatch.setattr(TC, "MAX_SANITIZE_INPUT_CHARS", 8)
     assert TC.sanitize_text("0123456789abcdef") == "SPY<01234567\n...[truncated]...>"
     assert calls == [("01234567\n...[truncated]...", None, False)]
+
+
+def test_append_text_retains_partial_oldest_chunk_on_overflow(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Full-buffer chunk followed by a short tail must keep the trailing 65,536 chars
+    # (and thus the full final_text tail), not drop the entire first chunk.
+    with TC.open_secure_log_file(str(tmp_path / "partial.jsonl")) as log:
+        client = TC.TrialClient(log)
+        client._append_text("X" * TC.MAX_TEXT_BUFFER_CHARS)
+        client._append_text("DONE")
+        joined = "".join(client.text)
+        assert len(joined) == TC.MAX_TEXT_BUFFER_CHARS
+        assert client._text_chars == TC.MAX_TEXT_BUFFER_CHARS
+        assert joined == ("X" * (TC.MAX_TEXT_BUFFER_CHARS - 4)) + "DONE"
+        assert (
+            TC._truncate_tail_str(joined, TC.MAX_FINAL_TEXT_CHARS)
+            == ("X" * (TC.MAX_FINAL_TEXT_CHARS - 4)) + "DONE"
+        )
+
+    # Multi-chunk trimming, exact boundary, and empty chunk handling.
+    monkeypatch.setattr(TC, "MAX_TEXT_BUFFER_CHARS", 6)
+    with TC.open_secure_log_file(str(tmp_path / "multi.jsonl")) as log2:
+        c2 = TC.TrialClient(log2)
+        c2._append_text("")
+        assert c2.text == []
+        assert c2._text_chars == 0
+        c2._append_text("abc")
+        c2._append_text("def")
+        c2._append_text("ghij")
+        assert c2.text == ["ef", "ghij"]
+        assert c2._text_chars == 6
+        c2._append_text("klmnop")
+        assert c2.text == ["klmnop"]
+        assert c2._text_chars == 6
+
+
+def test_legacy_asyncio_timeout_error_handled_across_all_paths(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _LegacyAsyncTimeoutError(Exception):
+        """Simulates Python 3.9/3.10 asyncio.TimeoutError (not a TimeoutError)."""
+
+    assert not issubclass(_LegacyAsyncTimeoutError, TimeoutError)
+    assert asyncio.TimeoutError in TC._TIMEOUT_ERRORS
+    assert TimeoutError in TC._TIMEOUT_ERRORS
+    monkeypatch.setattr(asyncio, "TimeoutError", _LegacyAsyncTimeoutError)
+    legacy_mod = _load_module()
+    assert legacy_mod._TIMEOUT_ERRORS == (_LegacyAsyncTimeoutError, TimeoutError)
+    monkeypatch.setattr(TC, "_TIMEOUT_ERRORS", (_LegacyAsyncTimeoutError,))
+
+    # 1. _terminate_process_group: stdin wait_closed, SIGTERM wait, and SIGKILL wait.
+    signals_sent: list[tuple[int, int]] = []
+    monkeypatch.setattr(os, "getpgid", lambda pid: pid)
+
+    def _fake_killpg(pgid: int, sig: int) -> None:
+        signals_sent.append((pgid, sig))
+
+    monkeypatch.setattr(os, "killpg", _fake_killpg)
+
+    async def _always_legacy_timeout(aw: Any, timeout: float | None = None) -> Any:
+        _ = timeout
+        if asyncio.iscoroutine(aw):
+            aw.close()
+        raise _LegacyAsyncTimeoutError("timed out")
+
+    monkeypatch.setattr(asyncio, "wait_for", _always_legacy_timeout)
+    proc = _FakeProc(pid=4242, ignore_term=True)
+    asyncio.run(TC._terminate_process_group(proc))
+    assert signals_sent == [(4242, signal.SIGTERM), (4242, signal.SIGKILL)]
+    assert proc.stdin.closed is True
+
+    # 2. _run_trial spawn_fn raising legacy asyncio.TimeoutError.
+    work = tmp_path / "work"
+    work.mkdir()
+
+    async def _timeout_spawn(*cmd: str, **kw: Any) -> Any:
+        _ = (cmd, kw)
+        raise _LegacyAsyncTimeoutError("spawn timed out")
+
+    code, out = asyncio.run(
+        TC._run_trial(
+            str(tmp_path / "spawn_to"),
+            str(work),
+            "go",
+            ["cmd"],
+            spawn_fn=_timeout_spawn,
+        )
+    )
+    assert code == 1
+    assert "_LegacyAsyncTimeoutError" in out["error"]
+
+    # 3. _run_trial protocol timeout and stderr drain timeout both handled cleanly.
+    class _FakeConn:
+        async def initialize(self, **kw: Any) -> Any:
+            _ = kw
+            return types.SimpleNamespace(
+                agent_info=_FakeModel({"name": "fake", "version": "1"})
+            )
+
+        async def new_session(self, **kw: Any) -> Any:
+            _ = kw
+            return types.SimpleNamespace(session_id="sess-1")
+
+        async def prompt(self, **kw: Any) -> Any:
+            _ = kw
+            return types.SimpleNamespace(stop_reason="end_turn", usage=None)
+
+    async def _ok_spawn(*cmd: str, **kw: Any) -> Any:
+        _ = (cmd, kw)
+        p = _FakeProc(pid=5151, stderr_data=b"stderr-line\n")
+        p.bind_streams()
+        return p
+
+    wait_calls: list[int] = []
+
+    async def _selective_timeout(aw: Any, timeout: float | None = None) -> Any:
+        _ = timeout
+        wait_calls.append(1)
+        if asyncio.iscoroutine(aw):
+            aw.close()
+        raise _LegacyAsyncTimeoutError("wait timed out")
+
+    monkeypatch.setattr(TC, "connect_to_agent", lambda c, i, o: _FakeConn())
+    monkeypatch.setattr(os, "getpgid", lambda pid: pid + 1)
+    monkeypatch.setattr(asyncio, "wait_for", _selective_timeout)
+    stderr_label = str(tmp_path / "proto_to")
+    code2, out2 = asyncio.run(
+        TC._run_trial(stderr_label, str(work), "go", ["cmd"], spawn_fn=_ok_spawn)
+    )
+    assert code2 == 0
+    assert "_LegacyAsyncTimeoutError" in out2["error"]
+    assert wait_calls
+    stderr_text = (tmp_path / "proto_to.stderr").read_text(encoding="utf-8")
+    assert "[stderr truncated]" in stderr_text
+    assert (tmp_path / "proto_to.jsonl").exists()
