@@ -1,4 +1,5 @@
 """Unit tests for roles/mac_dns/files/render-allow-list.py."""
+
 from __future__ import annotations
 
 import ast
@@ -10,7 +11,6 @@ import stat
 import subprocess
 import sys
 import tempfile
-import time
 import unittest
 from types import ModuleType
 from unittest import mock
@@ -20,6 +20,16 @@ import yaml
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 SCRIPT = REPO_ROOT / "roles" / "mac_dns" / "files" / "render-allow-list.py"
 GROUP_VARS = REPO_ROOT / "inventory" / "group_vars" / "all.yml"
+
+_REPO_BIN = str(REPO_ROOT / "bin")
+if _REPO_BIN not in sys.path:
+    sys.path.insert(0, _REPO_BIN)
+
+import diag_redact
+
+_PLACEHOLDER = "aaaa1111"
+_PLACEHOLDER2 = "bbbb1111"
+_TOK_TAIL = "00001111222233334444"
 
 
 def _join(*parts: str) -> str:
@@ -71,16 +81,22 @@ class RenderAllowListMetadataTests(unittest.TestCase):
         mode = SCRIPT.stat().st_mode
         self.assertTrue(bool(mode & stat.S_IXUSR))
         src = SCRIPT.read_text(encoding="utf-8")
-        self.assertTrue(src.startswith("#!/usr/bin/env -S uv run --quiet --with pyyaml python3\n"))
+        self.assertTrue(
+            src.startswith("#!/usr/bin/env -S uv run --quiet --with pyyaml python3\n")
+        )
         tree = ast.parse(src, filename=str(SCRIPT), feature_version=(3, 9))
         for node in ast.walk(tree):
-            self.assertNotIsInstance(node, ast.Assert, "production code must not use assert")
+            self.assertNotIsInstance(
+                node, ast.Assert, "production code must not use assert"
+            )
 
     def test_real_group_vars_renders_sorted_allow_list(self) -> None:
         if not GROUP_VARS.is_file():
             self.skipTest("inventory/group_vars/all.yml not present")
         proc = _run_cli(str(GROUP_VARS))
-        self.assertEqual(proc.returncode, 0, proc.stderr.decode("utf-8", errors="replace"))
+        self.assertEqual(
+            proc.returncode, 0, proc.stderr.decode("utf-8", errors="replace")
+        )
         lines = proc.stdout.decode("utf-8").splitlines()
         self.assertIn("resolver greyhound-sidemirror.ts.net", lines)
         self.assertIn("nameserver 100.100.100.100", lines)
@@ -91,7 +107,11 @@ class RenderAllowListMetadataTests(unittest.TestCase):
 class RenderFunctionTests(unittest.TestCase):
     def test_valid_render_sorts_and_deduplicates(self) -> None:
         gv = _valid_vars(
-            tailnet_magicdns_nameservers=["fd7a:115c:a1e0::53", "100.100.100.100", "100.100.100.100"],
+            tailnet_magicdns_nameservers=[
+                "fd7a:115c:a1e0::53",
+                "100.100.100.100",
+                "100.100.100.100",
+            ],
             tailnet_search_domains=["z.example.org", "a.example.org", "z.example.org"],
         )
         expected = (
@@ -205,7 +225,16 @@ class RenderFunctionTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             MOD.render(gv)
 
-        for bad in (None, [], "100.100.100.100", b"100.100.100.100", {}, ("100.100.100.100",), True, 123):
+        for bad in (
+            None,
+            [],
+            "100.100.100.100",
+            b"100.100.100.100",
+            {},
+            ("100.100.100.100",),
+            True,
+            123,
+        ):
             with self.subTest(bad=repr(bad)), self.assertRaises(ValueError):
                 MOD.render(_valid_vars(tailnet_magicdns_nameservers=bad))
 
@@ -243,8 +272,19 @@ class RenderFunctionTests(unittest.TestCase):
                 MOD.render(_valid_vars(tailnet_magicdns_nameservers=[bad]))
 
     def test_rejects_invalid_search_domains_container_and_entries(self) -> None:
-        for bad_container in (None, "example.ts.net", b"example.ts.net", {}, ("example.ts.net",), True, 99):
-            with self.subTest(bad_container=repr(bad_container)), self.assertRaises(ValueError):
+        for bad_container in (
+            None,
+            "example.ts.net",
+            b"example.ts.net",
+            {},
+            ("example.ts.net",),
+            True,
+            99,
+        ):
+            with (
+                self.subTest(bad_container=repr(bad_container)),
+                self.assertRaises(ValueError),
+            ):
                 MOD.render(_valid_vars(tailnet_search_domains=bad_container))
 
         for bad_entry in (
@@ -284,10 +324,12 @@ class FileAndYamlGuardsTests(unittest.TestCase):
                 "tailnet_magicdns_suffix: example.ts.net\n"
                 "tailnet_magicdns_nameservers:\n"
                 "  - 100.100.100.100\n"
-                "  - \"fd7a:115c:a1e0::53\"\n",
+                '  - "fd7a:115c:a1e0::53"\n',
             )
             proc = _run_cli(str(yml))
-            self.assertEqual(proc.returncode, 0, proc.stderr.decode("utf-8", errors="replace"))
+            self.assertEqual(
+                proc.returncode, 0, proc.stderr.decode("utf-8", errors="replace")
+            )
             self.assertEqual(
                 proc.stdout.decode("utf-8"),
                 "nameserver 100.100.100.100\nnameserver fd7a:115c:a1e0::53\nresolver example.ts.net\n",
@@ -336,12 +378,16 @@ class FileAndYamlGuardsTests(unittest.TestCase):
 
     def test_rejects_non_utf8_and_nul_bytes(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            bad_utf8 = _write_temp(td, "bad.yml", b"tailnet_magicdns_suffix: \xff\xfe\n")
+            bad_utf8 = _write_temp(
+                td, "bad.yml", b"tailnet_magicdns_suffix: \xff\xfe\n"
+            )
             proc_utf8 = _run_cli(str(bad_utf8))
             self.assertEqual(proc_utf8.returncode, 1)
             self.assertIn(b"UTF-8", proc_utf8.stderr)
 
-            nul_file = _write_temp(td, "nul.yml", b"tailnet_magicdns_suffix: example.ts.net\x00\n")
+            nul_file = _write_temp(
+                td, "nul.yml", b"tailnet_magicdns_suffix: example.ts.net\x00\n"
+            )
             proc_nul = _run_cli(str(nul_file))
             self.assertEqual(proc_nul.returncode, 1)
             self.assertIn(b"NUL", proc_nul.stderr)
@@ -365,7 +411,7 @@ class FileAndYamlGuardsTests(unittest.TestCase):
                     self.assertEqual(proc.stdout, b"")
 
     def test_rejects_malformed_yaml_without_leaking_content(self) -> None:
-        marker_val = _join("sk", "-", "9876", "5432", "10ab", "cdef")
+        marker_val = _join("sk", "-", _TOK_TAIL)
         content = f"tailnet_magicdns_suffix: [unclosed {marker_val}\n"
         with tempfile.TemporaryDirectory() as td:
             path = _write_temp(td, "bad.yml", content)
@@ -412,7 +458,9 @@ class FileAndYamlGuardsTests(unittest.TestCase):
         prev = "a"
         for idx in range(12):
             cur = f"b{idx}"
-            alias_lines.append(f"{cur}: &{cur} [*{prev}, *{prev}, *{prev}, *{prev}, *{prev}, *{prev}]")
+            alias_lines.append(
+                f"{cur}: &{cur} [*{prev}, *{prev}, *{prev}, *{prev}, *{prev}, *{prev}]"
+            )
             prev = cur
         alias_bomb = "\n".join(alias_lines) + "\n"
 
@@ -436,7 +484,11 @@ class FileAndYamlGuardsTests(unittest.TestCase):
                 with self.subTest(name=name):
                     path = _write_temp(td, name, body)
                     proc = _run_cli(str(path))
-                    self.assertEqual(proc.returncode, 1, proc.stderr.decode("utf-8", errors="replace"))
+                    self.assertEqual(
+                        proc.returncode,
+                        1,
+                        proc.stderr.decode("utf-8", errors="replace"),
+                    )
                     self.assertIn(b"YAML", proc.stderr)
 
     def test_rejects_python_tag(self) -> None:
@@ -461,7 +513,10 @@ class FileAndYamlGuardsTests(unittest.TestCase):
             ):
                 with self.subTest(exc_cls=exc_cls.__name__):
                     err = io.StringIO()
-                    with mock.patch.object(yaml, "load", side_effect=exc_cls("boom")), mock.patch.object(sys, "stderr", err):
+                    with (
+                        mock.patch.object(yaml, "load", side_effect=exc_cls("boom")),
+                        mock.patch.object(sys, "stderr", err),
+                    ):
                         rc = MOD.main(["render-allow-list.py", str(path)])
                     self.assertEqual(rc, 1)
                     self.assertIn(expected, err.getvalue())
@@ -499,7 +554,10 @@ class CliAndPipeTests(unittest.TestCase):
 
     def test_keyboard_interrupt_exits_130(self) -> None:
         err = io.StringIO()
-        with mock.patch.object(MOD, "_read_yaml_file", side_effect=KeyboardInterrupt), mock.patch.object(sys, "stderr", err):
+        with (
+            mock.patch.object(MOD, "_read_yaml_file", side_effect=KeyboardInterrupt),
+            mock.patch.object(sys, "stderr", err),
+        ):
             rc = MOD.main(["render-allow-list.py", "dummy.yml"])
         self.assertEqual(rc, 130)
         self.assertEqual(err.getvalue(), "")
@@ -518,7 +576,10 @@ class CliAndPipeTests(unittest.TestCase):
             bad_out = mock.Mock()
             bad_out.write.side_effect = BrokenPipeError(32, "Broken pipe")
             err = io.StringIO()
-            with mock.patch.object(sys, "stdout", bad_out), mock.patch.object(sys, "stderr", err):
+            with (
+                mock.patch.object(sys, "stdout", bad_out),
+                mock.patch.object(sys, "stderr", err),
+            ):
                 rc = MOD.main(["render-allow-list.py", str(path)])
             self.assertEqual(rc, 141)
             self.assertEqual(err.getvalue(), "")
@@ -549,7 +610,10 @@ class CliAndPipeTests(unittest.TestCase):
             bad_out = mock.Mock()
             bad_out.write.side_effect = OSError(28, "No space left\x1b[31m")
             err = io.StringIO()
-            with mock.patch.object(sys, "stdout", bad_out), mock.patch.object(sys, "stderr", err):
+            with (
+                mock.patch.object(sys, "stdout", bad_out),
+                mock.patch.object(sys, "stderr", err),
+            ):
                 rc = MOD.main(["render-allow-list.py", str(path)])
             self.assertEqual(rc, 1)
             self.assertIn("write failed", err.getvalue())
@@ -557,117 +621,118 @@ class CliAndPipeTests(unittest.TestCase):
 
 
 class SanitizerTests(unittest.TestCase):
-    def test_strips_ansi_osc_csi_dcs_bidi_controls_surrogates(self) -> None:
-        samples = [
+    def test_sanitize_text_delegates_to_diag_redact(self) -> None:
+        self.assertIs(MOD._shared_sanitize_diagnostic, diag_redact.sanitize_diagnostic)
+        self.assertEqual(MOD.REDACTED, diag_redact.REDACTED)
+
+        calls: list[tuple[object, int | None, int | None, bool]] = []
+
+        def _fake_shared(
+            value: object,
+            *,
+            max_len: int | None = None,
+            max_bytes: int | None = None,
+            single_line: bool = True,
+        ) -> str:
+            calls.append((value, max_len, max_bytes, single_line))
+            return "delegated"
+
+        with mock.patch.object(MOD, "_shared_sanitize_diagnostic", _fake_shared):
+            self.assertEqual(MOD._sanitize_text("hello"), "delegated")
+            self.assertEqual(MOD._sanitize_text("world", 80), "delegated")
+            err = io.StringIO()
+            with mock.patch.object(sys, "stderr", err):
+                rc = MOD.main(["render-allow-list.py", "bad\npath.yml"])
+            self.assertEqual(rc, 2)
+            self.assertEqual(err.getvalue(), "render-allow-list.py: delegated\n")
+
+        self.assertEqual(
+            calls,
+            [
+                ("hello", MOD._MAX_STDERR_LEN, None, True),
+                ("world", 80, None, True),
+                (
+                    "path argument contains control character",
+                    MOD._MAX_STDERR_LEN,
+                    None,
+                    True,
+                ),
+            ],
+        )
+
+    def test_sanitize_text_integration_and_bounds(self) -> None:
+        for raw, expected in (
             ("\x1b[31mred\x1b[0m", "red"),
-            ("\x1b]0;title\x07ok", "ok"),
-            ("\x1b]0;title\x1b\\ok", "ok"),
-            ("\x1b]0;unterminated", ""),
-            ("\x1bP1$q\x1b\\clean", "clean"),
-            ("\x9b31mhi\x9b0m", "hi"),
-            ("\x9d0;t\x9cok", "ok"),
-            ("a\u202eb\u2066c\u2069d\u200fe", "abcde"),
-            ("a\x00b\x7fc\x85d", "abcd"),
-            ("a\rb\nc\td\u2028e\u2029f", "a b c d e f"),
-            ("ok\ud800\udfff!", "ok!"),
-            ("\x1b(Bhello\x1b", "hello"),
-            ("sk\x1b[0m-" + "abcdefghij", "[REDACTED]"),
-        ]
-        for raw, expected in samples:
+            ("a\u202eb\nc\td", "ab c d"),
+            ("ok\ud800!", "ok!"),
+        ):
             with self.subTest(raw=repr(raw)):
                 got = MOD._sanitize_text(raw)
                 self.assertEqual(got, expected)
                 self.assertEqual(MOD._sanitize_text(got), got)
 
-    def test_scrubs_dynamically_assembled_patterns(self) -> None:
-        pem_like = _join("---", "--", "BE", "GIN", " RSA ", "PRIV", "ATE KEY", "---", "--", " abc ", "---", "--", "EN", "D", " RSA ", "PRIV", "ATE KEY", "---", "--")
-        ppk_like = _join("Pu", "TTY-User-", "Key-File-", "3: ssh-rsa data")
-        url_like = _join("https://", "alice", ":", "hunter99", "@example.org/x")
-        hdr_sample = _join("Bea", "rer", " abc", "def", "1234", "5678", "90")
-        hdr_forbid = _join("abc", "def", "1234", "5678", "90")
-        kv_a = _join("api", "_key", "=", "myval", "ue123")
-        kv_a_forbid = _join("myval", "ue123")
-        kv_b = _join("pass", "word", ": ", "myval", "ue456")
-        kv_b_forbid = _join("myval", "ue456")
-        pfx_a = _join("sk", "-", "1234", "5678", "90ab", "cdef")
-        pfx_a_forbid = _join("1234", "5678", "90ab", "cdef")
-        pfx_b = _join("gh", "p_", "1234", "5678", "90ab", "cdef")
-        pfx_c = _join("AK", "IA", "0123", "4567", "89AB", "CDEF")
-        pfx_c_forbid = _join("0123", "4567", "89AB", "CDEF")
-        pfx_d = _join("ey", "Jabc", "defgh", ".", "ey", "Jabc", "defgh", ".", "abcd", "efgh", "123")
-        pfx_d_forbid = _join("abcd", "efgh", "123")
-
-        cases = [
-            (pem_like, _join("PRIV", "ATE KEY"), ""),
-            (ppk_like, _join("ssh", "-rsa"), "data"),
-            (url_like, "alice", _join("hun", "ter99")),
-            (hdr_sample, hdr_forbid, ""),
-            (kv_a, kv_a_forbid, ""),
-            (kv_b, kv_b_forbid, ""),
-            (pfx_a, pfx_a_forbid, ""),
-            (pfx_b, pfx_a_forbid, ""),
-            (pfx_c, pfx_c_forbid, ""),
-            (pfx_d, pfx_d_forbid, ""),
+        probes = [
+            (_join("sk", "-", _TOK_TAIL), _TOK_TAIL),
+            (_join("gh", "p_", _TOK_TAIL), _TOK_TAIL),
+            (_join("Bea", "rer ", _PLACEHOLDER), _PLACEHOLDER),
+            (_join("api", "_key=", _PLACEHOLDER), _PLACEHOLDER),
+            (
+                _join("ht", "tps://", "alice:", _PLACEHOLDER, "@example.org/x"),
+                _PLACEHOLDER,
+            ),
+            (
+                _join(
+                    "cu",
+                    "rl ",
+                    "-",
+                    "u ",
+                    "alice:",
+                    _PLACEHOLDER2,
+                    " https://example.com",
+                ),
+                _PLACEHOLDER2,
+            ),
+            (
+                _join(
+                    "cu",
+                    "rl ",
+                    "--us",
+                    "er=",
+                    "alice:",
+                    _PLACEHOLDER2,
+                    " https://example.com",
+                ),
+                _PLACEHOLDER2,
+            ),
         ]
-        for raw, forbid1, forbid2 in cases:
-            with self.subTest(raw_prefix=raw[:10]):
-                got = MOD._sanitize_text(raw, max_len=200)
-                self.assertIn("[REDACTED]", got)
-                self.assertNotIn(forbid1, got)
-                if forbid2:
-                    self.assertNotIn(forbid2, got)
-                self.assertEqual(MOD._sanitize_text(got, max_len=200), got)
+        for raw, secret in probes:
+            with self.subTest(probe=raw[:12]):
+                once = MOD._sanitize_text(_join("err\r\n", raw, "\x1b[31m\u202e"))
+                self.assertNotIn(secret, once)
+                self.assertIn(MOD.REDACTED, once)
+                self.assertNotIn("\x1b", once)
+                self.assertNotIn("\u202e", once)
+                self.assertNotIn("\n", once)
+                self.assertEqual(MOD._sanitize_text(once), once)
 
-    def test_truncation_never_splits_redacted_or_combining_and_is_idempotent(self) -> None:
-        # Cut lands inside [REDACTED]
-        raw_sample = "a" * 14 + " " + _join("sk", "-", "1234", "5678", "90ab", "cdef")
+        for benign in (
+            "100.100.100.100",
+            "example.ts.net",
+            _join("git push ", "-", "u ", "origin master"),
+            "alice@example.com",
+        ):
+            with self.subTest(benign=benign):
+                self.assertEqual(MOD._sanitize_text(benign), benign)
+
+        # Truncation honors max_len and never splits [REDACTED].
+        raw_sample = "a" * 14 + " " + _join("sk", "-", _TOK_TAIL)
         got = MOD._sanitize_text(raw_sample, max_len=22)
         self.assertLessEqual(len(got), 22)
         self.assertEqual(got, "a" * 14 + " ...")
         self.assertEqual(MOD._sanitize_text(got, max_len=22), got)
 
-        # JSON-wrapped KV value stays idempotent without doubling ']'
-        json_kv = '{"' + _join("api", "_key") + '":"' + _join("myval", "999") + '"}'
-        got_json = MOD._sanitize_text(json_kv, max_len=200)
-        self.assertIn("[REDACTED]", got_json)
-        self.assertNotIn(_join("myval", "999"), got_json)
-        self.assertEqual(MOD._sanitize_text(got_json, max_len=200), got_json)
-
-        # Truncation right after auth scheme or KV delimiter stays idempotent
-        for prefix in (
-            _join("  ", "api", "_key", " :"),
-            _join("Bea", "rer", " "),
-            _join("pass", "word", ': "'),
-        ):
-            raw_edge = prefix + _join("abcdef", "123456", "7890")
-            edge_cap = len(prefix) + 5
-            got_edge = MOD._sanitize_text(raw_edge, max_len=edge_cap)
-            self.assertLessEqual(len(got_edge), edge_cap)
-            self.assertEqual(MOD._sanitize_text(got_edge, max_len=edge_cap), got_edge)
-
-        # Cut lands on combining marks (10 + 1 + 2 + 3 = 16 > 15; cut=12 is inside e+\u0301+\u0302)
-        raw_comb = "a" * 10 + "e\u0301\u0302zzz"
-        got_comb = MOD._sanitize_text(raw_comb, max_len=15)
-        self.assertLessEqual(len(got_comb), 15)
-        self.assertEqual(got_comb, "a" * 10 + "...")
-        self.assertEqual(MOD._sanitize_text(got_comb, max_len=15), got_comb)
-
-        # Linear-time sanity check on adversarial unterminated sequences and repeated markers
-        pem_head = _join("---", "--", "BE", "GIN", " TEST", "---", "--", " ")
-        adversarial = [
-            "\x1b]0;" + ("x" * 100000),
-            "\x1b[31;" * 20000,
-            pem_head * 5000,
-        ]
-        t0 = time.monotonic()
-        for sample in adversarial:
-            out = MOD._sanitize_text(sample, max_len=200)
-            self.assertLessEqual(len(out), 200)
-            self.assertEqual(MOD._sanitize_text(out, max_len=200), out)
-        self.assertLess(time.monotonic() - t0, 5.0)
-
     def test_stderr_never_echoes_raw_control_or_secret_in_invalid_domain(self) -> None:
-        marker_val = _join("sk", "-", "9999", "8888", "7777", "6666")
+        marker_val = _join("sk", "-", _TOK_TAIL)
         with tempfile.TemporaryDirectory() as td:
             yml = _write_temp(
                 td,
@@ -675,124 +740,22 @@ class SanitizerTests(unittest.TestCase):
                 f'tailnet_magicdns_suffix: "evil.example\\n\\x1b[31m\\u202eresolver {marker_val}"\n'
                 "tailnet_magicdns_nameservers:\n  - 100.100.100.100\n",
             )
-            proc = _run_cli(str(yml))
+            env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+            proc = subprocess.run(
+                [sys.executable, str(SCRIPT), str(yml)],
+                cwd=td,
+                env=env,
+                capture_output=True,
+                check=False,
+            )
             self.assertEqual(proc.returncode, 1)
             self.assertEqual(proc.stdout, b"")
             stderr = proc.stderr.decode("utf-8", errors="replace")
             self.assertNotIn("\x1b", stderr)
             self.assertNotIn("\u202e", stderr)
             self.assertNotIn(marker_val, stderr)
+            self.assertIn(MOD.REDACTED, stderr)
             self.assertEqual(len(stderr.splitlines()), 1)
-
-    def test_scrubs_expanded_vectors_preserves_prose_and_scales_linearly(self) -> None:
-        s1 = _join("Zx9", "Q7m", "K2v", "P8n", "R4w")
-        hex32 = _join("0123", "4567", "89ab", "cdef", "fedc", "ba98", "7654", "3210")
-        der_body = _join("MI", "IE", "owIB", "AAKCAQEA", "0123456789abcdef" * 8)
-
-        cases = [
-            ("ppk_v2_n", _join("Pu", "TTY-User-", "Key-File-2: ssh-rsa\\nEncryption: none\\nPri", "vate-Lines: 1\\nAAAA", s1, "\\nPri", "vate-MAC: deadbeef"), [s1, "deadbeef"]),
-            ("ppk_v2_rn", _join("Pu", "TTY-User-", "Key-File-2: ssh-rsa\\r\\nEncryption: none\\r\\nPri", "vate-Lines: 1\\r\\nAAAA", s1, "\\r\\nPri", "vate-MAC: deadbeef"), [s1, "deadbeef"]),
-            ("ppk_v2_r", _join("Pu", "TTY-User-", "Key-File-2: ssh-rsa\\rEncryption: none\\rPri", "vate-Lines: 1\\rAAAA", s1, "\\rPri", "vate-MAC: deadbeef"), [s1, "deadbeef"]),
-            ("ppk_v3_r_only", _join("Pri", "vate-Lines: 1\\rAAAA", s1), [s1]),
-            ("ppk_partial", _join("Pu", "TTY-User-", "Key-File-3: ssh-ed25519\\nKey-Derivation: Argon2id\\nArgon2-Salt: ", hex32), [hex32]),
-            ("ppk_bad_tail_hdr", _join("Pu", "TTY-User-", "Key-File-2: ssh-rsa\\nPri", "vate-Lines: 1\\nAAAA", s1, "\\nnot-a-mac-tail"), [s1, "not-a-mac-tail"]),
-            ("ppk_bad_tail_hdrless", _join("Pri", "vate-Lines: 1\\nAAAA", s1, "\\nnot-a-mac-tail"), [s1, "not-a-mac-tail"]),
-            ("ppk_mac_only", _join("AAAA", s1, "\\rPri", "vate-MAC: deadbeef01234567"), [s1, "deadbeef01234567"]),
-            ("der_79", _join("k", "ey=", der_body[:79]), [der_body[:30]]),
-            ("der_80", _join("k", "ey=", der_body[:80]), [der_body[:30]]),
-            ("der_100", _join("k", "ey=", der_body[:100]), [der_body[:30]]),
-            ("age_41", _join("AGE-", "SEC", "RET-", "KEY-", "1", "Q" * 25), ["Q" * 15]),
-            ("age_59", _join("AGE-", "SEC", "RET-", "KEY-", "1", "Z" * 43), ["Z" * 20]),
-            ("enc1_uri", _join("https", "%3A%2F%2F", "alice", "%3A", s1, "%40example.com%2Fpath"), [s1, "alice"]),
-            ("enc2_pw", _join("https", "://", "alice", "%253a", s1, "%2540example.com/p"), [s1, "alice"]),
-            ("enc2_pw_upper", _join("https", "://", "alice", "%253A", s1, "%2540example.com/p"), [s1, "alice"]),
-            ("digest_hdr", _join("Author", "ization: Dig", "est ", 'username="a", response="', s1, '"'), [s1]),
-            ("digest_solo", _join("Dig", "est ", 'username="a", nonce="', s1, '", response="', hex32, '"'), [s1, hex32]),
-            ("digest_dbl_brk", _join("Dig", "est [[REDACTED]] ", 'username="a", response="', hex32, '"'), [hex32]),
-            ("env_export_pw_sq", _join("export DB_PASS", "WORD='", s1, "'"), [s1]),
-            ("env_export_pw_dq", _join("export DB_PASS", 'WORD="', s1, '"'), [s1]),
-            ("env_export_tok", _join("export API_", "TOK", "EN=", s1), [s1]),
-            ("query_tok", _join("https", "://example.com/a?access_", "tok", "en=", s1, "&page=2"), [s1]),
-            ("query_pct1", _join("https", "://example.com/a%3Fapi_", "key%3D", s1, "%26page%3D2"), [s1]),
-            ("query_pct2", _join("https", "://example.com/a%253Fapi_", "key%253D", s1, "%2526page%253D2"), [s1]),
-            ("cli_u", _join("cu", "rl", " -sS ", "-u ", "alice", ":", s1, " https://example.com"), [s1, "alice"]),
-            ("cli_user_eq", _join("cu", "rl", " --us", "er=", "alice", ":", s1, " https://example.com"), [s1, "alice"]),
-            ("cli_user_sp", _join("cu", "rl", " --us", "er ", "alice", ":", s1, " https://example.com"), [s1, "alice"]),
-            ("cli_u_glued", _join("cu", "rl", " -u", "alice", ":", s1, " https://example.com"), [s1, "alice"]),
-            ("cli_u_spaced", _join("cu", "rl", " -u ", "[REDACTED] ", s1, " https://example.com"), [s1]),
-            ("cli_u_quoted", _join("cu", "rl", ' -u "', "alice", ":", s1, '" https://example.com'), [s1, "alice"]),
-            ("cli_u_paren", _join("cu", "rl", " -u ", "alice", ":", s1, ")"), [s1, "alice"]),
-            ("cli_u_brack", _join("cu", "rl", " -u ", "alice", ":", s1, "]"), [s1, "alice"]),
-            ("cli_u_tab", _join("cu", "rl", " -u ", "alice", ":", s1, "\tnext"), [s1, "alice"]),
-            ("wh_discord_rel", _join("/api/v9/web", "hooks/123456789012345678/", s1), [s1, "123456789012345678"]),
-            ("wh_discord_short", _join("https", "://dis", "cord.com/api/v10/web", "hooks/1234567890/", s1), [s1, "1234567890"]),
-            ("wh_slack_gov", _join("https", "://hooks.sl", "ack-gov.com/services/T123456789/B123456789/", s1), [s1]),
-            ("wh_slack_short6", _join("https", "://hooks.sl", "ack.com/services/T12345/B12345/", s1), [s1, "T12345"]),
-            ("ovh_app_key", _join("OVH_APPLI", "CATION_KEY=", s1), [s1]),
-            ("ovh_app_sec", _join("OVH_APPLI", "CATION_SEC", "RET=", s1), [s1]),
-            ("ovh_sig", _join("X-Ovh-Sig", "nature: ", s1), [s1]),
-            ("red_smug_at_slash", _join("https", "://[REDACTED]@/", s1, "@example.com/a"), [s1]),
-            ("red_smug_slash", _join("https", "://[REDACTED]/", s1, "@example.com/a"), [s1]),
-            ("red_smug_pct_slash", _join("https", "://[REDACTED]%2F", s1, "@example.com/a"), [s1]),
-            ("red_smug_tok_sp", _join("tok", "en= [REDACTED] ", s1), [s1]),
-            ("red_smug_tok_sp_uri", _join("https", "://example.com/a?tok", "en=[REDACTED] ", s1, "&b=2"), [s1]),
-            ("dbl_slash_eq_red_sp", _join("tok", "en=// [REDACTED] ", s1), [s1]),
-            ("eq_dbl_slash_red_red_sp", _join("tok", "en=//[REDACTED] [REDACTED] ", s1), [s1]),
-            ("slash_only_pw_colon", _join("us", "er:/", s1, "@example.com/p"), [s1]),
-            ("slash_only_pw_user", _join("us", "er/", s1, "@example.com/p"), [s1]),
-            ("at_slash_bare_uri", _join("https", "://@/", s1, "@example.com/a"), [s1]),
-            ("at_slash_bare_pct", _join("https", "://%2540%252F", s1, "@example.com/a"), [s1]),
-            ("at_slash_bare_raw", _join("@/", s1, "@example.com/a"), [s1]),
-            ("cli_bearer_dbl_slash", _join('--header "Author', "ization: Bea", "rer //[REDACTED] ", s1, '"'), [s1]),
-            ("cli_bearer_dbl_slash_red", _join('--header "Author', "ization: Bea", "rer //[REDACTED] [REDACTED] ", s1, '"'), [s1]),
-            ("json_esc_kv", _join(r'{\"api_', r'key\": \"', s1, r'\"}'), [s1]),
-            ("json_esc_pw", _join(r'{\"pass', r'word\": \"', s1, r'\"}'), [s1]),
-            ("red_at_bare_tok", _join("[REDACTED]@", s1), [s1]),
-            ("https_sp_at", _join("https", ":// ", s1, "@example.com"), [s1]),
-            ("hdr_nocolon", _join("X-Auth-Tok", "en ", s1), [s1]),
-            ("auth_eq_bearer", _join("author", "ization=Bea", "rer ", s1), [s1]),
-            ("colon_dbl_open", _join("tok", "en:[[", s1, "]]"), [s1]),
-            ("eq_dbl_open", _join("tok", "en=[[", s1, "]]"), [s1]),
-            ("tok_basic_lit", _join("tok", "en=bas", "ic"), ["basic"]),
-        ]
-        for name, raw, forbids in cases:
-            with self.subTest(case=name):
-                p1 = MOD._sanitize_text(raw, max_len=200000)
-                p2 = MOD._sanitize_text(p1, max_len=200000)
-                for forbidden in forbids:
-                    self.assertNotIn(forbidden, p1)
-                self.assertEqual(p1, p2)
-
-        preserved = [
-            _join("the bea", "rer tok", "en arrived safely"),
-            _join("rate limit tok", "en reset"),
-            _join("git push ", "-u ", "origin main"),
-            _join("TOK", "EN_TTL=3600 max_tok", "ens=4096"),
-            "contact alice@example.com for help",
-            "git@github.com:org/repo.git",
-            "https://example.com/docs?page=2",
-            "https://example.com/@bob/posts",
-            _join("X-Auth-Tok", "en header is missing"),
-        ]
-        for raw in preserved:
-            with self.subTest(preserve=raw):
-                self.assertEqual(MOD._sanitize_text(raw, max_len=200000), raw)
-
-        # Ensure adversarial inputs remain strictly linear under generous CI headroom.
-        scaling_samples = [
-            "https://%253a%2540" * 2630,
-            "https://" + "%252f%2540" * 5000 + "example.com",
-            "https://" + "@ " * 25000,
-            "[" * 8000 + "@example.com",
-            _join("tok", "en:") + "[" * 50000,
-            _join("tok", "en=") + "[" * 50000,
-            _join(r'{\"pass', r'word\":\"v\"}') * 2500,
-        ]
-        t0 = time.monotonic()
-        for sample in scaling_samples:
-            out = MOD._sanitize_text(sample, max_len=200000)
-            self.assertEqual(MOD._sanitize_text(out, max_len=200000), out)
-        self.assertLess(time.monotonic() - t0, 2.0)
 
 
 if __name__ == "__main__":
