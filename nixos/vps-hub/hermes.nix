@@ -15,6 +15,23 @@ let
   python = pkgs.python314;
   loopback = "127.0.0.1";
   address = cfg.tailnetAddress;
+  # Pip-wheel entrypoints under ${runtimeBin} need host libc helpers outside their venv.
+  pipWheelLdLibraryPath = lib.makeLibraryPath [
+    pkgs.stdenv.cc.cc.lib
+    pkgs.zlib
+    pkgs.zstd
+    pkgs.openssl
+  ];
+  prismaQueryEngine = "${migration}/prisma-engines/query-engine";
+  prismaSchemaEngine = "${migration}/prisma-engines/schema-engine";
+  prismaEngineExports = ''
+    if [ ! -x ${prismaQueryEngine} ] || [ ! -x ${prismaSchemaEngine} ]; then
+      echo 'Staged Prisma engines missing; need executable query-engine and schema-engine under ${migration}/prisma-engines/' >&2
+      exit 1
+    fi
+    export PRISMA_QUERY_ENGINE_BINARY=${prismaQueryEngine}
+    export PRISMA_SCHEMA_ENGINE_BINARY=${prismaSchemaEngine}
+  '';
   tailscale = config.services.tailscale.package;
   funnel = pkgs.writeShellScriptBin "hermes-funnel" ''
     exec ${python}/bin/python3 ${./hermes-funnel.py} ${tailscale}/bin/tailscale "$@"
@@ -47,6 +64,7 @@ let
     pkgs.coreutils
     pkgs.curl
     pkgs.findutils
+    pkgs.gh # cron 61817e4f5f4f (core-6332-probe-watch) calls it
     pkgs.git
     pkgs.gnugrep
     pkgs.gnused
@@ -97,6 +115,7 @@ let
         DBUS_SESSION_BUS_ADDRESS = "unix:path=/run/agent-session-bus/bus";
         TZ = "America/New_York";
         SSL_CERT_FILE = "/etc/ssl/certs/ca-certificates.crt";
+        LD_LIBRARY_PATH = pipWheelLdLibraryPath;
       } // environment;
       serviceConfig = {
         ExecStart = start;
@@ -134,11 +153,20 @@ let
           @authorized header Authorization "Bearer {${dollar}${token}}"
           handle @authorized {
             ${lib.optionalString mcp ''
-              @funnel path /hermes-mcp
-              rewrite @funnel /mcp
+              # Tailscale strips the --set-path mount before proxying, so the
+              # public /hermes-mcp arrives as / and /hermes-mcp/mcp as /mcp.
+              # Direct loopback callers may still send the prefix.
+              @bare path / /hermes-mcp
+              rewrite @bare /mcp
+              @prefixed path /hermes-mcp/*
+              uri @prefixed strip_prefix /hermes-mcp
             ''}
             reverse_proxy http://${loopback}:${toString upstream} {
               header_up -Authorization
+              ${lib.optionalString mcp ''
+                # mcp-proxy answers 421 to the public Funnel Host header.
+                header_up Host {upstream_hostport}
+              ''}
               flush_interval -1
             }
           }
@@ -270,7 +298,6 @@ in
         conditions = activation ++ [ "${hermesHome}/config.yaml" ];
         dependencies = [ "agent-session-bus.service" "litellm.service" "hermes-bot-screen.service" ];
         environment = {
-          LD_LIBRARY_PATH = lib.makeLibraryPath [ pkgs.zstd ];
           DISPLAY = ":90";
           XAUTHORITY = "/run/hermes-bot-screen/Xauthority";
         };
@@ -290,6 +317,7 @@ in
           (runtime "mcp-proxy") "--host" loopback "--port" "18790" "--pass-environment"
           "--" (runtime "hermes-mcp-plus")
         ];
+        environment.HERMES_BIN = runtime "hermes";
       };
       hermes-mcp-auth = service {
         name = "mcp-auth";
@@ -375,8 +403,13 @@ in
           + ''
             export DATABASE_URL="$LITELLM_DATABASE_URL"
           ''
+          + prismaEngineExports
           + command [ (runtime "litellm") "--config" "${home}/.litellm/config.yaml" "--host" loopback "--port" "4000" ];
-        conditions = staging ++ [ "${home}/.litellm/config.yaml" ];
+        conditions = staging ++ [
+          "${home}/.litellm/config.yaml"
+          prismaQueryEngine
+          prismaSchemaEngine
+        ];
         dependencies = [ "litellm-postgres.service" ];
       };
       basic-memory-mcp = service {
@@ -421,6 +454,11 @@ in
       };
       hermes-bot-screen = service {
         name = "bot-screen";
+        # cua-driver is a staged, reviewed entrypoint (hermes-staging.md). Until it is
+        # supplied, stay inactive instead of crash-looping: the failing restarts made
+        # switch-to-configuration (and so nixos-upgrade) exit 4. Bot Screen / cua-driver
+        # is operator-ruled non-gating for parity (e2868b5).
+        conditions = staging ++ [ (runtime "cua-driver") ];
         command = ''
           export PATH=${runtimeBin}:"$PATH"
           for executable in Xvnc xfwm4 xfce4-panel xfdesktop xfsettingsd dbus-run-session \
@@ -439,7 +477,6 @@ in
         command = command [ "${python}/bin/python3" "${casProbe}" ];
         conditions = [ ];
         autoStart = false;
-        environment.LD_LIBRARY_PATH = lib.makeLibraryPath [ pkgs.zstd ];
         configOverrides = {
           Type = "oneshot";
           Restart = "no";

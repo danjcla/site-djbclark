@@ -130,14 +130,14 @@ def copy(code):
     env = dict(os.environ, OTP_CODE=code)
     try:
         r = subprocess.run(["/usr/bin/osascript", "-l", "JavaScript", "-e", js], env=env,
-                           capture_output=True, timeout=5)
+                           capture_output=True, timeout=5, check=False)
         if r.returncode == 0:
             return "concealed"
     except subprocess.SubprocessError:
         pass
     try:
         r = subprocess.run([os.path.expanduser("~/ops/site-private-djbclark/bin/clip"), "-q"],
-                           input=code.encode(), capture_output=True, timeout=10)
+                           input=code.encode(), capture_output=True, timeout=10, check=False)
         return "clip" if r.returncode == 0 else "FAILED"
     except subprocess.SubprocessError:
         return "FAILED"

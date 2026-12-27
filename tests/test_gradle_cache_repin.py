@@ -165,7 +165,9 @@ def test_verify_full_flow_and_new_bundle_fallback(tmp_path, capsys):
         }
     )
 
-    def fake_run(cmd, cwd=None, text=False, capture_output=True):
+    def fake_run(cmd, cwd=None, text=False, capture_output=True, check=False, timeout=None):
+        assert check is False
+        assert timeout is not None and timeout > 0
         calls.append(cmd)
         if cmd[:3] == ["gh", "release", "download"]:
             out_dir = Path(cmd[cmd.index("-D") + 1])
@@ -222,7 +224,7 @@ def test_verify_rejects_key_revoked_on_main(tmp_path):
         }
     )
 
-    def fake_run(cmd, cwd=None, text=False, capture_output=True):
+    def fake_run(cmd, cwd=None, text=False, capture_output=True, check=False, timeout=None):
         if cmd[:3] == ["gh", "release", "download"]:
             out_dir = Path(cmd[cmd.index("-D") + 1])
             (out_dir / "release-key-manifest.json").write_text(rel_manifest)
@@ -261,7 +263,7 @@ def test_verify_rejects_rotated_key_mismatch_on_main(tmp_path):
         }
     )
 
-    def fake_run(cmd, cwd=None, text=False, capture_output=True):
+    def fake_run(cmd, cwd=None, text=False, capture_output=True, check=False, timeout=None):
         if cmd[:3] == ["gh", "release", "download"]:
             out_dir = Path(cmd[cmd.index("-D") + 1])
             (out_dir / "release-key-manifest.json").write_text(rel_manifest)
