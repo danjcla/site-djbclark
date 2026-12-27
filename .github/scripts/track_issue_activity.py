@@ -86,7 +86,7 @@ def fetch_batch_graphql(batch: list[dict]) -> dict[str, dict]:
         else:
             cmd.extend(["-f", f"{k}={v}"])
 
-    proc = subprocess.run(cmd, text=True, capture_output=True, timeout=60)
+    proc = subprocess.run(cmd, text=True, capture_output=True, timeout=60, check=False)
     if not proc.stdout.strip():
         return {}
     try:

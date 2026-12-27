@@ -156,7 +156,7 @@ def _without_request_count_growth(base: Any, tgt: Any) -> Any:
                 out[k] = _without_request_count_growth(b, v)
         return out
     if isinstance(base, list) and isinstance(tgt, list) and len(base) == len(tgt):
-        return [_without_request_count_growth(b, t) for b, t in zip(base, tgt)]
+        return [_without_request_count_growth(b, t) for b, t in zip(base, tgt, strict=True)]
     return tgt
 
 
@@ -178,7 +178,7 @@ def _without_live_pool_churn(base: Any, tgt: Any, waived: list[str], prefix: str
     if isinstance(base, list) and isinstance(tgt, list) and len(base) == len(tgt):
         return [
             _without_live_pool_churn(b, t, waived, f"{prefix}[{i}]")
-            for i, (b, t) in enumerate(zip(base, tgt))
+            for i, (b, t) in enumerate(zip(base, tgt, strict=True))
         ]
     return tgt
 
@@ -810,7 +810,7 @@ def _diff_recursive(b: Any, t: Any, path: str, gaps: list[str], allow_paths: set
         if len(b) != len(t):
             gaps.append(f"{path}: list length mismatch baseline={len(b)} target={len(t)}")
             return
-        for idx, (bi, ti) in enumerate(zip(b, t)):
+        for idx, (bi, ti) in enumerate(zip(b, t, strict=True)):
             _diff_recursive(bi, ti, f"{path}[{idx}]", gaps, allow_paths)
     elif b != t:
         # M2: Never print raw string values in gap text (avoid leaking unrecognized config values).

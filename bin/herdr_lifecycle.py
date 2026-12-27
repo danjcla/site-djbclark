@@ -78,7 +78,7 @@ class HerdrLifecycleReporter:
 
         self._log(f"CLI: {' '.join(cmd)}")
         try:
-            result = subprocess.run(cmd, capture_output=True, text=True, timeout=5)
+            result = subprocess.run(cmd, capture_output=True, text=True, timeout=5, check=False)
             if result.returncode != 0:
                 self._log(f"CLI failed: {result.stderr.strip()}")
                 return False
@@ -121,7 +121,7 @@ class HerdrLifecycleReporter:
         ]
         self._log(f"Release CLI: {' '.join(cmd)}")
         try:
-            result = subprocess.run(cmd, capture_output=True, text=True, timeout=5)
+            result = subprocess.run(cmd, capture_output=True, text=True, timeout=5, check=False)
             success = result.returncode == 0
             if success:
                 self._log("Released authority")

@@ -32,7 +32,7 @@ LINUX_UNIT = "update-locatedb"
 
 def launchd_info():
     p = subprocess.run(["launchctl", "print", f"gui/{os.getuid()}/{LABEL}"],
-                       capture_output=True, text=True)
+                       capture_output=True, text=True, check=False, timeout=15)
     if p.returncode != 0:
         return None
     m = re.search(r"last exit code = (\S+)", p.stdout)
@@ -63,8 +63,11 @@ def db_problems(db, max_age_hours, now):
 
 
 def systemd_property(unit, name):
-    p = subprocess.run(["systemctl", "show", unit, f"--property={name}", "--value"],
-                       capture_output=True, text=True)
+    try:
+        p = subprocess.run(["systemctl", "show", unit, f"--property={name}", "--value"],
+                           capture_output=True, text=True, check=False, timeout=15)
+    except subprocess.TimeoutExpired as exc:
+        return f"unknown (timed out after {exc.timeout}s)"
     return p.stdout.strip() if p.returncode == 0 else f"unknown ({p.stderr.strip()[:120]})"
 
 
@@ -84,12 +87,16 @@ def check(max_age_hours, now=None, platform=None):
     if (platform or sys.platform).startswith("linux"):
         return linux_problems(max_age_hours, now)
     problems = db_problems(DB, max_age_hours, now)
-    info = launchd_info()
-    if info is None:
-        problems.append(f"LaunchAgent {LABEL} is not loaded (launchctl bootstrap gui/{os.getuid()} "
-                        f"~/Library/LaunchAgents/{LABEL}.plist)")
-    elif info["last_exit"] not in ("0", "(never exited)"):
-        problems.append(f"last reindex exited with code {info['last_exit']}; see {LOG}")
+    try:
+        info = launchd_info()
+    except subprocess.TimeoutExpired as exc:
+        problems.append(f"launchctl print timed out after {exc.timeout}s for {LABEL}")
+    else:
+        if info is None:
+            problems.append(f"LaunchAgent {LABEL} is not loaded (launchctl bootstrap gui/{os.getuid()} "
+                            f"~/Library/LaunchAgents/{LABEL}.plist)")
+        elif info["last_exit"] not in ("0", "(never exited)"):
+            problems.append(f"last reindex exited with code {info['last_exit']}; see {LOG}")
     try:
         tail = LOG.read_text(errors="replace").splitlines()[-40:]
         bad = [l for l in tail if re.search(r"permission denied|operation not permitted|error", l, re.I)]

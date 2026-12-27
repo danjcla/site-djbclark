@@ -1471,7 +1471,7 @@ def audit_slot(now):
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
-            raise OSError(0, "another sweep is running")
+            raise OSError(0, "another sweep is running") from None
         raw = os.pread(fd, 32, 0).strip()
         last = int(raw) if raw.isdigit() else None
         if last is not None and 0 <= now - last < AUDIT_MIN_GAP:
