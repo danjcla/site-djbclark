@@ -89,8 +89,9 @@ jobs:
       # Default checkout of a pull request is GitHub's merge commit of head into base: what a
       # merge would deploy. Its first parent is the base tip it was made against.
       - name: Check out the merge result
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          persist-credentials: false
           fetch-depth: 0
 
       - name: Does this change touch tendcf?
@@ -123,7 +124,7 @@ jobs:
 
       - name: Install Nix
         if: ${{ steps.decide.outputs.nix_changed == 'true' }}
-        uses: cachix/install-nix-action@v31
+        uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086 # v31
         with:
           extra_nix_config: |
             experimental-features = nix-command flakes
@@ -154,7 +155,7 @@ jobs:
 
       - name: Upload the consent artifact
         if: ${{ !cancelled() && steps.decide.outputs.touches == 'true' }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: tendcf-consent
           path: ${{ env.WORK }}/consent.md
@@ -172,10 +173,12 @@ jobs:
       TENDCF_REQUIRE_TOOLS: "1"
     steps:
       - name: Check out
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - name: Install Nix
-        uses: cachix/install-nix-action@v31
+        uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086 # v31
         with:
           extra_nix_config: |
             experimental-features = nix-command flakes
@@ -205,16 +208,19 @@ jobs:
       BEFORE_SHA: ${{ github.event.before }}
     steps:
       - name: Check out
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          persist-credentials: false
           fetch-depth: 0
 
       - name: Pushed tendcf changes came from a merged pull request
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
           set -euo pipefail
           python3 "$SCRIPTS/consent.py" push-check --slug "${{ github.repository }}" \
             --before "$BEFORE_SHA" --sha "${{ github.sha }}" \
-            --default-branch "${{ github.event.repository.default_branch }}"
+            --default-branch "$DEFAULT_BRANCH"
 
       # Any pushed change under nixos/ (a .nix file or the lock) or to the gate's files can add
       # a unit or script that runs cf-agent without a line that says so, and the weekly lock bot
@@ -229,7 +235,7 @@ jobs:
 
       - name: Install Nix
         if: ${{ !cancelled() && steps.nix.outputs.nix_changed == 'true' }}
-        uses: cachix/install-nix-action@v31
+        uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086 # v31
         with:
           extra_nix_config: |
             experimental-features = nix-command flakes

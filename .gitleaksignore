@@ -1,0 +1,2 @@
+# Synthetic CI bearer token (ci-hermes-mcp-token) in the hermes-held VM test.
+750942d8a445890f76e69401d1cea47e6f1b31fe:nixos/tests/hermes-held.nix:curl-auth-header:229

@@ -636,6 +636,12 @@ def parse_env_keys(env_path: Path) -> list[str]:
         return []
     return sorted(keys)
 
+CRON_SCHEDULER_OWNED_FIELDS = frozenset({
+    "canonical_completions", "failure_streak", "fire_claim", "last_delivery_error",
+    "last_delivery_reached_none", "last_delivery_unverified", "last_dispatch", "last_error",
+    "last_failure", "last_run_silent", "monitor_state",
+})
+
 
 def _sanitize_auth_node(node: Any, parent_key: str = "") -> Any:
     """Recursively sanitize auth.json across providers, credential_pool, and top-level keys.
@@ -887,6 +893,11 @@ def inspect_cron_jobs(hermes_home: Path) -> dict[str, Any]:
         }
         raw_blob = json.dumps(payload_fields, sort_keys=True, separators=(",", ":"))
         canon_blob = _canonicalize_text_paths(raw_blob)
+        # Also without scheduler-owned run state, for the post-cutover --waive-runtime-churn compare.
+        stable_fields = {k: v for k, v in payload_fields.items() if k not in CRON_SCHEDULER_OWNED_FIELDS}
+        if isinstance(stable_fields.get("repeat"), dict):
+            stable_fields["repeat"] = {k: v for k, v in stable_fields["repeat"].items() if k != "completed"}
+        stable_blob = _canonicalize_text_paths(json.dumps(stable_fields, sort_keys=True, separators=(",", ":")))
         script_ref = j.get("script") or j.get("command") or j.get("cmd") or ""
         script_path: Path | None = None
         if isinstance(script_ref, str) and script_ref.strip():
@@ -905,6 +916,7 @@ def inspect_cron_jobs(hermes_home: Path) -> dict[str, Any]:
             "schedule": schedule,
             "raw_payload_sha256": _sha256_bytes(raw_blob.encode("utf-8")),
             "canonical_payload_sha256": _sha256_bytes(canon_blob.encode("utf-8")),
+            "stable_payload_sha256": _sha256_bytes(stable_blob.encode("utf-8")),
             "script_deps": deps,
         }
     return {
