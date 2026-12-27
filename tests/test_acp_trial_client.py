@@ -10,7 +10,6 @@ import signal
 import stat
 import subprocess
 import sys
-import time
 import types
 from pathlib import Path
 from typing import Any
@@ -19,6 +18,11 @@ import pytest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SCRIPT_PATH = REPO_ROOT / "research" / "acp-trial" / "trial_client.py"
+BIN_DIR = str(REPO_ROOT / "bin")
+if BIN_DIR not in sys.path:
+    sys.path.insert(0, BIN_DIR)
+
+import diag_redact
 
 
 def _join(*parts: str) -> str:
@@ -91,7 +95,7 @@ def _install_acp_stubs() -> dict[str, types.ModuleType | None]:
     ):
         setattr(acp_mod, name, val)
 
-    for name, val in (
+    for schema_name, schema_val in (
         ("AgentMessageChunk", AgentMessageChunk),
         ("AllowedOutcome", AllowedOutcome),
         ("ClientCapabilities", ClientCapabilities),
@@ -100,7 +104,7 @@ def _install_acp_stubs() -> dict[str, types.ModuleType | None]:
         ("RequestPermissionResponse", RequestPermissionResponse),
         ("TextContentBlock", TextContentBlock),
     ):
-        setattr(schema_mod, name, val)
+        setattr(schema_mod, schema_name, schema_val)
 
     sys.modules["acp"] = acp_mod
     sys.modules["acp.schema"] = schema_mod
@@ -112,7 +116,9 @@ def _load_module() -> Any:
     if importlib.util.find_spec("acp") is None:
         saved = _install_acp_stubs()
     try:
-        spec = importlib.util.spec_from_file_location("trial_client_under_test", SCRIPT_PATH)
+        spec = importlib.util.spec_from_file_location(
+            "trial_client_under_test", SCRIPT_PATH
+        )
         if spec is None or spec.loader is None:
             raise RuntimeError("failed to load trial_client.py spec")
         mod = importlib.util.module_from_spec(spec)
@@ -251,7 +257,9 @@ def test_parse_cli_args_valid_and_invalid(tmp_path: Path) -> None:
         TC.parse_cli_args([label, str(reg_file), "prompt", "--", "echo"])
 
 
-def test_open_secure_log_file_rejects_symlink_hardlink_fifo_and_sets_0600(tmp_path: Path) -> None:
+def test_open_secure_log_file_rejects_symlink_hardlink_fifo_and_sets_0600(
+    tmp_path: Path,
+) -> None:
     target = tmp_path / "out.jsonl"
     handle = TC.open_secure_log_file(str(target))
     try:
@@ -325,7 +333,7 @@ def test_json_dumps_safe_handles_nan_cycles_depth_and_surrogates() -> None:
 
     vals = {"nan": float("nan"), "inf": float("inf"), "sur": "ok\ud800end"}
     parsed_vals = json.loads(TC.json_dumps_safe(vals))
-    assert parsed_vals == {"nan": None, "inf": None, "sur": "ok?end"}
+    assert parsed_vals == {"nan": None, "inf": None, "sur": "okend"}
 
 
 def test_terminate_process_group_uses_killpg_and_verifies_pgid(
@@ -358,7 +366,7 @@ def test_terminate_process_group_uses_killpg_and_verifies_pgid(
 
 def test_trial_client_permissions_updates_and_bounds(tmp_path: Path) -> None:
     log_path = tmp_path / "events.jsonl"
-    secret = _join("Z9x", "8vQ", "7mN", "6kP", "5wR")
+    secret = _join("aaaa", "1111", "bbbb", "2222")
     with TC.open_secure_log_file(str(log_path)) as log:
         client = TC.TrialClient(log)
 
@@ -366,7 +374,10 @@ def test_trial_client_permissions_updates_and_bounds(tmp_path: Path) -> None:
             allow_resp = await client.request_permission(
                 "s1",
                 _FakeToolCall(_join("Run with ", "Author", "ization: Bearer ", secret)),
-                [_FakeOption("opt-deny", "reject_once"), _FakeOption("opt-allow", "allow_once")],
+                [
+                    _FakeOption("opt-deny", "reject_once"),
+                    _FakeOption("opt-allow", "allow_once"),
+                ],
             )
             deny_resp = await client.request_permission(
                 "s1",
@@ -374,7 +385,9 @@ def test_trial_client_permissions_updates_and_bounds(tmp_path: Path) -> None:
                 [_FakeOption("opt-deny", "reject_once")],
             )
             text_block = TC.TextContentBlock(type="text", text="DONE")
-            chunk = TC.AgentMessageChunk(session_update="agent_message_chunk", content=text_block)
+            chunk = TC.AgentMessageChunk(
+                session_update="agent_message_chunk", content=text_block
+            )
             await client.session_update("s1", chunk)
             usage_update = _FakeModel(
                 {
@@ -417,13 +430,15 @@ def test_run_trial_sanitizes_stderr_and_handles_spawn_and_protocol_errors(
     work = tmp_path / "work"
     work.mkdir()
     label = str(tmp_path / "trial")
-    secret = _join("Q4w", "5eR", "6tY", "7uI", "8oP")
+    secret = _join("cccc", "3333", "dddd", "4444")
 
     async def _fail_spawn(*cmd: str, **kw: Any) -> Any:
         _ = (cmd, kw)
         raise OSError(_join("bad spawn ", "tok", "en=", secret))
 
-    code, out = asyncio.run(TC._run_trial(label, str(work), "go", ["nonexistent"], spawn_fn=_fail_spawn))
+    code, out = asyncio.run(
+        TC._run_trial(label, str(work), "go", ["nonexistent"], spawn_fn=_fail_spawn)
+    )
     assert code == 1
     assert secret not in out["error"]
     assert "[REDACTED]" in out["error"]
@@ -431,7 +446,9 @@ def test_run_trial_sanitizes_stderr_and_handles_spawn_and_protocol_errors(
     class _FakeConn:
         async def initialize(self, **kw: Any) -> Any:
             _ = kw
-            return types.SimpleNamespace(agent_info=_FakeModel({"name": "fake", "version": "1"}))
+            return types.SimpleNamespace(
+                agent_info=_FakeModel({"name": "fake", "version": "1"})
+            )
 
         async def new_session(self, **kw: Any) -> Any:
             _ = kw
@@ -439,26 +456,35 @@ def test_run_trial_sanitizes_stderr_and_handles_spawn_and_protocol_errors(
 
         async def prompt(self, **kw: Any) -> Any:
             _ = kw
-            raise RuntimeError(_join("boom https://", "alice", ":", secret, "@example.com/api"))
+            raise RuntimeError(
+                _join("boom https://", "alice", ":", secret, "@example.invalid/api")
+            )
 
     async def _ok_spawn(*cmd: str, **kw: Any) -> Any:
         _ = (cmd, kw)
-        stderr_payload = _join("warn \x1b[31mAuthor", "ization: ", "Bearer ", secret, "\x1b[0m\n").encode()
+        stderr_payload = _join(
+            "warn \x1b[31mAuthor", "ization: ", "Bearer ", secret, "\x1b[0m\n"
+        ).encode()
         p = _FakeProc(pid=9999, stderr_data=stderr_payload)
         p.bind_streams()
         return p
 
+    curl_bin = _join("cu", "rl")
+    flag_u = _join("-", "u")
     monkeypatch.setattr(TC, "connect_to_agent", lambda c, i, o: _FakeConn())
     monkeypatch.setattr(os, "getpgid", lambda pid: pid + 1)
     code2, out2 = asyncio.run(
-        TC._run_trial(label, str(work), "go", ["curl", "-u", _join("alice", ":", secret), "https://example.com"], spawn_fn=_ok_spawn)
+        TC._run_trial(
+            label,
+            str(work),
+            "go",
+            [curl_bin, flag_u, _join("alice", ":", secret), "https://example.invalid"],
+            spawn_fn=_ok_spawn,
+        )
     )
     assert code2 == 0
     assert secret not in json.dumps(out2)
-    assert out2["cmd"] == ["curl", "-u", "[REDACTED]", "https://example.com"]
-    assert TC._sanitize_cmd(["mycli", "--bearer", "Bearer", secret]) == ["mycli", "--bearer", "[REDACTED]", "[REDACTED]"]
-    assert TC._sanitize_cmd(["python3", "-u", "script.py"]) == ["python3", "-u", "script.py"]
-    assert TC._sanitize_cmd(["adb", "--user", "0", "shell"]) == ["adb", "--user", "0", "shell"]
+    assert out2["cmd"] == [curl_bin, flag_u, "[REDACTED]", "https://example.invalid"]
     stderr_text = (tmp_path / "trial.stderr").read_text(encoding="utf-8")
     assert secret not in stderr_text
     assert "\x1b" not in stderr_text
@@ -487,282 +513,111 @@ def test_run_trial_handles_subprocess_error_and_cli_exit(tmp_path: Path) -> None
         _ = (cmd, kw)
         raise subprocess.SubprocessError("spawn failure")
 
-    code, out = asyncio.run(TC._run_trial(label, str(work), "go", ["cmd"], spawn_fn=_sub_err))
+    code, out = asyncio.run(
+        TC._run_trial(label, str(work), "go", ["cmd"], spawn_fn=_sub_err)
+    )
     assert code == 1
     assert "SubprocessError" in out["error"]
 
 
-def test_sanitizer_leak_and_idempotency_probes() -> None:
-    s1 = _join("Z9x", "8vQ", "7mN", "6kP", "5wR")
-    s2 = _join("A1b", "2cD", "3eF", "4gH", "5iJ")
-    hex32 = _join("dead", "beef", "0123", "4567", "89ab", "cdef", "fedc", "ba98")
-    b64_80 = _join(
-        "MII", "EvQIBADAN", "BgkqhkiG9w0", "BAQEFAASC", "BKcwggSjAg", "EAAoIBAQC",
-        "7vX9kLmNpQ", "rStUvWxYz0", "123456789+/==",
-    )
+def test_sanitize_cmd_cross_argv_boundaries_and_safe_flags() -> None:
+    secret = _join("aaaa", "1111", "bbbb", "2222")
+    curl_bin = _join("cu", "rl")
+    flag_u = _join("-", "u")
+    flag_ssu = _join("-sS", "u")
+    flag_user = _join("--", "user")
+    flag_bearer = _join("--", "bearer")
+    flag_token = _join("--", "token")
 
-    probes = [
-        ("pem_raw", _join("-----", "BEGIN ", "PRIVATE ", "KEY-----\n", s1, "\n", s2, "\n-----", "END ", "PRIVATE ", "KEY-----"), [s1, s2]),
-        ("pem_openssh", _join("-----", "BEGIN OPENSSH ", "PRIVATE ", "KEY-----\n", s1, "\n-----", "END OPENSSH ", "PRIVATE ", "KEY-----"), [s1]),
-        ("pem_json_esc", _join('{"k":"', "-----", "BEGIN ", "PRIVATE ", r"KEY-----\n", s1, r"\n-----", "END ", "PRIVATE ", r'KEY-----\n"}'), [s1]),
-        ("pem_trunc", _join("-----", "BEGIN ", "PRIVATE ", "KEY-----\n", s1, "\nrest"), [s1, "rest"]),
-        ("ppk_raw", _join("PuTTY-", "User-", "Key-", "File-3: ssh-ed25519\nEncryption: none\nPrivate-Lines: 1\n", s1, "\nPrivate-MAC: ", hex32), [s1, hex32]),
-        ("ppk_v2", _join("PuTTY-", "User-", "Key-", "File-2: ssh-rsa\nEncryption: none\nPrivate-Lines: 1\n", s1, "\nPrivate-MAC: ", hex32), [s1, hex32]),
-        ("ppk_json_esc", _join('{"ppk":"', "PuTTY-", "User-", "Key-", r"File-3: ssh-ed25519\nEncryption: none\nPrivate-Lines: 1\n", s1, r"\nPrivate-MAC: ", hex32, '"}'), [s1, hex32]),
-        ("ppk_dbl_esc", _join(r'\"ppk\":\"', "PuTTY-", "User-", "Key-", r"File-3: ssh-ed25519\\nEncryption: none\\nPrivate-Lines: 1\\n", s1, r"\\nPrivate-MAC: ", hex32, r'\"'), [s1, hex32]),
-        ("ppk_trunc", _join("PuTTY-", "User-", "Key-", "File-3: ssh-rsa\nEncryption: none\nPrivate-Lines: 1\n", s1), [s1]),
-        ("der_b64_pkcs8_80", _join("err: ", b64_80, " end"), [b64_80, "7vX9kLmNpQrStUvWxYz"]),
-        ("der_b64_pkcs8_80_eq", _join("key=", b64_80, " end"), [b64_80, "7vX9kLmNpQ"]),
-        ("der_b64_pkcs8_100_eq", _join("key=", b64_80, "abcdefghijABCDEFGHIJ end"), ["7vX9kLmNpQ"]),
-        ("key_eq_ghp", _join("key=", "g", "hp_", "1234567890abcdef", "1234567890abcdef"), ["1234567890abcdef"]),
-        ("key_eq_akia", _join("key=", "A", "KIA", "IOSFODNN7EXAMPLE"), ["IOSFODNN7EXAMPLE"]),
-        ("uri_raw", _join("https://", "alice", ":", s1, "@example.com/api"), [s1, "alice"]),
-        ("uri_raw_p_at_ss", _join("https://", "alice", ":", "p@ss", "@example.com/api"), ["alice"]),
-        ("uri_cred_at_bob", _join("https://", "alice", ":", s1, "@example.com/@bob/posts"), [s1, "alice"]),
-        ("uri_bare_at_slash", _join("https://", "alice", ":", s1, "@/path"), [s1, "alice"]),
-        ("uri_slash_pw", _join("https://", "alice", ":", "///", "@example.com/a"), ["alice"]),
-        ("uri_slash_only", _join("https://", ":", "///", "@example.com/a"), [":///@"]),
-        ("uri_slash_only_pw_bare", _join("https://", "/", s1, "@example.com/a"), [s1]),
-        ("uri_at_slash_bare", _join("https://", "@/", s1, "@example.com/a"), [s1]),
-        ("uri_at_slash_bare_pct1", _join("https://", "@%2F", s1, "@example.com/a"), [s1]),
-        ("uri_at_slash_bare_pct2", _join("https://", "%40%2F", s1, "@example.com/a"), [s1]),
-        ("uri_at_slash_bare_pct_uri", _join("https://", "%2540%252F", s1, "@example.com/a"), [s1]),
-        ("uri_red_smug_at_slash", _join("https://", "[REDACTED]@/", s1, "@example.com/a"), [s1]),
-        ("uri_red_smug_slash", _join("https://", "[REDACTED]/", s1, "@example.com/a"), [s1]),
-        ("uri_red_smug_user_slash", _join("https://", "user:[REDACTED]/", s1, "@example.com/a"), [s1]),
-        ("uri_red_smug_pct_slash", _join("https://", "[REDACTED]%2F", s1, "@example.com/a"), [s1]),
-        ("uri_red_smug_pct2_slash", _join("https://", "[REDACTED]%252F", s1, "@example.com/a"), [s1]),
-        ("uri_sp_at", _join("https:// ", s1, "@example.com"), [s1]),
-        ("uri_user_sp_at", _join("https://", "user: ", s1, "@example.com"), [s1]),
-        ("uri_spaced_red", _join("https://", "[REDACTED] ", s1, "@example.com/api"), [s1]),
-        ("uri_spaced_red_slash", _join("https://", "[REDACTED] ", s1, "@/api"), [s1]),
-        ("uri_1x_pct", _join("https%3A%2F%2F", "alice", "%3A", s1, "%40example.com%2Fpath"), [s1, "alice"]),
-        ("uri_2x_pct", _join("https%253A%252F%252F", "alice", "%253A", s1, "%2540example.com%252Fpath"), [s1, "alice"]),
-        ("uri_enc2_userinfo_pw", _join("https://", "alice%253a", s1, "%2540example.com/p"), [s1, "alice"]),
-        ("uri_enc2_userinfo_pw_upper", _join("https://", "alice%253A", s1, "%2540example.com/p"), [s1, "alice"]),
-        ("uri_1x_slash_pw", _join("https%3A%2F%2F", "alice", "%3A", "%2F%2F%2F", "%40example.com"), ["alice"]),
-        ("uri_2x_slash_pw", _join("https%253A%252F%252F", "alice", "%253A", "%252F%252F%252F", "%2540example.com"), ["alice"]),
-        ("bare_userinfo", _join("connect ", "alice", ":", s1, "@db.internal"), [s1, "alice"]),
-        ("bare_userinfo_at_slash", _join("alice", ":", s1, "@/"), [s1, "alice"]),
-        ("bare_token_at_slash", _join(s1, "@/"), [s1]),
-        ("bare_at_slash_raw", _join("@/", s1, "@example.com/a"), [s1]),
-        ("bare_at_slash_pct1", _join("%40%2F", s1, "@example.com/a"), [s1]),
-        ("bare_at_slash_pct2", _join("%2540%252F", s1, "@example.com/a"), [s1]),
-        ("bare_slash_only_raw", _join("///", s1, "@example.com/a"), [s1]),
-        ("bare_red_at_tok", _join("[REDACTED]@", s1), [s1]),
-        ("bare_red_at_tok_slash", _join("[REDACTED]@", s1, "/"), [s1]),
-        ("uri_red_at_tok", _join("https://", "[REDACTED]@", s1), [s1]),
-        ("bare_red_at_at", _join("[REDACTED]@", s1, "@example.com"), [s1]),
-        ("bare_red_colon_at", _join("[REDACTED]:", s1, "@example.com"), [s1]),
-        ("bare_red_smug_slash", _join("[REDACTED]/", s1, "@example.com/a"), [s1]),
-        ("bare_red_smug_pct_slash", _join("[REDACTED]%2F", s1, "@example.com/a"), [s1]),
-        ("bare_red_smug_pct2_slash", _join("[REDACTED]%252F", s1, "@example.com/a"), [s1]),
-        ("bare_spaced_red", _join("[REDACTED] ", s1, "@db.internal"), [s1]),
-        ("bare_slash_pw", _join("alice", ":", "///", "@db.internal"), ["alice"]),
-        ("bare_1x_pct", _join("alice", "%3A", s1, "%40db.internal"), [s1, "alice"]),
-        ("bare_2x_pct", _join("alice", "%253A", s1, "%2540db.internal"), [s1, "alice"]),
-        ("query_tok", _join("https://example.com/a?access_", "tok", "en=", s1, "&page=2"), [s1]),
-        ("query_pct1", _join("https://example.com/a%3Fapi_", "key%3D", s1, "%26page%3D2"), [s1]),
-        ("query_pct2", _join("https://example.com/a%253Fapi_", "key%253D", s1, "%2526page%253D2"), [s1]),
-        ("env_tok", _join("MY_API_", "TOK", "EN=", s1), [s1]),
-        ("env_export", _join("export SERVICE_", "TOK=", s1), [s1]),
-        ("ovh_app_key", _join("OVH_APPLI", "CATION_KEY=", s1), [s1]),
-        ("ovh_app_sec", _join("OVH_APPLI", "CATION_SEC", "RET=", s1), [s1]),
-        ("ovh_consumer_key", _join("OVH_CON", "SUMER_KEY=", s1), [s1]),
-        ("ovh_app_key_short", _join("OVH_APP_", "KEY=", s1), [s1]),
-        ("ovh_app_sec_short", _join("OVH_APP_", "SEC", "RET=", s1), [s1]),
-        ("ovh_sig", _join("X-Ovh-Sig", "nature: ", s1), [s1]),
-        ("ovh_app_hdr", _join("X-Ovh-Appli", "cation: ", s1), [s1]),
-        ("ovh_consumer_hdr", _join("X-Ovh-Con", "sumer: ", s1), [s1]),
-        ("yaml_pw", _join("pass", "word: ", s1), [s1]),
-        ("yaml_space_key", _join("api ", "key: ", s1), [s1]),
-        ("yaml_quoted", _join("pass", 'word: "', s1, '"'), [s1]),
-        ("json_tok", _join('{"access_', 'tok', 'en": "', s1, '"}'), [s1]),
-        ("json_pw", _join('{"pass', 'word": "', s1, '"}'), [s1]),
-        ("json_esc_kv", _join(r'{\"api_', r'key\": \"', s1, r'\"}'), [s1]),
-        ("json_esc_nested_q", _join(r'{\"pass', r'word\": \"ab\\\"cd', s1, r'\"}'), [s1]),
-        ("digest_hdr", _join("Author", "ization: ", "Digest ", 'username="alice", nonce="', s1, '", response="', hex32, '"'), [s1, hex32]),
-        ("digest_standalone", _join("Digest ", 'username="alice", realm="my realm", nonce="', s1, '", response="', hex32, '"'), [s1, hex32]),
-        ("dbl_bracket_digest", _join("Digest ", "[[REDACTED]] ", 'username="alice", realm="my realm", response="', hex32, '"'), [hex32, "alice"]),
-        ("dbl_bracket_digest_bare", _join("Digest ", "[[REDACTED]] ", s1), [s1]),
-        ("dbl_bracket_digest_nonstd", _join("Author", "ization: Digest [[REDACTED]]foo=", '"', s1, '"'), [s1]),
-        ("dbl_bracket_digest_sp_eq", _join("Digest [[REDACTED]] response= ", '"', s1, '"'), [s1]),
-        ("dbl_bracket_digest_json_esc", _join(r'{"h": "Digest [[REDACTED]] response=\"', s1, r'\""}'), [s1]),
-        ("bearer_hdr", _join("Author", "ization: ", "Bea", "rer ", s1), [s1]),
-        ("basic_hdr", _join("Author", "ization: ", "Basic ", s1), [s1]),
-        ("token_hdr", _join("Author", "ization: ", "Tok", "en ", s1), [s1]),
-        ("auth_eq_bearer", _join("author", "ization=", "Bea", "rer ", s1), [s1]),
-        ("bearer_standalone", _join("Bea", "rer ", s1), [s1]),
-        ("token_standalone", _join("Tok", "en ", s1), [s1]),
-        ("basic_standalone", _join("Basic ", s1), [s1]),
-        ("nocolon_xapikey", _join("X-Api-", "Key ", s1), [s1]),
-        ("nocolon_xauthtok", _join("X-Auth-", "Tok", "en ", s1), [s1]),
-        ("nocolon_xgoog", _join("X-Goog-Api-", "Key ", s1), [s1]),
-        ("colon_xapikey", _join("X-Api-", "Key: ", s1), [s1]),
-        ("cli_curl_u", _join("curl", " -sS ", "-u ", "alice", ":", s1, " https://example.com"), [s1, "alice"]),
-        ("cli_curl_u_quoted", _join("curl", " -u ", '"alice:', s1, '" https://example.com'), [s1, "alice"]),
-        ("cli_curl_u_trail_q", _join("curl", " -u ", "alice:", s1, ' "https://example.com/p"'), [s1, "alice"]),
-        ("cli_curl_u_tok", _join("curl", " -u ", s1, " https://example.com"), [s1]),
-        ("cli_u_attached", _join("-u", "alice", ":", s1), [s1, "alice"]),
-        ("cli_user_eq", _join("--user", "=", "alice", ":", s1), [s1, "alice"]),
-        ("cli_bearer_dbl_q", _join("--bear", 'er="', "Bea", "rer ", s1, '"'), [s1]),
-        ("cli_bearer_dbl_brk", _join("--bear", "er=[[REDACTED]] ", s1), [s1]),
-        ("cli_bearer_dbl_sp", _join("--bear", "er ", "Bea", "rer ", s1), [s1]),
-        ("cli_bearer_dbl_slash_red", _join('--header "Author', 'ization: ', 'Bea', 'rer //[REDACTED] ', s1, '"'), [s1]),
-        ("cli_bearer_dbl_slash_red_red", _join('--header "Author', 'ization: ', 'Bea', 'rer //[REDACTED] [REDACTED] ', s1, '"'), [s1]),
-        ("cli_bearer_tok_brk", _join("--bear", "er-", "tok", "en [[REDACTED]] ", s1), [s1]),
-        ("smuggle_tok_sp", _join("tok", "en= ", "[REDACTED] ", s1), [s1]),
-        ("smuggle_slash_sp", _join("// ", "[REDACTED] ", s1), [s1]),
-        ("smuggle_tok_slash", _join("tok", "en=//", "[REDACTED] ", s1), [s1]),
-        ("smuggle_tok_slash_dbl", _join("tok", "en=// ", "[REDACTED] ", "[REDACTED] ", s1), [s1]),
-        ("eq_dbl_slash_red_sp_red", _join("tok", "en=//[REDACTED] [REDACTED]"), []),
-        ("eq_dbl_open_leak", _join("tok", "en=[[", s1, "]]"), [s1]),
-        ("eq_dbl_open_red", _join("tok", "en=[[REDACTED]]", s1), [s1]),
-        ("trail_q_brack", _join("tok", "en=[", s1, "]"), [s1]),
-        ("trail_q_brack_red", _join("tok", "en=[REDACTED]]]"), []),
-        ("colon_dbl_open_leak", _join("tok", "en:[[", s1, "]]"), [s1]),
-        ("colon_dbl_open_red", _join("tok", "en:[[REDACTED]]", s1), [s1]),
-        ("colon_dbl_open_red_sp", _join("tok", "en:[[REDACTED] ", s1), [s1]),
-        ("colon_inline_dbl_open", _join("msg tok", "en:[[", s1, "]] end"), [s1]),
-        ("colon_trail_q_brack", _join("tok", "en:[", s1, "]"), [s1]),
-        ("colon_trail_q_brack_red", _join("tok", "en:[REDACTED]]]"), []),
-        ("smuggle_bearer_dbl", _join("Bea", "rer ", "[[REDACTED]] ", s1), [s1]),
-        ("smuggle_bearer_sgl", _join("Bea", "rer ", "[REDACTED] ", s1), [s1]),
-        ("discord_v10", _join("https://discord", ".com/api/v10/webhooks/", "123456789012345678", "/", s1), [s1, "123456789012345678"]),
-        ("discord_v9", _join("https://canary.discord", ".com/api/v9/webhooks/", "123456789012345678", "/", s1), [s1]),
-        ("discord_unver", _join("https://discord", "app.com/api/webhooks/", "123456789012345678", "/", s1), [s1]),
-        ("slack_12", _join("https://hooks.slack", ".com/services/", "T123456789/", "B123456789/", "abcdEFGH1234"), ["abcdEFGH1234"]),
-        ("slack_gov", _join("https://hooks.slack-gov", ".com/services/", "T123456789/", "B123456789/", "abcdEFGH1234"), ["abcdEFGH1234"]),
-        ("jwt", _join("e", "yJhbGciOiJIUzI1NiJ9.", "e", "yJzdWIiOiIxMjM0NTY3ODkwIn0.", s1), [s1]),
-        ("prefix_ghp", _join("g", "hp_", "1234567890abcdef", "1234567890abcdef"), ["1234567890abcdef"]),
-        ("prefix_sk", _join("s", "k-proj-", "1234567890abcdef", "1234567890"), ["1234567890abcdef"]),
-        ("prefix_xoxb", _join("x", "oxb-", "1234567890-", "1234567890-", "abcdef"), ["1234567890-abcdef"]),
-        ("prose_tok", _join("rate limit tok", "en ", s1, " reset"), []),
-        ("prose_bearer", _join("the bea", "rer ", s1, " arrived"), []),
-        ("trailing_bearer", _join("Bea", "rer "), []),
-        ("trailing_slash_red", _join("// ", "[REDACTED]"), []),
+    assert TC._sanitize_cmd(
+        [curl_bin, flag_u, _join("alice", ":", secret), "https://example.invalid"]
+    ) == [curl_bin, flag_u, "[REDACTED]", "https://example.invalid"]
+    assert TC._sanitize_cmd(
+        [curl_bin, flag_ssu, _join("alice", ":", secret), "https://example.invalid"]
+    ) == [curl_bin, flag_ssu, "[REDACTED]", "https://example.invalid"]
+    assert TC._sanitize_cmd(["mycli", flag_bearer, "Bearer", secret]) == [
+        "mycli",
+        flag_bearer,
+        "[REDACTED]",
+        "[REDACTED]",
+    ]
+    assert TC._sanitize_cmd(["mycli", flag_user, flag_token, secret]) == [
+        "mycli",
+        flag_user,
+        flag_token,
+        "[REDACTED]",
+    ]
+    assert TC._sanitize_cmd(["mycli", _join(flag_token, "=", secret)]) == [
+        "mycli",
+        _join(flag_token, "=[REDACTED]"),
+    ]
+    assert TC._sanitize_cmd(["python3", flag_u, "script.py"]) == [
+        "python3",
+        flag_u,
+        "script.py",
+    ]
+    assert TC._sanitize_cmd(["adb", flag_user, "0", "shell"]) == [
+        "adb",
+        flag_user,
+        "0",
+        "shell",
     ]
 
-    for name, raw, forbidden in probes:
-        out1 = TC.sanitize_text(raw)
-        out2 = TC.sanitize_text(out1)
-        for token in forbidden:
-            assert token not in out1, f"leak in {name}: {out1!r}"
-        assert out1 == out2, f"not idempotent in {name}: {out1!r} != {out2!r}"
 
-    # Verify deferred bracket collapse handles standalone [[REDACTED]].
-    assert TC.sanitize_text("[[REDACTED]]") == "[REDACTED]"
-
-
-def test_truncate_helpers_never_split_redacted_marker() -> None:
-    assert TC._truncate_str("abc [REDACTED] xyz", 8) == "abc "
-    assert TC._truncate_str("abc [REDACTED] xyz", 13) == "abc "
-    assert TC._truncate_str("abc [REDACTED] xyz", 14) == "abc [REDACTED]"
-    assert TC._truncate_str("[REDACTED]", 5) == ""
+def test_truncate_tail_str_never_splits_redacted_marker() -> None:
     assert TC._truncate_tail_str("abc [REDACTED] xyz", 8) == " xyz"
     assert TC._truncate_tail_str("abc [REDACTED] xyz", 13) == " xyz"
     assert TC._truncate_tail_str("abc [REDACTED] xyz", 14) == "[REDACTED] xyz"
     assert TC._truncate_tail_str("[REDACTED]", 5) == ""
 
 
-def test_sanitizer_ansi_c1_iso2022_bidi_and_controls() -> None:
-    cases = [
-        ("\x1b[31mhi\x1b[0m", "hi"),
-        ("\x1b[38;2;255;0;0mhi\x1b[m", "hi"),
-        ("\x1b[?25lhi\x1b[?25h", "hi"),
-        ("\x1b[2Jhi\x1b[H", "hi"),
-        ("\x9b31mhi\x9b0m", "hi"),
-        ("\x9b?1049hhi\x9bK", "hi"),
-        ("\x1b]0;title\x07hi", "hi"),
-        ("\x1b]8;;https://evil.test\x1b\\hi\x1b]8;;\x1b\\", "hi"),
-        ("\x9d0;title\x9chi", "hi"),
-        ("\x9d8;;https://evil.test\x9chi\x9d8;;\x9c", "hi"),
-        ("\x9d0;title\x07hi", "hi"),
-        ("\x1bP1$r0m\x1b\\hi", "hi"),
-        ("\x90qdata\x9chi", "hi"),
-        ("\x1b_apc\x1b\\hi", "hi"),
-        ("\x1b^pm\x1b\\hi", "hi"),
-        ("\x1bXsos\x1b\\hi", "hi"),
-        ("\x9epm\x9chi", "hi"),
-        ("\x9fapc\x9chi", "hi"),
-        ("\x98sos\x9chi", "hi"),
-        ("\x1b(Bhi\x1b)0", "hi"),
-        ("\x1b$Bhi\x1b$(C", "hi"),
-        ("\x1bchi\x1bM", "hi"),
-        ("\u202ehi\u202c\u2066\u2069\u200b\ufeff", "hi"),
-        ("h\x00\x07\x08\x0b\x0c\x1f\x7f\x80\x85\x9fi", "hi"),
+def test_sanitize_delegates_to_shared_diag_redact(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert TC.REDACTED is diag_redact.REDACTED
+    assert TC.sanitize_diagnostic is diag_redact.sanitize_diagnostic
+
+    # End-to-end unmocked smoke check: preserves newlines, strips ANSI, redacts secrets.
+    sec = _join("aaaa", "1111", "bbbb", "2222")
+    raw = _join(
+        "line1 \x1b[31mAuthor",
+        "ization: ",
+        "Bearer ",
+        sec,
+        "\x1b[0m\nline2 https://alice:",
+        sec,
+        "@example.invalid/api",
+    )
+    sanitized = TC.sanitize_text(raw)
+    assert sec not in sanitized
+    assert "\x1b" not in sanitized
+    assert "\n" in sanitized
+    assert sanitized == TC.sanitize_text(sanitized)
+
+    # Delegation spy check: sanitize_text and _format_error must route through diag_redact.
+    calls: list[tuple[Any, int | None, bool]] = []
+
+    def _spy(
+        value: object,
+        *,
+        max_len: int | None = diag_redact.DEFAULT_MAX_LEN,
+        max_bytes: int | None = None,
+        single_line: bool = True,
+    ) -> str:
+        _ = max_bytes
+        calls.append((value, max_len, single_line))
+        return f"SPY<{value}>"
+
+    monkeypatch.setattr(TC, "sanitize_diagnostic", _spy)
+    assert TC.sanitize_text("a\nb") == "SPY<a\nb>"
+    assert TC._format_error(RuntimeError("boom")) == "SPY<RuntimeError: boom>"
+    assert calls == [
+        ("a\nb", None, False),
+        ("RuntimeError: boom", TC.MAX_ERROR_CHARS, True),
     ]
-    assert len(cases) == 24
-    for inp, expected in cases:
-        assert TC.sanitize_text(inp) == expected
-    assert TC.sanitize_text("line1\r\nline2\r") == "line1\nline2"
 
-
-def test_sanitizer_preservation_and_linear_timing() -> None:
-    preserved = [
-        "The bearer of bad news said bearer authentication failed",
-        "Your token expired; each token maps to one id and token count is 5",
-        "https://example.com/search?q=hello&page=2&lang=en",
-        "https://example.com:8080/@alice/posts",
-        "https://example.com/users?email=bob@example.com",
-        "mailto:alice@example.com",
-        "python3 -u script.py && diff -u a.py b.py && sort -u list.txt && adb --user 0 shell",
-        '{"total_tokens": 166795, "input_tokens": 6, "token_type": "Bearer"}',
-        "Digest of SHA-256 matched; X-Api-Key header is missing; DONE",
-        "return a + b // add two numbers",
-        "https://[REDACTED]/@alice/posts",
-        "https://[REDACTED]/path?email=bob@example.com",
-        "https://[REDACTED]@example.com/a",
-        "https://[REDACTED]@localhost:8080/a",
-        _join("rate limit tok", "en [REDACTED] reset"),
-        _join("the bea", "rer [REDACTED] arrived"),
-    ]
-    for sample in preserved:
-        assert TC.sanitize_text(sample) == sample
-
-    payloads = [
-        _join("hello world tok", "en expired bea", "rer auth check ") * 1200,
-        _join(r'{\"note\": \"a: b c\", ' * 2500),
-        _join(r'{\"note\": \"hello world\", ' * 2000),
-        "https://example.com/path/to/resource " * 1400,
-        "foo=bar&page=2&lang=en&" * 2300,
-        "x [REDACTED] ok " * 3200,
-        _join("Bea", "rer ") * 7142,
-        _join("tok", "en=") * 8500,
-        _join("tok", "en:") + "[" * 50000,
-        _join("tok", "en=") + "[" * 50000,
-        "[" * 50000 + "@example.com",
-        "[" * 50000 + "REDACTED",
-        "[" * 25000 + "REDACTED" + "]" * 25000,
-        "https://" + "@ " * 25000 + "example.com",
-        "https://" + "%252f%2540" * 5000 + "example.com",
-        "https://%253a%2540" * 2630,
-        _join("tok", "en=//[REDACTED] ") * 2500,
-        "\x1b]" * 25000,
-        _join("PuTTY-", "User-", "Key-", "File-3: ssh-rsa\n") * 1700,
-    ]
-    for payload in payloads:
-        t0 = time.perf_counter()
-        out1 = TC.sanitize_text(payload)
-        elapsed = time.perf_counter() - t0
-        # Generous absolute bound avoids parallel CPU-load flakes while catching O(N^2) stalls.
-        assert elapsed < 1.0, f"slow sanitize_text ({elapsed:.4f}s) for len={len(payload)}"
-        assert TC.sanitize_text(out1) == out1
-
-    # Verify linear scaling ratio (10x input must stay well below quadratic 100x blowup).
-    for make_payload in (
-        lambda n: _join("tok", "en:") + "[" * n,
-        lambda n: _join("tok", "en=") + "[" * n,
-        lambda n: "[" * n + "@example.com",
-    ):
-        small = make_payload(5000)
-        large = make_payload(50000)
-        t0 = time.perf_counter()
-        TC.sanitize_text(small)
-        t_small = time.perf_counter() - t0
-        t0 = time.perf_counter()
-        TC.sanitize_text(large)
-        t_large = time.perf_counter() - t0
-        assert t_large < max(0.10, t_small * 25), (
-            f"superlinear scaling: 5k={t_small:.4f}s, 50k={t_large:.4f}s"
-        )
+    # Oversized input is capped before delegating.
+    calls.clear()
+    monkeypatch.setattr(TC, "MAX_SANITIZE_INPUT_CHARS", 8)
+    assert TC.sanitize_text("0123456789abcdef") == "SPY<01234567\n...[truncated]...>"
+    assert calls == [("01234567\n...[truncated]...", None, False)]
