@@ -17,7 +17,14 @@ services:
     networks:
       - ingress
     depends_on:
-      - api
+      api:
+        condition: service_healthy
+    healthcheck:
+      test: [CMD, wget, -q, -T, "3", -O, /dev/null, "http://127.0.0.1:8080/healthz"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 10s
 
   api:
     <<: *service
@@ -57,6 +64,19 @@ services:
         condition: service_healthy
       playwright:
         condition: service_started
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - |
+          fetch('http://127.0.0.1:3002/health/readiness', { signal: AbortSignal.timeout(3000) })
+            .then((r) => process.exit(r.ok ? 0 : 1))
+            .catch(() => process.exit(1));
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
 
   searxng:
     <<: *service
