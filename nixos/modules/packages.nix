@@ -44,7 +44,6 @@
     gh
     git
     lazygit
-    tea
 
     # --- text / data / lint ---
     glow
