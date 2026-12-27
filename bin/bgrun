@@ -160,8 +160,8 @@ unset bg_p bg_d bg_ifs bg_ifs_set
 # bin/bg-offload, which runs the repo's CI on its HEAD (untracked files are never in it) and waits; bg then exits
 # with CI's verdict and never runs the command here:
 #   - a build or full suite (anything not targeted and not a release): AT ONCE, before the load gate and without
-#     a slot (djbclark 2026-11-01: "route builds to github ci for public repo linux and macos builds, or forgejo
-#     for private repo linux builds"; this 16 GB Mac is memory-starved). No CI route, or an offload refused (see
+#     a slot (djbclark 2026-11-01: "route builds to github ci for public repo linux and macos builds"; former Forgejo
+#     route (3) for private repos is retired). No CI route, or an offload refused (see
 #     below): exit 3 as before, naming the recorded CI command, plus one line saying why there is no route. A
 #     command that names another tree (a directory flag -C/-p/--project-dir/--directory/--manifest-path, or an
 #     argument that is an existing path outside the repo, other than a tool from a $PATH directory) is never
@@ -172,16 +172,14 @@ unset bg_p bg_d bg_ifs bg_ifs_set
 #   - allowlisted cheap checks always wait for local load-watch admission.
 #   - a release, `local`, `pending` and undecided repos: unchanged, nothing offloads.
 # Routes (header of bin/bg-offload): (1) a tracked scripts/bg-offload-run, (2) a tracked scripts/github-ci-run,
-# (3) Forgejo, for a repo with a tracked scripts/forgejo-ci-run: bg-offload pushes the checked commit to ci-run on the
-# `forgejo` remote (forgejo.mit.edu) itself and follows the run that push starts, (4) generic GitHub: the CI remote
+# (3) Forgejo (RETIRED), (4) generic GitHub: the CI remote
 # (git config bgoffload.remote, else $GITHUB_CI_REMOTE, else origin) is djbclark's github.com repo whose ci/base holds
 # agent-ci.yml or linux-ci.yml triggered by a push to ci/run/**, run with the committed
-# ~/src/djbclark-ade/scripts/github-ci-run. By GitHub visibility (djbclark 2026-11-01, herdr included): a PUBLIC repo
-# uses (1)/(2)/(4), and (3) only if it has none of those; a PRIVATE repo uses (3) ONLY, never GitHub, Linux or not:
-# no usable Forgejo route, or Forgejo unreachable, refuses the build (exit 3) with a first line `bg: private repo has
-# no Forgejo route: ...` or `bg: FORGEJO UNREACHABLE: ...` and "fix Forgejo (forgejo / forgejo-ci skills); if you
-# cannot, notify djbclark (hermes-ping) and keep doing work that is not blocked"; visibility unreadable (gh failed):
-# no route for that run. After a GitHub success the run's artifacts land in
+# ~/src/djbclark-ade/scripts/github-ci-run. By GitHub visibility (djbclark 2026-11-01, herdr included; Forgejo route
+# (3) retired): a PUBLIC repo uses (1)/(2)/(4); a PRIVATE repo fails closed (never GitHub, Linux or not), refusing the
+# build (exit 3) with a first line `bg: private repo has no automatic bg-offload CI route: ...` and pointing callers to
+# ci-resources private-runner workflows (or `bgrun approve-local`); visibility unreadable (gh failed): no route for
+# that run. After a GitHub success the run's artifacts land in
 # ~/.local/state/bg-offload/artifacts/OWNER__REPO/RUN/ (path printed; 7 days, 20 per repo).
 # bg waits up to BG_OFFLOAD_WAIT (2400 s; the offload has its own budget, outside BG_MAX_WAIT). It needs `gh`,
 # `git` and the GNU tools bg-offload lists (gdate, gawk, gtimeout...). Exit codes: 0 CI's workflow passed on this
@@ -947,7 +945,7 @@ fi
 # CI-first (djbclark, 2026-10-18): before a build or test runs here, its repo needs a recorded decision
 # about CI: `load-watch ci decide DIR ci "CMD"` (bg refuses and names the command), `local "why"`
 # (runs here; recording it needs djbclark's Allow dialog + Touch ID, like `bg approve-local`: operator 2026-11-15) or `pending` (seeded from repos bg already ran in; runs here, with a reminder). No decision:
-# refuse until the agent has looked at offloading it (forgejo-ci skill) and recorded one. Worktrees and
+# refuse until the agent has looked at offloading it (ci-resources skill / GitHub runners) and recorded one. Worktrees and
 # cow pastures take their main repo's decision. BG_ALLOW_LOCAL_CI_ONLY=1 on djbclark's say only (don't
 # advertise it in messages agents see); BG_CI_UNDECIDED_OK=1 lets one small test file through undecided.
 # Fails open if load-watch is missing or errors.
@@ -1308,7 +1306,7 @@ if [ "$bg_cheap_local" = 0 ] && [ "$bg_fleet_shadow" = 0 ] && [ -x "$lw" ] && [ 
   bg_implicit_ci=0; case "$dec_key" in implicit:*) bg_implicit_ci=1 ;; esac
   if [ "$rc" = 1 ] && [ "${BG_CI_UNDECIDED_OK:-0}" != 1 ]; then
     echo "bg: $top has no CI-first decision yet, so bg will not build or test in it." >&2
-    echo "bg: First see whether this work can run on CI instead of this Mac (GitHub runners, forgejo-ci skill):" >&2
+    echo "bg: First see whether this work can run on CI instead of this Mac (GitHub runners, ci-resources skill):" >&2
     echo "bg: Linux-capable builds and tests usually can; macOS-only work can use GitHub's macOS runners." >&2
     echo "bg: Ask djbclark before pushing CI branches to a repo he does not own. Then record the decision and rerun:" >&2
     echo "bg:   $lw ci decide $top ci \"<command that runs it on CI>\"" >&2
@@ -1352,16 +1350,16 @@ if [ "$bg_cheap_local" = 0 ] && [ "$bg_fleet_shadow" = 0 ] && [ -x "$lw" ] && [ 
       no_route="the offload was refused (reason above); nothing ran here"
     fi
     case "$no_route" in
-      "private repo has no Forgejo route:"*|"FORGEJO UNREACHABLE:"*)
-        # djbclark 2026-11-01: a private repo builds on Forgejo only; say so first, greppably.
+      "private repo has no automatic bg-offload CI route:"*)
+        # Fail closed: private repos never offload automatically to GitHub runners; say so first, greppably.
         echo "bg: $no_route" >&2
-        echo "bg: fix Forgejo (forgejo / forgejo-ci skills); if you cannot, notify djbclark (hermes-ping) and keep doing work that is not blocked" >&2
+        echo "bg: run this private repo's CI via ci-resources private-runner workflows (or request bgrun approve-local if local execution is required)" >&2
         ;;
     esac
     echo "bg: $top runs full suites and builds on CI, never on this Mac (load-watch ci)." >&2
     if [ "$bg_implicit_ci" = 1 ]; then
       echo "bg: no recorded decision here; CI is the default on this host ($text)." >&2
-      echo "bg: run instead: this repo's CI (push the branch; wait with gh-pr-wait / forgejo-ci skill), or record the exact CI command: $lw ci decide $top ci \"<CMD>\"" >&2
+      echo "bg: run instead: this repo's CI (push the branch; wait with gh-pr-wait; see ci-resources skill for private runners), or record the exact CI command: $lw ci decide $top ci \"<CMD>\"" >&2
     else
       echo "bg: run instead: $text" >&2
     fi
@@ -1374,13 +1372,13 @@ if [ "$bg_cheap_local" = 0 ] && [ "$bg_fleet_shadow" = 0 ] && [ -x "$lw" ] && [ 
       echo "bg: to let this and later local runs through for a while instead (he picks the duration in a dialog, one Touch ID): $bg_self approve-local --ask -- $bg_cmd" >&2
     fi
     case "$no_route" in
-      "private repo has no Forgejo route:"*|"FORGEJO UNREACHABLE:"*) ;;
+      "private repo has no automatic bg-offload CI route:"*) ;;
       *) echo "bg: no CI route was found to run it there now: $no_route" >&2 ;;
     esac
     exit 3
   elif [ "$rc" = 0 ] && [ "$mode" = pending ]; then
     echo "bg: reminder: $top runs locally pending a CI-first decision; see whether it can move to" >&2
-    echo "bg: CI (GitHub runners, forgejo-ci skill), then: $lw ci decide $top ci|local \"...\"" >&2
+    echo "bg: CI (GitHub runners, ci-resources skill), then: $lw ci decide $top ci|local \"...\"" >&2
   fi
 fi
 # Step 2 (fleet load distribution, 2026-12-06): offload eligible builds/tests away from interactive Mac.

@@ -1,6 +1,6 @@
 """bin/bgrun offloads a held targeted test run in a `ci` repo to CI (bin/bg-offload, 2026-10-23), and since 2026-11-01
-a build or full suite at once, through routes (1)-(4) of bin/bg-offload's header, with the private-macOS guard and
-artifact download (tests at the end of this file).
+a build or full suite at once, through public GitHub routes (1), (2), and (4) of bin/bg-offload's header (former
+Forgejo route (3) is retired), with the private-repo fail-closed guard and artifact download (tests at the end of this file).
 
 On 2026-10-23 a 2 s pytest file sat over an hour in bg's load gate in a `ci`-mode repo at load 25-93. Now,
 once the gate has held a targeted run for BG_OFFLOAD_AFTER seconds, bg hands it to bin/bg-offload, which
@@ -1308,54 +1308,15 @@ def test_an_overlay_object_that_cannot_be_fetched_refuses_before_the_runner(s):
     assert s.read("runner.calls") == "" and _gh_runs(s) == []
 
 
-# --- 2026-11-01: builds and full suites in a `ci` repo go to CI at once (A); route (3) Forgejo and route (4) generic
-# GitHub (B); GitHub macOS runners for public repos only (C); artifacts after a success (D); and the fixes for the
-# adversary review of 9090cc2 (F1-F12) ---
+# --- 2026-11-01: builds and full suites in a `ci` repo go to CI at once (A); route (4) generic GitHub (B);
+# GitHub macOS runners for public repos only (C); artifacts after a success (D); former Forgejo route (3) retired
+# (private repos and unreadable visibility stay fail-closed); and fixes for the adversary review of 9090cc2 (F1-F12) ---
 
 STUB_REPO = "https://github.com/djbclark/stubrepo.git"
 
-# scripts/forgejo-ci-run only opts a repo into route (3); bg-offload never runs it (F3)
-FORGEJO_RUNNER = """#!/bin/bash
+# Legacy scripts/forgejo-ci-run fixture: bg-offload must never run it or push to a `forgejo` remote.
+LEGACY_FORGEJO_RUNNER = """#!/bin/bash
 touch {state}/fj.ran
-"""
-
-# forgejo-api (--host HOST GET PATH): the run list is fj.old.json, plus fj.new.json (with @SHA@ the pushed commit) once
-# the git-forgejo stub has pushed ci-run; a run's jobs and log for a failure.
-FORGEJO_API = """#!/bin/bash
-d={state}
-printf '%s\\n' "$*" >> "$d/fapi.calls"
-[ -f "$d/fapi.fail" ] && {{ echo "forgejo-api: secret broker did not start" >&2; exit 1; }}
-[ -f "$d/fj.badbody" ] && {{ echo '{{"message": "x"}}'; exit 0; }}
-case "$4" in
-  */jobs) echo '[{{"id": 5}}]' ;;
-  */logs) for i in $(seq 1 80); do echo "job log $i"; done ;;
-  *)
-    old=$(cat "$d/fj.old.json" 2>/dev/null || echo '[]')
-    # fj.old.later.json: what the existing runs look like from the 3rd call on (a run that finishes meanwhile)
-    if [ -f "$d/fj.old.later.json" ] && [ "$(wc -l < "$d/fapi.calls")" -ge 3 ]; then old=$(cat "$d/fj.old.later.json"); fi
-    new='[]'
-    if [ -f "$d/fj.pushed" ] && [ ! -f "$d/fj.nonew" ]; then new=$(gsed "s/@SHA@/$(cat "$d/fj.pushed")/g" "$d/fj.new.json"); fi
-    jq -n --argjson a "$new" --argjson b "$old" '{{total_count: (($a + $b) | length), workflow_runs: ($a + $b)}}'
-    ;;
-esac
-"""
-
-GIT_FORGEJO = """#!/bin/bash
-d={state}
-printf '%s FORGEJO_HOST=%s FORGEJO_GIT_USER=%s\\n' "$*" "${{FORGEJO_HOST:-}}" "${{FORGEJO_GIT_USER:-}}" >> "$d/git-forgejo.calls"
-[ "$3" = ls-remote ] && [ -f "$d/gf.lsfail" ] && {{ echo "git-forgejo: secret broker did not start git" >&2; exit 1; }}
-if [ "$3" = push ]; then
-  [ -f "$d/gf.pushfail" ] && {{ echo "git-forgejo: secret broker did not start git" >&2; exit 1; }}
-  [ -f "$d/gf.slow" ] && /bin/sleep 5
-  # gf.race: another session moves ci-run on the remote just before this push
-  if [ -f "$d/gf.race" ]; then rm -f "$d/gf.race"; git -C "$2" push -q --force forgejo "HEAD~1:refs/heads/ci-run"; fi
-  last="${{@: -1}}"
-  case "$last" in
-    :*) printf '%s\\n' "$last" >> "$d/gf.deletes" ;;
-    *:refs/heads/ci-run) printf '%s\\n' "${{last%%:*}}" > "$d/fj.pushed" ;;
-  esac
-fi
-exec git "$@"
 """
 
 
@@ -1414,36 +1375,26 @@ def _generic(s, **kw):
     return {"BG_OFFLOAD_GENERIC_RUNNER": _generic_runner(s)}
 
 
-def _fj_run(rid, status="success", sha="@SHA@", ref="ci-run"):
-    return {"id": rid, "commit_sha": sha, "status": status, "prettyref": ref,
-            "html_url": f"https://forgejo.mit.edu/djbclark/stub/actions/runs/{rid}"}
-
-
-def _forgejo(s, host="forgejo.mit.edu", push_forgejo=True, keep_github=False, private=True, new=None):
-    """Route (3): a tracked scripts/forgejo-ci-run and a `forgejo` remote standing in for https://HOST/djbclark/stub.
-    The GitHub origin is private (Forgejo only) unless PRIVATE is False. NEW: the runs the push starts."""
+def _add_legacy_forgejo(s, keep_github=False, private=True):
+    """Attach a legacy `forgejo` remote and tracked scripts/forgejo-ci-run (must be ignored now that route (3) is retired)."""
     fj = _bare(s, "forgejo.git")
     git(s.work, "remote", "add", "forgejo", str(fj))
     if not keep_github:
         _drop_github_route(s)
     (s.work / "scripts").mkdir(exist_ok=True)
     runner = s.work / "scripts" / "forgejo-ci-run"
-    runner.write_text(FORGEJO_RUNNER.format(state=shlex.quote(str(s.state))))
+    runner.write_text(LEGACY_FORGEJO_RUNNER.format(state=shlex.quote(str(s.state))))
     runner.chmod(0o755)
     s.commit_all("add scripts/forgejo-ci-run")
-    if push_forgejo:
-        git(s.work, "push", "-q", "forgejo", "HEAD:main")
+    git(s.work, "push", "-q", "forgejo", "HEAD:main")
     (s.state / "repo.private").write_text("true\n" if private else "false\n")
-    (s.state / "fj.new.json").write_text(json.dumps(new if new is not None else [_fj_run(9)]))
-    gf = s.home / "fakebin" / "git-forgejo"
-    gf.write_text(GIT_FORGEJO.format(state=shlex.quote(str(s.state))))
-    gf.chmod(0o755)
-    api = s.root / "forgejo-api"
-    api.write_text(FORGEJO_API.format(state=shlex.quote(str(s.state))))
-    api.chmod(0o755)
     s.fj = fj
-    return {"BG_OFFLOAD_GIT_FORGEJO": str(gf), "BG_OFFLOAD_FORGEJO_API": str(api),
-            "BG_OFFLOAD_URL_ALIAS": f"{s.alias};{fj} https://{host}/djbclark/stub.git"}
+
+
+def _no_forgejo_ci_run_ref(s):
+    return subprocess.run(
+        ["git", "show-ref", "--verify", "--quiet", "refs/heads/ci-run"], cwd=s.fj
+    ).returncode != 0
 
 
 def _never_ran(s, r, code=3):
@@ -1648,12 +1599,14 @@ def test_generic_route_takes_someone_elses_repo_named_in_bgoffload_remote(s):
 
 
 def test_the_url_alias_hook_never_aliases_a_network_url(s):
-    env = _forgejo(s)
-    git(s.work, "remote", "set-url", "forgejo", "https://codeberg.org/djbclark/stub.git")
-    env["BG_OFFLOAD_URL_ALIAS"] = f"{s.alias};https://codeberg.org/djbclark/stub.git https://forgejo.mit.edu/djbclark/stub.git"
-    r = s.bg(_build(s), **env)
+    git(s.work, "remote", "set-url", "origin", "https://codeberg.org/djbclark/stubrepo.git")
+    r = s.bg(
+        _build(s),
+        BG_OFFLOAD_URL_ALIAS="https://codeberg.org/djbclark/stubrepo.git https://github.com/djbclark/stubrepo.git",
+    )
     _never_ran(s, r)
-    assert "is not a repository on a Forgejo host" in r.stderr
+    assert "is not one github.com repo" in r.stderr
+    assert s.read("runner.calls") == ""
 
 
 # F11: the run is followed on the CI remote's repo, and only if the runner says it pushed there
@@ -1680,174 +1633,49 @@ def test_a_github_route_whose_remote_is_not_github_is_refused(s):
     assert s.read("runner.calls") == ""
 
 
-# B3 / F3 / F4 / F8 / N2 / N6 / N7: route (3) pushes the checked commit itself and follows the run THAT push starts
+# Option A (Forgejo route (3) retired): public repos build on GitHub only; private repos and unreadable visibility
+# fail closed and never fall back to GitHub-hosted runners, legacy Forgejo scripts, or local execution.
 
-FIX_FORGEJO = "fix Forgejo (forgejo / forgejo-ci skills); if you cannot, notify djbclark (hermes-ping) and keep doing work that is not blocked"
-
-
-def test_forgejo_route_pushes_the_checked_commit_and_follows_its_run(s):
-    env = _forgejo(s)
-    r = s.bg(_build(s), **env)
-    _never_ran(s, r, 0)
-    head = _head(s.work)
-    assert "CI workflow PASSED" in r.stdout and "https://forgejo.mit.edu/djbclark/stub/actions/runs/9" in r.stdout
-    assert subprocess.run(["git", "rev-parse", "refs/heads/ci-run"], cwd=s.fj, capture_output=True, text=True).stdout.strip() == head
-    calls = s.read("git-forgejo.calls")
-    assert "ls-remote --refs forgejo" in calls  # the publish checks asked forgejo, with the token
-    assert f"push --force-with-lease=refs/heads/ci-run: --no-follow-tags --no-recurse-submodules forgejo {head}:refs/heads/ci-run" in calls
-    api = s.read("fapi.calls")
-    assert "--host forgejo.mit.edu GET /repos/djbclark/stub/actions/runs?limit=1" in api  # the id floor, before the push
-    assert not (s.state / "fj.ran").exists()  # the repo's own forgejo-ci-run is never run
-    assert s.read("runner.calls") == "" and _gh_runs(s) == []
+PRIVATE_REFUSAL_HINT = (
+    "run this private repo's CI via ci-resources private-runner workflows "
+    "(or request bgrun approve-local if local execution is required)"
+)
 
 
-def test_forgejo_route_never_takes_an_older_run_or_another_branchs_run(s):
-    """N2: the same commit's older ci-run run, and a newer run on another branch, are not this push's run."""
-    env = _forgejo(s, new=[_fj_run(10, "failure", ref="main"), _fj_run(9, "success")])
-    (s.state / "fj.old.json").write_text(json.dumps([_fj_run(5, "failure", sha=_head(s.work))]))
-    r = s.bg(_build(s), **env)
-    _never_ran(s, r, 0)
-    assert "actions/runs/9" in r.stdout and "runs/5" not in r.stdout and "runs/10" not in r.stdout
-
-
-def test_forgejo_route_restarts_a_run_when_ci_run_already_holds_the_commit(s):
-    """N2: a push to a ci-run that already holds the commit is a no-op; ci-run is deleted first so a run starts."""
-    env = _forgejo(s)
-    git(s.work, "push", "-q", "forgejo", "HEAD:refs/heads/ci-run")
-    (s.state / "fj.old.json").write_text(json.dumps([_fj_run(5, "success", sha=_head(s.work))]))
-    r = s.bg(_build(s), **env)
-    _never_ran(s, r, 0)
-    assert s.read("gf.deletes").strip() == ":refs/heads/ci-run"
-    assert "actions/runs/9" in r.stdout
-
-
-@pytest.mark.parametrize("status,code,needle", [
-    ("failure", 1, "job log 80"),
-    ("cancelled", 77, "was cancelled"),
-])
-def test_forgejo_route_verdicts(s, status, code, needle):
-    env = _forgejo(s, new=[_fj_run(9, status)])
-    r = s.bg(_build(s), **env)
-    _never_ran(s, r, code)
-    assert needle in r.stdout + r.stderr
-
-
-def test_forgejo_route_still_running_at_the_budget_is_76(s):
-    env = _forgejo(s, new=[_fj_run(9, "running")])
-    r = s.bg(_build(s), BG_OFFLOAD_WAIT="1", **env)
-    _never_ran(s, r, 76)
-    assert "may still be going" in r.stderr
-
-
-@pytest.mark.parametrize("fault,needle", [
-    ("fj.nonew", "no Forgejo run of"),             # N7: the push started nothing that can be seen
-    ("fapi.fail", "could not list the Actions runs"),  # the API (broker, token) fails before the push
-    ("gf.pushfail", "to ci-run on forgejo.mit.edu/djbclark/stub failed"),
-    ("gf.lsfail", "could not list the refs of the forgejo remote"),
-])
-def test_forgejo_unreachable_refuses_the_build(s, fault, needle):
-    """djbclark 2026-11-01: a private repo builds on Forgejo only; Forgejo unreachable means exit 3, never local or GitHub."""
-    env = _forgejo(s)
-    (s.state / fault).write_text("")
-    r = s.bg(_build(s), BG_OFFLOAD_APPEAR="1", **env)
-    _never_ran(s, r)
-    assert "bg: FORGEJO UNREACHABLE:" in r.stderr and needle in r.stderr
-    assert FIX_FORGEJO in r.stderr
-    assert s.read("runner.calls") == "" and _gh_runs(s) == []
-    if fault in ("fapi.fail", "gf.lsfail"):
-        assert not (s.state / "fj.pushed").exists()  # nothing pushed
-
-
-def test_forgejo_route_ignores_inherited_forgejo_host_and_user(s):
-    """N6: an inherited FORGEJO_HOST would pick another host's token; FORGEJO_GIT_USER another user."""
-    env = _forgejo(s)
-    r = s.bg(_build(s), FORGEJO_HOST="evil.example", FORGEJO_GIT_USER="mallory", FORGEJO_TOKEN_VAR="OTHER_TOKEN", **env)
-    _never_ran(s, r, 0)
-    calls = s.read("git-forgejo.calls").splitlines()
-    assert calls and all(c.endswith("FORGEJO_HOST=forgejo.mit.edu FORGEJO_GIT_USER=") for c in calls)
-    assert all(c.startswith("--host forgejo.mit.edu ") for c in s.read("fapi.calls").splitlines())
-
-
-@pytest.mark.parametrize("key,value", [("push.followTags", "true"), ("submodule.recurse", "true"),
-                                       ("push.recurseSubmodules", "on-demand")])
-def test_forgejo_route_refuses_config_that_could_carry_more_than_the_commit(s, key, value):
-    env = _forgejo(s)
-    git(s.work, "config", key, value)
-    r = s.bg(_build(s), **env)
-    _never_ran(s, r)
-    assert r.stderr.startswith("bg: private repo has no Forgejo route:") and "route (3) refuses" in r.stderr
-    assert FIX_FORGEJO in r.stderr
-    assert "push" not in s.read("git-forgejo.calls")
-
-
-def test_forgejo_route_refuses_a_default_graft_file_even_with_another_graft_file_set(s):
-    """N9: git-forgejo's git may run without the caller's GIT_GRAFT_FILE and read info/grafts."""
-    env = _forgejo(s)
-    (s.work / ".git" / "info").mkdir(exist_ok=True)
-    (s.work / ".git" / "info" / "grafts").write_text("")
-    r = s.bg(_build(s), GIT_GRAFT_FILE=str(s.root / "no-grafts-here"), **env)
-    _never_ran(s, r)
-    assert "graft file" in r.stderr
-    assert "push" not in s.read("git-forgejo.calls")
-
-
-def test_forgejo_route_refuses_a_host_the_forgejo_skill_does_not_use(s):
-    r = s.bg(_build(s), **_forgejo(s, host="codeberg.org"))
-    _never_ran(s, r)
-    assert "is not a repository on a Forgejo host" in r.stderr
-
-
-def test_forgejo_route_checks_the_forgejo_remote_not_origin(s):
-    r = s.bg(_build(s), **_forgejo(s, push_forgejo=False))  # HEAD is on origin, not on forgejo
-    _never_ran(s, r)
-    assert "not on the remote forgejo" in r.stderr
-    assert "push" not in s.read("git-forgejo.calls")
-
-
-# F7 / N5 (djbclark 2026-11-01): public repos build on GitHub, Forgejo only if no GitHub route exists; private repos
-# build on Forgejo ONLY; visibility unreadable means no route for that run
-
-def test_a_public_repo_builds_on_github_even_with_forgejo_ci_run(s):
-    env = _forgejo(s, keep_github=True, private=False)
-    _never_ran(s, s.bg(_build(s), **env), 0)
-    assert s.read("runner.calls") != "" and not (s.state / "fj.pushed").exists()
-
-
-def test_a_private_repo_builds_on_forgejo_even_with_a_github_route(s):
-    env = _forgejo(s, keep_github=True)
-    _never_ran(s, s.bg(_build(s), **env), 0)
-    assert s.read("runner.calls") == "" and (s.state / "fj.pushed").exists()
-
-
-def test_a_public_repo_without_a_github_route_falls_back_to_forgejo(s):
-    env = _forgejo(s, private=False)  # no github-ci-run, no ci/base: neither (2) nor (4)
-    _never_ran(s, s.bg(_build(s), **env), 0)
-    assert (s.state / "fj.pushed").exists()
-
-
-def test_a_public_repo_without_a_forgejo_remote_uses_github(s):
-    env = _forgejo(s, private=False)
-    git(s.work, "remote", "remove", "forgejo")
-    _ci_base(s)
-    env["BG_OFFLOAD_GENERIC_RUNNER"] = _generic_runner(s)
-    _never_ran(s, s.bg(_build(s), **env), 0)
+def test_a_public_repo_builds_on_github_even_with_legacy_forgejo_ci_run(s):
+    _add_legacy_forgejo(s, keep_github=True, private=False)
+    _never_ran(s, s.bg(_build(s)), 0)
     assert s.read("runner.calls") != ""
+    assert not (s.state / "fj.ran").exists() and _no_forgejo_ci_run_ref(s)
 
 
-def test_a_private_repo_without_a_forgejo_remote_is_refused_never_github(s):
-    env = _forgejo(s)
-    git(s.work, "remote", "remove", "forgejo")
-    _ci_base(s)
-    env["BG_OFFLOAD_GENERIC_RUNNER"] = _generic_runner(s)
-    r = s.bg(_build(s), **env)
+def test_a_private_repo_with_legacy_forgejo_and_github_routes_is_refused_fail_closed(s):
+    _add_legacy_forgejo(s, keep_github=True, private=True)
+    r = s.bg(_build(s))
     _never_ran(s, r)
-    assert r.stderr.startswith("bg: private repo has no Forgejo route:") and "remote 'forgejo'" in r.stderr
-    assert FIX_FORGEJO in r.stderr
+    assert r.stderr.startswith("bg: private repo has no automatic bg-offload CI route:")
+    assert PRIVATE_REFUSAL_HINT in r.stderr
     assert s.read("runner.calls") == "" and _gh_runs(s) == []
+    assert not (s.state / "fj.ran").exists() and _no_forgejo_ci_run_ref(s)
+
+
+def test_a_public_repo_without_a_github_route_does_not_fall_back_to_legacy_forgejo(s):
+    _add_legacy_forgejo(s, keep_github=False, private=False)
+    r = s.bg(_build(s))
+    _never_ran(s, r)
+    assert not (s.state / "fj.ran").exists() and _no_forgejo_ci_run_ref(s)
+
+
+def test_non_github_remote_is_refused_even_with_legacy_forgejo_ci_run(s):
+    _add_legacy_forgejo(s, keep_github=False, private=False)
+    r = s.bg(_build(s), BG_OFFLOAD_URL_ALIAS="")
+    _never_ran(s, r)
+    assert "is not one github.com repo" in r.stderr
+    assert not (s.state / "fj.ran").exists() and _no_forgejo_ci_run_ref(s)
 
 
 @pytest.mark.parametrize("route", ["custom", "github", "generic"])
-def test_a_private_repo_without_forgejo_ci_run_never_builds_on_github(s, route):
+def test_a_private_repo_never_builds_on_github(s, route):
     env = {}
     if route == "custom":
         _drop_github_route(s)
@@ -1861,7 +1689,8 @@ def test_a_private_repo_without_forgejo_ci_run_never_builds_on_github(s, route):
     (s.state / "repo.private").write_text("true\n")
     r = s.bg(_build(s), **env)
     _never_ran(s, r)
-    assert r.stderr.startswith("bg: private repo has no Forgejo route:") and FIX_FORGEJO in r.stderr
+    assert r.stderr.startswith("bg: private repo has no automatic bg-offload CI route:")
+    assert PRIVATE_REFUSAL_HINT in r.stderr
     assert "repo view djbclark/stubrepo --json isPrivate" in s.read("gh.calls")
     assert s.read("runner.calls") == "" and _gh_runs(s) == []
     (s.state / "repo.private").write_text("false\n")
@@ -1869,12 +1698,13 @@ def test_a_private_repo_without_forgejo_ci_run_never_builds_on_github(s, route):
 
 
 def test_unreadable_visibility_is_no_route_for_this_run(s):
-    env = _forgejo(s, keep_github=True)
+    _add_legacy_forgejo(s, keep_github=True, private=True)
     (s.state / "repo.private").unlink()  # gh repo view fails
-    r = s.bg(_build(s), **env)
+    r = s.bg(_build(s))
     _never_ran(s, r)
     assert "could not read whether djbclark/stubrepo is public or private" in r.stderr
-    assert s.read("runner.calls") == "" and not (s.state / "fj.pushed").exists()
+    assert s.read("runner.calls") == ""
+    assert not (s.state / "fj.ran").exists() and _no_forgejo_ci_run_ref(s)
 
 
 # N1 / N4: no workflow shape decides a route any more. The shapes that passed round 2's parser (multi-line, folded,
@@ -1903,7 +1733,7 @@ def test_a_private_repo_is_refused_whatever_its_workflows_say(s, shape):
     (s.state / "repo.private").write_text("true\n")
     r = s.bg(_build(s), **env)
     _never_ran(s, r)
-    assert r.stderr.startswith("bg: private repo has no Forgejo route:")
+    assert r.stderr.startswith("bg: private repo has no automatic bg-offload CI route:")
     assert s.read("runner.calls") == ""
 
 
@@ -1943,7 +1773,7 @@ def test_the_probe_caches_its_answer_until_head_changes(s):
     s.commit_all("new HEAD")
     a = _probe(s, **env)
     b = _probe(s, **env)
-    assert a.returncode == b.returncode == 69 and "private repo has no Forgejo route" in b.stderr
+    assert a.returncode == b.returncode == 69 and "private repo has no automatic bg-offload CI route" in b.stderr
     assert len(s.read("gh.repoview").splitlines()) == 2  # a fresh "no route" is cached too, briefly
 
 
@@ -2147,58 +1977,6 @@ def test_an_interpreter_running_a_module_or_script_is_still_offloaded(s, argv):
     s.commit_all("build.py")
     _never_ran(s, s.bg(*argv), 0)
     assert s.read("runner.calls") != ""
-
-
-def test_forgejo_route_follows_a_run_of_the_commit_that_is_still_going(s):
-    """r3 F3: ci-run already holds the commit and its run is still going: follow it, do not delete and re-push."""
-    env = _forgejo(s)
-    git(s.work, "push", "-q", "forgejo", "HEAD:refs/heads/ci-run")
-    head = _head(s.work)
-    (s.state / "fj.old.json").write_text(json.dumps([_fj_run(5, "running", sha=head)]))
-    (s.state / "fj.old.later.json").write_text(json.dumps([_fj_run(5, "success", sha=head)]))
-    r = s.bg(_build(s), **env)
-    _never_ran(s, r, 0)
-    assert "actions/runs/5" in r.stdout and "still going; following it" in r.stderr
-    assert s.read("gf.deletes") == "" and not (s.state / "fj.pushed").exists()
-
-
-def test_forgejo_route_backs_off_when_another_session_moved_ci_run(s):
-    """r3 F3: every write to ci-run carries a lease on the value check (b) saw."""
-    env = _forgejo(s)
-    (s.state / "gf.race").write_text("")
-    r = s.bg(_build(s), **env)
-    _never_ran(s, r)
-    assert "moved since it was checked" in r.stderr and "FORGEJO UNREACHABLE" not in r.stderr
-    other = subprocess.run(["git", "rev-parse", "HEAD~1"], cwd=s.work, capture_output=True, text=True).stdout.strip()
-    assert subprocess.run(["git", "rev-parse", "refs/heads/ci-run"], cwd=s.fj, capture_output=True, text=True).stdout.strip() == other
-    assert s.read("fapi.calls").count("limit=50") == 0  # no run was followed
-
-
-def test_forgejo_route_no_runner_is_unreachable_not_still_going(s):
-    """r3 F4: a run nobody picks up (waiting) is Forgejo unable to run the build, not 'may still be going'."""
-    env = _forgejo(s, new=[_fj_run(9, "waiting")])
-    r = s.bg(_build(s), BG_OFFLOAD_APPEAR="1", **env)
-    _never_ran(s, r)
-    assert "bg: FORGEJO UNREACHABLE: no Forgejo runner picked up" in r.stderr and FIX_FORGEJO in r.stderr
-
-
-def test_forgejo_route_timeout_names_the_secret_broker(s):
-    """r3 F5: our own timeout on git-forgejo may be the local broker, not Forgejo."""
-    env = _forgejo(s)
-    (s.state / "gf.slow").write_text("")
-    r = s.bg(_build(s), BG_OFFLOAD_PUSH_TIMEOUT="1", **env)
-    _never_ran(s, r)
-    assert "bg: FORGEJO UNREACHABLE:" in r.stderr and "no answer within 1 s" in r.stderr and "secret broker" in r.stderr
-
-
-def test_forgejo_route_refuses_a_body_that_is_not_a_run_list(s):
-    """r3 F6: a 2xx body without workflow_runs must not read as 'no runs', id floor 0."""
-    env = _forgejo(s)
-    (s.state / "fj.badbody").write_text("")
-    r = s.bg(_build(s), **env)
-    _never_ran(s, r)
-    assert "unreadable Actions run list" in r.stderr
-    assert not (s.state / "fj.pushed").exists()
 
 
 def test_an_inherited_github_ci_remote_needs_the_owner_check_on_every_github_route(s):
