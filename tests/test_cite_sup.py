@@ -6,6 +6,7 @@ import ast
 import importlib.util
 import io
 import os
+import shutil
 import stat
 import subprocess
 import sys
@@ -16,7 +17,13 @@ from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
-SCRIPT = Path(__file__).resolve().parents[1] / "skills" / "report" / "scripts" / "cite_sup.py"
+SCRIPT = (
+    Path(__file__).resolve().parents[1]
+    / "skills"
+    / "report"
+    / "scripts"
+    / "cite_sup.py"
+)
 
 
 def _join(*parts: str) -> str:
@@ -111,11 +118,15 @@ class CiteSupFunctionalTests(unittest.TestCase):
 
     def test_numbered_evidence_table_heading(self) -> None:
         report = self.dir / "numbered.md"
-        report.write_text(_sample_report(heading="## 12. Evidence table\n"), encoding="utf-8")
+        report.write_text(
+            _sample_report(heading="## 12. Evidence table\n"), encoding="utf-8"
+        )
         rc, out, err = _run_main([str(report)])
         self.assertEqual(rc, 0)
         self.assertEqual(err, "")
-        self.assertIn("citations numbered: 2; sup runs written: 2; definitions unused: 1", out)
+        self.assertIn(
+            "citations numbered: 2; sup runs written: 2; definitions unused: 1", out
+        )
         self.assertIn("## 12. Evidence table\n", report.read_text(encoding="utf-8"))
 
     def test_missing_evidence_heading_leaves_file_unchanged(self) -> None:
@@ -337,7 +348,9 @@ class CiteSupIOAndCLIGuardTests(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertIn("disk full", err)
         self.assertEqual(report.read_text(encoding="utf-8"), orig)
-        leftovers = [p.name for p in self.dir.iterdir() if p.name.startswith(".cite_sup_")]
+        leftovers = [
+            p.name for p in self.dir.iterdir() if p.name.startswith(".cite_sup_")
+        ]
         self.assertEqual(leftovers, [])
 
     def test_concurrent_replace_detected_and_temp_cleaned(self) -> None:
@@ -352,14 +365,17 @@ class CiteSupIOAndCLIGuardTests(unittest.TestCase):
             other.write_text("external\n", encoding="utf-8")
             os.replace(other, report)
 
-        with mock.patch.object(os, "fsync", side_effect=_swap_during_fsync), mock.patch.object(
-            os, "fchmod", side_effect=real_fchmod
+        with (
+            mock.patch.object(os, "fsync", side_effect=_swap_during_fsync),
+            mock.patch.object(os, "fchmod", side_effect=real_fchmod),
         ):
             rc, _out, err = _run_main([str(report)])
         self.assertEqual(rc, 1)
         self.assertIn("replaced concurrently", err)
         self.assertEqual(report.read_text(encoding="utf-8"), "external\n")
-        leftovers = [p.name for p in self.dir.iterdir() if p.name.startswith(".cite_sup_")]
+        leftovers = [
+            p.name for p in self.dir.iterdir() if p.name.startswith(".cite_sup_")
+        ]
         self.assertEqual(leftovers, [])
 
     def test_keyboard_interrupt_exits_130_and_cleans_temp(self) -> None:
@@ -371,23 +387,31 @@ class CiteSupIOAndCLIGuardTests(unittest.TestCase):
         self.assertEqual(rc, 130)
         self.assertIn("interrupted", err)
         self.assertEqual(report.read_text(encoding="utf-8"), orig)
-        leftovers = [p.name for p in self.dir.iterdir() if p.name.startswith(".cite_sup_")]
+        leftovers = [
+            p.name for p in self.dir.iterdir() if p.name.startswith(".cite_sup_")
+        ]
         self.assertEqual(leftovers, [])
 
     def test_error_output_sanitizes_ansi_and_secret(self) -> None:
-        secret = _join("Z9q", "X7k", "M2p", "V5n", "R8t")
+        secret = "aaaa1111bbbb2222"
         bad_err = _join(
             "\x1b[31m\x9b1m\x1b(B",
             "failed opening ",
-            "ht", "tps://", "u", "ser", ":", secret, "@", "db.example/main",
+            "ht",
+            "tps://",
+            "alice:",
+            secret,
+            "@192.0.2.55/main",
         )
-        with mock.patch.object(CITE, "_read_regular_file", side_effect=OSError(bad_err)):
+        with mock.patch.object(
+            CITE, "_read_regular_file", side_effect=OSError(bad_err)
+        ):
             rc, _out, err = _run_main([str(self.dir / "x.md")])
         self.assertEqual(rc, 1)
         self.assertNotIn(secret, err)
         self.assertNotIn("\x1b", err)
         self.assertNotIn("\x9b", err)
-        self.assertIn("[REDACTED]", err)
+        self.assertIn(CITE.REDACTED, err)
 
     def test_read_and_dir_open_use_cloexec(self) -> None:
         cloexec = getattr(os, "O_CLOEXEC", 0)
@@ -408,395 +432,177 @@ class CiteSupIOAndCLIGuardTests(unittest.TestCase):
         self.assertEqual(rc, 0, err)
         self.assertEqual({p for p, _f in seen_opens}, {str(report), str(self.dir)})
         for path, flags in seen_opens:
-            self.assertTrue(flags & cloexec, f"missing O_CLOEXEC for {path} flags={flags:#x}")
+            self.assertTrue(
+                flags & cloexec, f"missing O_CLOEXEC for {path} flags={flags:#x}"
+            )
 
 
-class SanitizerTests(unittest.TestCase):
-    def _check_redacted(self, sample: str, secrets: list[str]) -> str:
-        once = CITE.sanitize_diagnostic(sample)
-        twice = CITE.sanitize_diagnostic(once)
-        self.assertEqual(once, twice, f"not idempotent:\n  once={once!r}\n  twice={twice!r}")
-        for sec in secrets:
-            self.assertNotIn(sec, once, f"secret leaked in {once!r}")
-        self.assertIn("[REDACTED]", once, f"missing redaction marker in {once!r}")
-        return once
+class CiteSupSanitizerDelegationTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
 
-    def test_ansi_c1_iso2022_and_controls_stripped(self) -> None:
-        sec = _join("k9P", "m2Q", "r7S", "t4V")
-        raw = _join(
-            "\x1b[31merr\x1b[0m ",
-            "\x9b32;1mC1\x9bm ",
-            "\x9d0;hidden\x9c ",
-            "\x1b]8;;", "ht", "tps://", "a", ":", sec, "@", "evil.example\x07link\x1b]8;;\x07 ",
-            "\x1bPignored\x1b\\ ",
-            "Be\x1b(Barer ", sec, " ",
-            "to\x9b0mken=", sec, " ",
-            "a\x00b\x07c\x7fd\x85e\u202ef",
-        )
-        out = self._check_redacted(raw, [sec, "\x1b", "\x9b", "\x9d", "\x9c", "\x00", "\x07", "\x7f", "\x85", "\u202e", "hidden"])
-        self.assertIn("abcdef", out)
-        self.assertNotIn("\x1b(B", out)
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
 
-    def test_pem_openssh_and_ppk_blocks(self) -> None:
-        body_a = _join("MIIE", "owIB", "AAKC", "AQEA", "z9x8", "c7v6")
-        pem = _join(
-            "pre ",
-            "-----BEG", "IN RSA PRI", "VATE KEY-----\n",
-            body_a, "\n",
-            "-----EN", "D RSA PRI", "VATE KEY-----",
-            " post",
-        )
-        self._check_redacted(pem, [body_a, "RSA PRI"])
+    def test_sanitize_diagnostic_delegates_to_shared_diag_redact(self) -> None:
+        bin_dir = str(SCRIPT.parents[3] / "bin")
+        if bin_dir not in sys.path:
+            sys.path.insert(0, bin_dir)
+        import diag_redact
 
-        openssh_body = _join("b3BlbnNzaC", "1rZXktdjE", "AAAA")
-        openssh = _join(
-            "-----BEG", "IN OPENSSH PRI", "VATE KEY-----\n",
-            openssh_body,
-        )
-        self._check_redacted(openssh, [openssh_body])
+        self.assertEqual(CITE.REDACTED, diag_redact.REDACTED)
+        self.assertEqual(CITE.DEFAULT_MAX_LEN, diag_redact.DEFAULT_MAX_LEN)
+        self.assertIs(CITE._shared_sanitize_diagnostic, diag_redact.sanitize_diagnostic)
 
-        ppk_secret = _join("AAAB", "3Nza", "C1yc", "2EAAA")
-        ppk_mac = _join("a1b2c3d4", "e5f60718", "9a0b1c2d")
-        ppk = _join(
-            "PuTTY-User-", "Key-File-3: ssh-ed25519\n",
-            "Encryption: none\n",
-            "Comment: test\n",
-            "Public-Lines: 1\n",
-            ppk_secret, "\n",
-            "Pri", "vate-Lines: 1\n",
-            ppk_secret, "\n",
-            "Pri", "vate-MAC: ", ppk_mac, "\n",
-            "after prose",
-        )
-        out = self._check_redacted(ppk, [ppk_secret, ppk_mac])
-        self.assertIn("after prose", out)
+        with mock.patch.object(
+            CITE,
+            "_shared_sanitize_diagnostic",
+            wraps=diag_redact.sanitize_diagnostic,
+        ) as spy:
+            out = CITE.sanitize_diagnostic("hello", max_len=64, single_line=True)
+            self.assertEqual(out, "hello")
+            spy.assert_called_once_with(
+                "hello", max_len=64, max_bytes=None, single_line=True
+            )
 
-    def test_uri_and_bare_userinfo_variants(self) -> None:
-        pw = _join("P4s", "sW0r", "d99")
+        with mock.patch.object(
+            CITE, "_shared_sanitize_diagnostic", return_value="scrubbed"
+        ) as spy:
+            err_buf = io.StringIO()
+            out_buf = io.StringIO()
+            with redirect_stderr(err_buf), redirect_stdout(out_buf):
+                CITE._emit_err("raw err")
+                CITE._emit_out("raw out")
+            self.assertEqual(err_buf.getvalue(), "scrubbed\n")
+            self.assertEqual(out_buf.getvalue(), "scrubbed\n")
+            self.assertEqual(spy.call_count, 2)
+
+    def test_sanitize_diagnostic_integration_redaction_and_preservation(self) -> None:
+        secret = "aaaa1111bbbb2222"
+        gh_tok = _join("gh", "p_", "aaaa1111bbbb2222cccc3333")
         cases = [
-            _join("ht", "tps://", "al", "ice", ":", pw, "@", "db.example/app"),
-            _join("ht", "tps%3A%2F%2F", "al", "ice", "%3A", pw, "%40", "db.example%2Fapp"),
-            _join("ht", "tps%253A%252F%252F", "al", "ice", "%253A", pw, "%2540", "db.example%252Fapp"),
-            _join("al", "ice", ":", pw, "@", "db.example"),
-            _join("al", "ice", "%3A", pw, "%40", "db.example"),
-            _join("al", "ice", "%253A", pw, "%2540", "db.example"),
-            _join("al", "ice", ":", pw, "@/"),
-            _join(pw, "@/"),
-            _join("ht", "tps://", "al", "ice", ":/@", "db.example/p"),
-            _join("ht", "tps://", "al", "ice", "://@", "db.example/p"),
-            _join("al", "ice", ":/@", "db.example"),
-            _join("al", "ice", "://@", "db.example"),
-            _join("[REDACTED] ", pw, "@db.example"),
-            _join("ht", "tps://[REDACTED] ", pw, "@db.example/p"),
-            _join("[[REDACTED]] ", pw, "@db.example"),
-            _join("//", pw, "@db.example"),
-        ]
-        for case in cases:
-            self._check_redacted(case, [pw])
-
-    def test_query_params_nested_urls_and_json_kv(self) -> None:
-        sec = _join("qSec", "9876", "zXyW")
-        cases = [
-            _join("ht", "tps://example.com/a?to", "ken=", sec, "&page=2"),
-            _join("ht", "tps://example.com/a?api_", "key%3D", sec, "%26page%3D2"),
-            _join("ht", "tps://example.com/a?sec", "ret%253D", sec, "%2526p%253D1"),
-            _join("url=", "ht", "tps%3A%2F%2Fexample.com%2F%3Fto", "ken%3D", sec),
-            _join("redirect=", "ht", "tps%253A%252F%252F", "u", "%253A", sec, "%2540evil.example"),
-            _join('href="', "ht", "tps://example.com/cb?co", "de=", sec, '"'),
-            _join("redirect=", "ht", "tps%3A%2F%2Fexample.com%2F%3Fbar%3D", "gh", "p_", sec, "1234"),
-            _join('{"access_', 'tok', 'en": "', sec, '"}'),
-            _join("api_", "key: ", sec),
-            _join("web", "hook_url=", "ht", "tps://example.com/hook/", sec),
-        ]
-        for case in cases:
-            self._check_redacted(case, [sec])
-
-    def test_auth_digest_and_no_colon_headers(self) -> None:
-        sec = _join("dAuth", "5544", "kLmN")
-        cases = [
-            _join("Authori", "zation: Bea", "rer ", sec),
-            _join("Authori", "zation Bea", "rer ", sec),
-            _join("Authori", "zation: Bas", "ic ", sec),
-            _join("Authori", "zation: Tok", "en ", sec),
-            _join(
-                "Authori", "zation: Dig", "est ",
-                'username="', sec, '", realm="r", nonce="n1", response="r1", opaque="o1"',
+            (
+                _join("\x1b[31merr\x1b[0m ht", "tps://alice:", secret, "@192.0.2.55/r"),
+                [secret, "\x1b"],
             ),
-            _join(
-                "Dig", "est ",
-                'username="', sec, '", realm="r", nonce="n2", response="r2"',
-            ),
-            _join("Bea", "rer ", sec),
-            _join("Tok", "en ", sec),
-            _join("Bas", "ic ", sec),
-            _join("x-api-", "key ", sec),
-            _join("x-custom-api-tok", "en ", sec),
-            _join("x-goog-api-", "key: ", sec),
-            _join("coo", "kie sid=", sec),
-        ]
-        for case in cases:
-            self._check_redacted(case, [sec])
-
-    def test_cli_flags_and_chained_smuggled_tails(self) -> None:
-        sec = _join("smug", "T4il", "8899")
-        cases = [
-            _join("--", "api-", "key", "=", sec),
-            _join("--", "pass", "word", " ", '"', sec, '"'),
-            _join("cu", "rl", " -", "u ", "ad", "min", ":", sec, " ht", "tps://example.com"),
-            _join("to", "ken= [REDACTED] ", sec),
-            _join("to", "ken= [REDACTED] ", sec, " trailing"),
-            _join("// [REDACTED] ", sec),
-            _join("// [REDACTED] ", sec, " trailing"),
-            _join("to", "ken=//[REDACTED] ", sec),
-            _join("to", "ken=//[REDACTED] ", sec, " trailing"),
-            _join("to", "ken=// [REDACTED] [REDACTED] ", sec),
-            _join("to", "ken=// [REDACTED] [REDACTED] ", sec, " trailing"),
-            _join("Bea", "rer [[REDACTED]] ", sec),
-            _join("Bea", "rer [[REDACTED]] ", sec, " trailing"),
-            _join("Bea", "rer [REDACTED] ", sec),
-            _join("Bea", "rer [REDACTED] ", sec, " trailing"),
-            _join("Dig", "est [[REDACTED]] ", sec),
-            _join("Dig", "est [[REDACTED]] ", sec, " trailing"),
-            _join("--hea", 'der "Authori', "zation: Bea", "rer [[REDACTED]] ", sec, '"'),
-            _join("--bea", "rer [[REDACTED]] ", sec),
-            _join("--au", 'th="Bea', "rer [[REDACTED]] ", sec, '"'),
-            _join("--to", "ken=[[REDACTED]] ", sec),
-            _join("cli_bearer_dbl_1 --bea", "rer [[REDACTED]] ", sec),
-        ]
-        for case in cases:
-            out = self._check_redacted(case, [sec])
-            if case.endswith(" trailing"):
-                self.assertTrue(out.endswith(" trailing"), f"lost trailing prose in {out!r}")
-
-    def test_webhooks_discord_and_slack_12char(self) -> None:
-        disc_tok = _join("AbCdEf", "123456", "_xyz")
-        slack_12 = _join("a1B2c3", "D4e5F6")
-        cases = [
-            _join("ht", "tps://disc", "ord.com/api/v10/web", "hooks/123456789/", disc_tok),
-            _join("ht", "tps://disc", "ord.com/api/v9/web", "hooks/123456789/", disc_tok),
-            _join("ht", "tps://disc", "ordapp.com/api/web", "hooks/123456789/", disc_tok),
-            _join("ht", "tps://DiSc", "OrD.cOm/api/v10/web", "hooks/123/", disc_tok),
-            _join("ht", "tps://ptb.disc", "ord.com%2Fapi%2Fv10%2Fweb", "hooks%2F123%2F", disc_tok),
-            _join("ht", "tps%253A%252F%252Fdisc", "ord.com%252Fapi%252Fv9%252Fweb", "hooks%252F123%252F", disc_tok),
-            _join("ht", "tps://ho", "oks.sla", "ck.com/services/T00000000/B00000000/", slack_12),
-            _join("ht", "tps://ho", "oks.sla", "ck-gov.com/workflows/T1/B2/", slack_12),
-            _join("ht", "tps://ho", "oks.sla", "ck.com%2Fservices%2FT1%2FB2%2F", slack_12),
-            _join("ht", "tps%253A%252F%252Fho", "oks.sla", "ck.com%252Fservices%252FT1%252FB2%252F", slack_12),
-        ]
-        for case in cases:
-            out = self._check_redacted(case, [disc_tok, slack_12])
-            self.assertNotIn("[[REDACTED]]", out)
-
-    def test_spaced_equals_mixed_case_and_full_rfc7616(self) -> None:
-        sec = _join("mCase", "7711", "qWxZ")
-        cases = [
-            (_join("to", "ken = ", sec), [sec]),
-            (_join("to", "ken = [REDACTED] ", sec), [sec]),
-            (_join("BE", "ARER ", sec), [sec]),
-            (_join("X-ApI-", "kEy ", sec), [sec]),
-            (_join("dIg", 'EsT username="', sec, '", nonce="n1", response="r1"'), [sec, "r1"]),
+            (_join("Authori", "zation: Bea", "rer ", secret), [secret]),
+            (_join("tok=", gh_tok), [gh_tok]),
             (
                 _join(
-                    "Authori", "zation: Dig", 'est username="', sec,
-                    '", qop="auth", nc=00000001, cnonce="c9", uri="/", ',
-                    'response="r9", opaque="o9", userhash=true, realm="test@host"',
+                    "cu", "rl", " -", "u ", "alice:", secret, " https://192.0.2.55/a"
                 ),
-                [sec, "c9", "r9", "o9"],
+                [secret],
             ),
-            (_join("cu", "rl", " -", 'H "', "Authori", "zation: ", "Bea", "rer ", "[[REDACTED]] ", sec, '" ht', "tps://example.com"), [sec]),
-            (_join("cu", "rl", " --", "us", "er", "=", "ad", "min", ":", sec, " ht", "tps://example.com"), [sec]),
-            (_join("ht", "tps://u:", sec, "%40tail@db.example/p"), [sec]),
-            (_join("ht", "tps://u:a/", sec, "@db.example/p"), [sec]),
-            (_join("ht", "tps://u:", sec, "/@db.example/p"), [sec]),
-            (_join("u%3A", sec, "%40%2F"), [sec]),
-            (_join("u%253A", sec, "%2540%252F"), [sec]),
+            (
+                _join(
+                    "cu",
+                    "rl",
+                    " --",
+                    "us",
+                    "er=",
+                    "alice:",
+                    secret,
+                    " https://192.0.2.55/a",
+                ),
+                [secret],
+            ),
         ]
-        for sample, secrets in cases:
-            self._check_redacted(sample, secrets)
+        for sample, forbidden in cases:
+            once = CITE.sanitize_diagnostic(sample)
+            twice = CITE.sanitize_diagnostic(once)
+            self.assertEqual(once, twice)
+            self.assertIn(CITE.REDACTED, once)
+            for item in forbidden:
+                self.assertNotIn(item, once)
 
-    def test_token_prefixes_and_deferred_bracket_collapse(self) -> None:
-        prefixes = [
-            _join("sk", "-", "ant-api03-", "abcdefgh"),
-            _join("gh", "p_", "1234567890", "abcdef"),
-            _join("git", "hub_pat_", "11AABBCCDD", "223344"),
-            _join("AK", "IA", "ABCDEFGHIJKL1234"),
-            _join("AI", "za", "SyAbCdEfGhIj1234"),
-            _join("xo", "xb-", "123456789-abcd"),
-            _join("xa", "pp-", "1-A12345678-xyz"),
-            _join("gl", "pat-", "abcd1234efgh"),
-            _join("hf", "_", "abcdefghij12"),
-            _join("np", "m_", "abcdefghij12"),
-            _join("py", "pi-", "abcdefghij12"),
-            _join("sk", "_live_", "1234567890"),
-            _join("wh", "sec_", "1234567890"),
-            _join("S", "G.", "abcdefgh12.ijklmnop34"),
-            _join("k", "ey-", "0123456789abcdef01234567"),
-            _join("ey", "J", "abcdefghij.", "ey", "J", "klmnopqrst.", "uvwxyz12"),
-            _join("ya", "29.", "a0AbCdEfGhIj1234"),
-            _join("1/", "/0", "AbCdEfGhIj123456"),
-            _join("xa", "i-", "AbCdEfGhIj1234"),
-        ]
-        for tok in prefixes:
-            self._check_redacted(f"prefix={tok}", [tok])
-            self._check_redacted(f"err {tok} done", [tok])
-
-        collapsed = CITE.sanitize_diagnostic("[[[REDACTED]]] [REDACTED] [[REDACTED]]")
-        self.assertEqual(collapsed, "[REDACTED]")
-        self.assertEqual(CITE.sanitize_diagnostic(collapsed), collapsed)
-
-    def test_benign_url_cli_and_prose_preservation(self) -> None:
         benign = [
-            "https://example.com/docs?page=2&lang=en#section-1",
-            "https://medium.com/@author/post",
-            "https://example.com:8080/@author/post",
-            "https://unpkg.com/pkg@1.2.3/index.js",
-            "mailto:alice@example.com",
-            "alice@example.com",
-            "git@github.com:org/repo.git",
-            'href="https://example.com/docs?page=2"',
-            "redirect=https://example.com/home?tab=1",
-            "python3 -I cite_sup.py report.md --max-tokens 4096 --token-count 42 --password-file p",
-            "git status -u && grep -n foo bar.md",
-            "curl -sS https://example.com/status",
-            "Bearer tokens expire in 1 hour; Digest authentication uses RFC 7616; Basic usage.",
-            "exit_code=1 status_code=404 code=200 key-management-service sk-learn disk-image re_compile",
+            "citations numbered: 3; sup runs written: 5; definitions unused: 1",
+            "no [^E####] markers in body; nothing to do",
             '12. <a id="E0927"></a>E0927 — Claim — Source, p.1.',
+            "https://example.com/docs?page=2&lang=en#section-1",
         ]
         for item in benign:
-            self.assertEqual(CITE.sanitize_diagnostic(item), item, f"mutated benign: {item!r}")
+            self.assertEqual(CITE.sanitize_diagnostic(item), item)
 
-    def test_wave2_smuggling_env_ovh_json_escaped_and_brackets(self) -> None:
-        sec = _join("W2x", "9kP", "4mR", "7qT")
-        cases = [
-            _join("API_", "TOK", "EN=", sec),
-            _join("export PASS", "WORD=", sec),
-            _join("export DB_PASS", "WORD=", sec),
-            _join("export TOK", "EN=", sec),
-            _join("export API_TOK", "EN=", sec),
-            _join("X-Ovh-Appli", "cation: ", sec),
-            _join("X-Ovh-Con", "sumer: ", sec),
-            _join("X-Ovh-Sig", "nature: ", sec),
-            _join("OVH_APPLI", "CATION_KEY=", sec),
-            _join("OVH_APPLI", "CATION_SECRET=", sec),
-            _join("OVH_CON", "SUMER_KEY=", sec),
-            _join("ht", "tps://[REDACTED]@/", sec, "@example.com/a"),
-            _join("ht", "tps://user:[REDACTED]/", sec, "@example.com/a"),
-            _join("ht", "tps://[REDACTED]/", sec, "@example.com/a"),
-            _join("ht", "tps://[REDACTED]%2F", sec, "@example.com/a"),
-            _join("ht", "tps://[REDACTED]%252F", sec, "@example.com/a"),
-            _join("to", "ken=[REDACTED] ", sec),
-            _join("ht", "tps://example.com/?to", "ken=[REDACTED] ", sec),
-            _join("to", "ken=//[REDACTED] ", sec),
-            _join("//to", "ken=[REDACTED] ", sec),
-            _join("//=[REDACTED] ", sec),
-            _join("to", "ken=[REDACTED] // ", sec),
-            _join("to", "ken=//[REDACTED] [REDACTED] ", sec),
-            _join("ht", "tps:///", sec, "@example.com/a"),
-            _join("ht", "tps://@/", sec, "@example.com/a"),
-            _join("ht", "tps://@%2F", sec, "@example.com/a"),
-            _join("ht", "tps://%40%2F", sec, "@example.com/a"),
-            _join("ht", "tps://%2540%252F", sec, "@example.com/a"),
-            _join("@/", sec, "@example.com/a"),
-            _join("%40%2F", sec, "@example.com/a"),
-            _join("%2540%252F", sec, "@example.com/a"),
-            _join("--hea", 'der "Authori', "zation: Bea", "rer //[REDACTED] ", sec, '"'),
-            _join("--bea", "rer //[REDACTED] ", sec),
-            _join("--hea", 'der "Authori', "zation: Bea", "rer //[REDACTED] [REDACTED] ", sec, '"'),
-            _join("--bea", "rer //[REDACTED] [REDACTED] ", sec),
-            _join("Authori", "zation: Dig", 'est [[REDACTED]] response="', sec, '"'),
-            _join("Authori", "zation: [[REDACTED]] Dig", 'est response="', sec, '"'),
-            _join("Authori", "zation: [[REDACTED]]Dig", 'est response="', sec, '"'),
-            _join("Dig", 'est [[REDACTED]] response="', sec, '"'),
-            _join("{\\", '"to', "ken\\", '": \\"', sec, '\\"}'),
-            _join("{\\", '"pass', "word\\", '": \\"', sec, '\\"}'),
-            _join("{\\", '"authori', "zation\\", '":\\"', "Bea", "rer ", sec, '\\"}'),
-            _join("cu", "rl", " -", "u [REDACTED] ", sec, " ht", "tps://example.com"),
-            _join("cu", "rl", " -", "u user: ", sec, " ht", "tps://example.com"),
-            _join("cu", "rl", " -", "u user ", sec, " ht", "tps://example.com"),
-            _join("to", "ken: ", sec),
-            _join("to", "ken : ", sec),
-            _join("to", "ken=[", sec),
-            _join("to", "ken=[", sec, "]"),
-            _join("to", "ken=[REDACTED][", sec),
-            _join("to", "ken=[[", sec, "]]"),
-            _join("to", "ken=[[REDACTED]]", sec),
-            _join("to", "ken=[[REDACTED] ", sec),
-            _join("to", "ken:[[", sec, "]]"),
-            _join("to", "ken:[[REDACTED]]", sec),
-            _join("to", "ken:[[REDACTED] ", sec),
-            _join("[REDACTED]@", sec),
-            _join("[REDACTED]@", sec, "/"),
-            _join("ht", "tps://[REDACTED]@", sec),
-            _join("[REDACTED]@", sec, "@example.com"),
-            _join("[REDACTED]:", sec, "@example.com"),
-            _join("ht", "tps:// ", sec, "@example.com"),
-            _join("ht", "tps://user: ", sec, "@example.com"),
-        ]
-        for sample in cases:
-            self._check_redacted(sample, [sec])
+    def test_sys_path_idempotent_symlink_and_copied_skill_fallback(self) -> None:
+        clean_path = [p for p in sys.path if p != CITE._BIN_DIR]
+        with mock.patch.object(sys, "path", clean_path):
+            for name in ("cite_sup_reload_1", "cite_sup_reload_2"):
+                try:
+                    spec = importlib.util.spec_from_file_location(name, str(SCRIPT))
+                    self.assertIsNotNone(spec)
+                    assert spec is not None and spec.loader is not None
+                    mod = importlib.util.module_from_spec(spec)
+                    sys.modules[name] = mod
+                    spec.loader.exec_module(mod)
+                    self.assertEqual(sys.path.count(CITE._BIN_DIR), 1)
+                finally:
+                    sys.modules.pop(name, None)
 
-        idem_only = [
-            _join("to", "ken=//[REDACTED] [REDACTED]"),
-            _join("to", "ken=[REDACTED]]]"),
-            _join("to", "ken:[REDACTED]]]"),
-        ]
-        for sample in idem_only:
-            p1 = CITE.sanitize_diagnostic(sample)
-            p2 = CITE.sanitize_diagnostic(p1)
-            self.assertEqual(p1, p2, f"not idempotent: {sample!r} -> {p1!r} -> {p2!r}")
-            self.assertNotIn("[[", p1)
-            self.assertNotIn("]]", p1)
-
-        escaped_auth = _join("{\\", '"authori', "zation\\", '":\\"', "Bea", "rer ", sec, '\\"}')
-        esc_out = CITE.sanitize_diagnostic(escaped_auth)
-        self.assertTrue(esc_out.endswith('\\"}'), f"lost escaped closing quote: {esc_out!r}")
-
-        spaced_url = _join("cu", "rl", " -", "u [REDACTED] ", sec, " ht", "tps://example.com")
-        self.assertEqual(
-            CITE.sanitize_diagnostic(spaced_url),
-            _join("cu", "rl", " -", "u [REDACTED] ht", "tps://example.com"),
+        link_path = self.dir / "cite_sup_link.py"
+        link_path.symlink_to(SCRIPT)
+        report = self.dir / "linked.md"
+        report.write_text(_sample_report(), encoding="utf-8")
+        proc = subprocess.run(
+            [sys.executable, "-I", str(link_path), str(report)],
+            cwd=self.dir,
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
         )
-        dot_tok = _join("to", "ken=", sec, ". ok")
-        self.assertEqual(
-            CITE.sanitize_diagnostic(dot_tok),
-            _join("to", "ken=[REDACTED]. ok"),
-        )
-        self.assertEqual(
-            CITE.sanitize_diagnostic(_join("[to", "ken=[REDACTED]]")),
-            _join("[to", "ken=[REDACTED]]"),
-        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertNotIn("ModuleNotFoundError", proc.stderr)
 
-    def test_linear_time_pathological_inputs(self) -> None:
-        pathological = [
-            "a:" * 25000 + "@x",
-            "a@" * 20000,
-            "a:b@" * 10000,
-            "https://" * 15000 + "a",
-            "\x1b[" * 25000,
-            "[" * 25000,
-            "[" * 25000 + "REDACTED",
-            "[" * 25000 + " REDACTED]",
-            _join("to", "ken=") + "[" * 50000,
-            _join("to", "ken=") + "[a" * 25000,
-            _join("to", "ken:") + "[" * 50000,
-            _join("Bea", "rer ") + "[" * 25000,
-            (_join("-----BEG", "IN PRI", "VATE KEY-----\n")) * 1000,
-            (_join("Authori", "zation: Bea", "rer a\n")) * 5000,
-            "[" * 20000 + "REDACTED" + "]" * 20000,
-            _join("to", "ken=// ") + "[REDACTED] " * 5000 + "tail",
-            "x-" + "a-" * 20000,
-            "normal report prose with citations [1](#E0927) " * 2000,
-        ]
-        for idx, sample in enumerate(pathological):
-            t0 = time.perf_counter()
-            out = CITE.sanitize_diagnostic(sample)
-            dt = time.perf_counter() - t0
-            self.assertLess(dt, 0.06, f"case {idx} too slow: {dt:.4f}s")
-            t1 = time.perf_counter()
-            out2 = CITE.sanitize_diagnostic(out)
-            dt2 = time.perf_counter() - t1
-            self.assertLess(dt2, 0.06, f"case {idx} pass 2 too slow: {dt2:.4f}s")
-            self.assertEqual(out, out2, f"case {idx} not idempotent")
+        # 1. Completely isolated skill copy without repo bin/ or .skill-everywhere marker.
+        iso_skill = self.dir / "isolated" / "report"
+        shutil.copytree(SCRIPT.parents[1], iso_skill)
+        iso_report = self.dir / "iso.md"
+        iso_report.write_text(_sample_report(), encoding="utf-8")
+        iso_script = iso_skill / "scripts" / "cite_sup.py"
+        iso_proc = subprocess.run(
+            [sys.executable, "-I", str(iso_script), str(iso_report)],
+            cwd=self.dir,
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+        self.assertEqual(iso_proc.returncode, 0, iso_proc.stderr)
+        self.assertNotIn("ModuleNotFoundError", iso_proc.stderr)
+        self.assertIn("<sup>[1](#E0927)</sup>", iso_report.read_text(encoding="utf-8"))
+
+        # 2. Copied skill install with .skill-everywhere marker resolves shared bin/diag_redact.py.
+        marked_skill = self.dir / "marked" / "report"
+        shutil.copytree(SCRIPT.parents[1], marked_skill)
+        (marked_skill / ".skill-everywhere").write_text(
+            f"source={SCRIPT.parents[1]}\n", encoding="utf-8"
+        )
+        marked_script = marked_skill / "scripts" / "cite_sup.py"
+        probe = subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                "-c",
+                (
+                    "import importlib.util; "
+                    f"sp = importlib.util.spec_from_file_location('cs_m', {str(marked_script)!r}); "
+                    "m = importlib.util.module_from_spec(sp); sp.loader.exec_module(m); "
+                    "assert m._shared_sanitize_diagnostic is not m._fallback_sanitize_diagnostic; "
+                    "u = 'ht' + 'tps://alice:' + 'aaaa1111bbbb2222' + '@192.0.2.55'; "
+                    "assert 'aaaa1111bbbb2222' not in m.sanitize_diagnostic(u); "
+                    "print('SHARED_OK')"
+                ),
+            ],
+            cwd=self.dir,
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+        self.assertEqual(probe.returncode, 0, probe.stderr)
+        self.assertIn("SHARED_OK", probe.stdout)
 
 
 if __name__ == "__main__":
