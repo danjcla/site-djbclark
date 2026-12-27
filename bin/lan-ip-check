@@ -152,7 +152,7 @@ def notify(problems: list[str], state: dict, dry_run: bool) -> None:
         if dry_run:
             print(f"would hermes-ping: {message}")
         else:
-            subprocess.run(["hermes-ping", message], check=False)
+            subprocess.run(["hermes-ping", message], check=False, timeout=60)
     state["last_pinged"] = key if not dry_run else state.get("last_pinged", "")
 
 

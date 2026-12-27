@@ -64,7 +64,7 @@ def is_sqlite(path: Path) -> bool:
 def holders(path: Path) -> list[str]:
     """Commands holding the db or its sidecars open (empty when none)."""
     files = [str(path) + s for s in SIDECARS if os.path.exists(str(path) + s)]
-    result = subprocess.run(["lsof", *files], capture_output=True, text=True)
+    result = subprocess.run(["lsof", *files], capture_output=True, text=True, check=False, timeout=30)
     return sorted({f"{ln.split()[0]}:{ln.split()[1]}"
                    for ln in result.stdout.splitlines()[1:] if ln.strip()})
 
@@ -106,7 +106,7 @@ def clone(path: Path) -> Path:
     bak = Path(str(path) + ".sqlite-vacuum-clone")
     for s in SIDECARS:
         if os.path.exists(str(path) + s):
-            subprocess.run(["cp", "-c", str(path) + s, str(bak) + s], check=True)
+            subprocess.run(["cp", "-c", str(path) + s, str(bak) + s], check=True, timeout=120)
     return bak
 
 

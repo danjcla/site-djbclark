@@ -55,7 +55,7 @@ def abbreviation(query, names):
         return []
     r = subprocess.run(
         ["fzf", "--ignore-case", "--filter", query],
-        input="\n".join(names), capture_output=True, text=True,
+        input="\n".join(names), capture_output=True, text=True, check=False, timeout=15,
     )
     return r.stdout.split("\n")[:-1] if r.returncode == 0 else []
 
@@ -107,7 +107,7 @@ def choose(query, found, farm):
     r = subprocess.run(
         ["fzf", "--delimiter=\t", "--with-nth=2", "--no-sort", "--reverse", "--cycle",
          "--height=~50%", "--prompt=~/src> ", f"--header={len(found)} matches for '{query}'"],
-        input="\n".join(lines), stdout=subprocess.PIPE, text=True,
+        input="\n".join(lines), stdout=subprocess.PIPE, text=True, check=False,
     )
     if r.returncode != 0 or not r.stdout.strip():
         sys.exit(130)

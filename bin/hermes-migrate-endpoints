@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import http.client
 import json
 import os
 import shutil
@@ -73,8 +74,8 @@ def _http_request(
         data = b""
         try:
             data = exc.read(65536)
-        except Exception:
-            pass
+        except (OSError, http.client.HTTPException, ValueError):
+            data = b""
         return exc.code, hdrs, data, None
     except Exception as exc:
         return None, {}, b"", f"{type(exc).__name__}: {exc}"

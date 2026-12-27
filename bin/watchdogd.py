@@ -318,11 +318,12 @@ class System:
                 check=False,
                 capture_output=True,
                 text=True,
+                timeout=10,
             ).stdout
             total = float(re.search(r"total = ([\d.]+)M", out).group(1))
             used = float(re.search(r"used = ([\d.]+)M", out).group(1))
             swap_pct = 100.0 * used / total if total else 0.0
-        except (AttributeError, ValueError, OSError):
+        except (AttributeError, ValueError, OSError, subprocess.TimeoutExpired):
             pass
         pressure = 0
         try:
@@ -332,10 +333,11 @@ class System:
                     check=False,
                     capture_output=True,
                     text=True,
+                    timeout=10,
                 ).stdout.strip()
                 or 0
             )
-        except (ValueError, OSError):
+        except (ValueError, OSError, subprocess.TimeoutExpired):
             pass
         return assess_stress(g, load / ncpu, swap_pct, pressure)
 

@@ -3153,7 +3153,7 @@ end run
 
 
 def neofinder_running():
-    return subprocess.run(["pgrep", "-xq", "NeoFinder"]).returncode == 0
+    return subprocess.run(["pgrep", "-xq", "NeoFinder"], check=False, timeout=10).returncode == 0
 
 
 def cmd_stub_dates(args):
@@ -3227,7 +3227,7 @@ def cmd_stub_dates(args):
                 eprint(f"stub-dates: {cat}: {len(recs)} answers for {len(chunk)} items")
                 failed += len(chunk)
                 continue
-            for n, rec in zip(chunk, recs):
+            for n, rec in zip(chunk, recs, strict=True):
                 path, want_cp = rels[nums[n]]
                 d, _, cp = rec.partition(US)
                 if cp != want_cp:
@@ -3308,7 +3308,7 @@ def cmd_nightly(args):
         # Last night's run left it attached; detach so the image can be
         # compacted. A busy volume stays attached and skips the compact.
         r = subprocess.run(
-            ["hdiutil", "detach", str(mount)], capture_output=True, text=True
+            ["hdiutil", "detach", str(mount)], capture_output=True, text=True, check=False, timeout=120
         )
         if r.returncode != 0:
             msg = (r.stderr or r.stdout).strip()
@@ -3327,6 +3327,8 @@ def cmd_nightly(args):
             + ["-mountpoint", str(mount), str(image)],
             capture_output=True,
             text=True,
+            check=False,
+            timeout=120,
         )
         if r.returncode != 0:
             msg = (r.stderr or r.stdout).strip()
@@ -3347,7 +3349,7 @@ def cmd_nightly(args):
     finally:
         if attached and not indexed:
             r = subprocess.run(
-                ["hdiutil", "detach", str(mount)], capture_output=True, text=True
+                ["hdiutil", "detach", str(mount)], capture_output=True, text=True, check=False, timeout=120
             )
             det = r.returncode
             if det != 0:
@@ -3369,6 +3371,7 @@ def _compact_image(image):
         ["hdiutil", "compact", "-batteryallowed", str(image)],
         capture_output=True,
         text=True,
+        check=False,
     )
     after = image.stat().st_size
     msg = f"rc={r.returncode} {before // 2**20} MiB -> {after // 2**20} MiB"
@@ -3388,7 +3391,7 @@ def _index_applier(verb):
         subcmd_log(f"nightly: index {verb}: {msg}")
         return 127
     r = subprocess.run(
-        ["sudo", "-n", INDEX_APPLIER, verb], capture_output=True, text=True
+        ["sudo", "-n", INDEX_APPLIER, verb], capture_output=True, text=True, check=False, timeout=60
     )
     out = (r.stdout + r.stderr).strip()
     print(f"nightly: index {verb}: rc={r.returncode} {out}")

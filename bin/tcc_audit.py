@@ -68,7 +68,7 @@ def short(service):
 def run(cmd, stdin=None, timeout=30):
     """subprocess.run that never raises: a hang or missing tool comes back as rc 124/127."""
     try:
-        return subprocess.run(cmd, input=stdin, capture_output=True, timeout=timeout)
+        return subprocess.run(cmd, input=stdin, capture_output=True, timeout=timeout, check=False)
     except subprocess.TimeoutExpired:
         return subprocess.CompletedProcess(cmd, 124, b"", b"timeout")
     except OSError as e:
@@ -231,7 +231,7 @@ def audit(dbs):
     rows = [r for r in rows if r["auth"] in ALLOWED]
     with cf.ThreadPoolExecutor(max_workers=4) as ex:
         results = list(ex.map(classify, rows))
-    for r, (status, detail) in zip(rows, results):
+    for r, (status, detail) in zip(rows, results, strict=True):
         r["status"], r["detail"] = status, detail
     return rows, unreadable
 

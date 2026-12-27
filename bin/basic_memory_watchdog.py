@@ -176,6 +176,7 @@ def restart_service():
     subprocess.run(
         ["launchctl", "kickstart", "-k", f"gui/{__import__('os').getuid()}/{LABEL}"],
         check=False,
+        timeout=30,
     )
 
 

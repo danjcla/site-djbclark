@@ -32,7 +32,7 @@ LINUX_UNIT = "update-locatedb"
 
 def launchd_info():
     p = subprocess.run(["launchctl", "print", f"gui/{os.getuid()}/{LABEL}"],
-                       capture_output=True, text=True)
+                       capture_output=True, text=True, check=False, timeout=15)
     if p.returncode != 0:
         return None
     m = re.search(r"last exit code = (\S+)", p.stdout)
@@ -64,7 +64,7 @@ def db_problems(db, max_age_hours, now):
 
 def systemd_property(unit, name):
     p = subprocess.run(["systemctl", "show", unit, f"--property={name}", "--value"],
-                       capture_output=True, text=True)
+                       capture_output=True, text=True, check=False, timeout=15)
     return p.stdout.strip() if p.returncode == 0 else f"unknown ({p.stderr.strip()[:120]})"
 
 

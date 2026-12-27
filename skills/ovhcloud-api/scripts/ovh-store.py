@@ -50,6 +50,7 @@ def main() -> int:
         input=value,
         text=True,
         capture_output=True,
+        check=False,
     )
     if proc.returncode != 0:
         print(f"FAILED {name}: {proc.stderr.strip()}", file=sys.stderr)

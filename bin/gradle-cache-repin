@@ -216,8 +216,8 @@ def validate_provenance_bundle(bundle, tag, digest, digests_map):
         )
 
 
-def _run_cmd(cmd, cwd=None, check=True):
-    proc = subprocess.run(cmd, cwd=cwd, text=True, capture_output=True)
+def _run_cmd(cmd, cwd=None, check=True, timeout=120):
+    proc = subprocess.run(cmd, cwd=cwd, text=True, capture_output=True, check=False, timeout=timeout)
     if check and proc.returncode != 0:
         detail = (proc.stderr or proc.stdout or "").strip()
         die(f"{' '.join(cmd)} failed (rc={proc.returncode}): {detail}")
@@ -239,7 +239,7 @@ def _fetch_main_key_manifest(out_dir):
             "-H",
             "Accept: application/vnd.github.raw",
         ]
-        proc = subprocess.run(cmd, capture_output=True)
+        proc = subprocess.run(cmd, capture_output=True, check=False, timeout=60)
         if proc.returncode != 0:
             detail = (
                 (proc.stderr or proc.stdout or b"").decode(errors="replace").strip()
