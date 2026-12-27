@@ -3,7 +3,14 @@
 The live VPS pulls configuration from the Git promotion branch. The former
 Hetzner host, vps-primary, is retired from active service.
 
-## Stage the private Actions runner pilot
+## Stage the private Actions overflow runner pilot
+
+For eligible private `frdminc` Linux x64 CI, use the free cloud pools in this
+order: Groundbox (3,000), Ubicloud (1,250), then Blacksmith (3,000). Reserve
+`ade-ci-slot-1` for overflow after those pools, and for trusted same-repository
+private jobs that need secrets. Select the self-hosted runner only for those
+eligible jobs. Keep the existing private runner-group access review and require
+separate activation approval.
 
 The [pilot module](../nixos/vps-hub/ade-ci-slot-1.nix) defines `ade-ci-slot-1`
 with UID and GID 5181 and subordinate IDs 240000–305535. The manual-start unit

@@ -61,7 +61,7 @@ in
   };
 
   systemd.services.${name} = {
-    description = "Ephemeral private GitHub Actions runner pilot";
+    description = "Ephemeral private GitHub Actions overflow runner pilot";
     after = [
       "network-online.target"
       egressUnit
