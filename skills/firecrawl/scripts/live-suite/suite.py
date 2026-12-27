@@ -183,6 +183,8 @@ def _fallback_sanitize_diagnostic(
         max_bytes is not None and max_bytes <= 0
     ):
         return ""
+    if value is None:
+        return ""
     if isinstance(value, (bytes, bytearray, memoryview)):
         s = bytes(value).decode("utf-8", errors="replace")
     else:
@@ -1094,6 +1096,8 @@ def run(
         else 0.0
     )
     warn_raw = d.get("warning")
+    if warn_raw is None:
+        warn_raw = ""
     rung_raw = hdr.get("X-Firecrawl-LLM", "-")
     rec = {
         "id": sanitize_diagnostic(

@@ -722,3 +722,52 @@ def test_run_inst_and_leakscan_end_to_end(
     assert stat.S_IMODE((tmp_path / "summary.md").stat().st_mode) == 0o600
     summary = (tmp_path / "summary.md").read_text(encoding="utf-8")
     assert secret not in summary
+
+
+def test_isolated_fallback_none_and_absent_warning_preserve_check_note(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    copied_script = tmp_path / "isolated" / "scripts" / "live-suite" / "suite.py"
+    copied_script.parent.mkdir(parents=True)
+    shutil.copy2(SUITE_PATH, copied_script)
+    iso = _load_isolated_suite(copied_script, "firecrawl_suite_isolated_none_warn")
+    assert iso._shared_sanitize_diagnostic is iso._fallback_sanitize_diagnostic
+
+    # Matches bin/diag_redact.py: None sanitizes to "", never the string "None".
+    assert iso._fallback_sanitize_diagnostic(None) == ""
+    assert iso.sanitize_diagnostic(None, secrets=["unused-secret"]) == ""
+    assert iso.sanitize_diagnostic(None) == suite.sanitize_diagnostic(None) == ""
+
+    out = tmp_path / "out"
+    out.mkdir(mode=0o700)
+    monkeypatch.setattr(iso, "OUT", str(out))
+    monkeypatch.setattr(iso, "SECRETS", [])
+    monkeypatch.setattr(iso, "recs", [])
+    monkeypatch.setattr(iso, "lock", threading.Lock())
+    bodies: list[dict[str, Any]] = [{"warning": None}, {}]
+    for idx, body in enumerate(bodies):
+        monkeypatch.setattr(
+            iso,
+            "post",
+            lambda *a, _b=body, **k: {
+                "status": 200,
+                "secs": 0.1,
+                "hdr": {},
+                "body": _b,
+            },
+        )
+        rec = iso.run(
+            f"none.warn.{idx}",
+            19102,
+            "https://example.com",
+            ["markdown"],
+            lambda d: (True, "note-marker-keep"),
+        )
+        assert rec is not None
+        assert rec["warn"] == ""
+        assert rec["note"] == "note-marker-keep"
+
+    iso._leakscan_and_write(str(out), [], iso.recs)
+    summary = (out / "summary.md").read_text(encoding="utf-8")
+    assert summary.count("note-marker-keep") == len(bodies)
+    assert "| None |" not in summary
