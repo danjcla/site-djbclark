@@ -64,7 +64,7 @@ def is_sqlite(path: Path) -> bool:
 def holders(path: Path) -> list[str]:
     """Commands holding the db or its sidecars open (empty when none)."""
     files = [str(path) + s for s in SIDECARS if os.path.exists(str(path) + s)]
-    result = subprocess.run(["lsof", *files], capture_output=True, text=True)
+    result = subprocess.run(["lsof", *files], capture_output=True, text=True, check=False, timeout=30)
     return sorted({f"{ln.split()[0]}:{ln.split()[1]}"
                    for ln in result.stdout.splitlines()[1:] if ln.strip()})
 
@@ -104,9 +104,13 @@ def total_bytes(path: Path) -> int:
 
 def clone(path: Path) -> Path:
     bak = Path(str(path) + ".sqlite-vacuum-clone")
-    for s in SIDECARS:
-        if os.path.exists(str(path) + s):
-            subprocess.run(["cp", "-c", str(path) + s, str(bak) + s], check=True)
+    try:
+        for s in SIDECARS:
+            if os.path.exists(str(path) + s):
+                subprocess.run(["cp", "-c", str(path) + s, str(bak) + s], check=True, timeout=120)
+    except BaseException:
+        drop_clone(bak)
+        raise
     return bak
 
 
@@ -119,7 +123,7 @@ def drop_clone(bak: Path) -> None:
 
 
 def process(path: Path, *, min_ratio: float, min_bytes: int, dry_run: bool) -> tuple[str, bool]:
-    """Returns (log line, ok). ok False means a failed verification (exit 1)."""
+    """Returns (log line, ok). ok False means an error or failed verification (exit 1)."""
     if not path.exists():
         return f"{path}: absent", True
     if not is_sqlite(path):
@@ -133,7 +137,10 @@ def process(path: Path, *, min_ratio: float, min_bytes: int, dry_run: bool) -> t
     if ratio < min_ratio or reclaim < min_bytes:
         return (f"{path}: {reclaim / 1e6:.0f} MB free ({ratio:.0%}), below threshold,"
                 " skipped"), True
-    busy = holders(path)
+    try:
+        busy = holders(path)
+    except subprocess.TimeoutExpired as exc:
+        return f"{path}: lsof timed out after {exc.timeout}s, skipped", False
     if busy:
         return f"{path}: {reclaim / 1e6:.0f} MB reclaimable but open by {busy}, retry next run", True
     size = page_size * page_count
@@ -144,7 +151,10 @@ def process(path: Path, *, min_ratio: float, min_bytes: int, dry_run: bool) -> t
         return f"{path}: would vacuum, {reclaim / 1e6:.0f} MB reclaimable ({ratio:.0%})", True
 
     before = total_bytes(path)
-    bak = clone(path) if avail >= 3 * size + (1 << 30) else None
+    try:
+        bak = clone(path) if avail >= 3 * size + (1 << 30) else None
+    except subprocess.TimeoutExpired as exc:
+        return f"{path}: clone timed out after {exc.timeout}s, skipped", False
     counts_before = row_counts(path)
     started = time.time()
     conn = sqlite3.connect(str(path), timeout=5, isolation_level=None)
@@ -180,8 +190,11 @@ def main(argv: list[str] | None = None) -> int:
 
     ok_all = True
     for path in expand(args.paths, Path.home()):
-        line, ok = process(path, min_ratio=args.min_free_ratio,
-                           min_bytes=args.min_bytes, dry_run=args.dry_run)
+        try:
+            line, ok = process(path, min_ratio=args.min_free_ratio,
+                               min_bytes=args.min_bytes, dry_run=args.dry_run)
+        except subprocess.TimeoutExpired as exc:
+            line, ok = f"{path}: timed out after {exc.timeout}s, skipped", False
         print(line, flush=True)
         ok_all &= ok
     return 0 if ok_all else 1

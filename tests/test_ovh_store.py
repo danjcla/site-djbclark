@@ -494,6 +494,67 @@ def test_validate_home_and_path_rules(tmp_path: Path) -> None:
     assert MOD._resolve_secretspec_binary({"PATH": str(link_dir)}) == str(link_bin)
 
 
+def test_build_clean_env_allows_empty_optional_vars(tmp_path: Path) -> None:
+    bin_dir = tmp_path / "bin"
+    base_env = _clean_base_env(tmp_path, bin_dir)
+    optional_str_keys = (
+        "USER",
+        "LOGNAME",
+        "TERM",
+        "NO_COLOR",
+        "LANG",
+        "LC_ALL",
+        "LC_CTYPE",
+        "TZ",
+    )
+    env_with_empty = dict(base_env)
+    for key in optional_str_keys:
+        env_with_empty[key] = ""
+    for key in MOD._PATH_ENV_KEYS:
+        env_with_empty[key] = ""
+
+    cleaned = MOD._build_clean_env(env_with_empty)
+    for key in optional_str_keys:
+        assert key in cleaned and cleaned[key] == ""
+    for key in MOD._PATH_ENV_KEYS:
+        assert key not in cleaned
+
+    # Required/strict guards still reject empty HOME/PATH, str subclasses, and bad paths.
+    with pytest.raises(ValueError, match="HOME"):
+        MOD._build_clean_env({**base_env, "HOME": ""})
+    with pytest.raises(ValueError, match="PATH"):
+        MOD._build_clean_env({**base_env, "PATH": ""})
+    with pytest.raises(ValueError, match="exact str"):
+        MOD._build_clean_env({**base_env, "LC_ALL": _StrSub("")})
+    with pytest.raises(ValueError, match="exact str"):
+        MOD._build_clean_env({**base_env, "XDG_CONFIG_HOME": _StrSub("")})
+    with pytest.raises(ValueError, match="absolute path"):
+        MOD._build_clean_env({**base_env, "XDG_CONFIG_HOME": "relative/dir"})
+
+    # End-to-end invocation succeeds with empty locale, TZ, and XDG/TMPDIR vars.
+    capture = tmp_path / "env_captured.txt"
+    _make_fake_secretspec(
+        bin_dir,
+        f"""
+        printf 'LC_ALL=[%s] LANG=[%s] TZ=[%s] XDG_SET=[%s]\\n' \\
+            "${{LC_ALL+set}}" "${{LANG+set}}" "${{TZ+set}}" "${{XDG_CONFIG_HOME+set}}" > "{capture}"
+        exit 0
+        """,
+    )
+    rc, out, err = _run_main(
+        ["ovh-store.py", "OVH_ENDPOINT"],
+        stdin=io.StringIO("ovh-us"),
+        env=env_with_empty,
+    )
+    assert rc == 0, err
+    assert err == ""
+    assert out.strip() == "OK OVH_ENDPOINT: stored, len=6, shape=ovh-us|ovh-eu|ovh-ca"
+    assert (
+        capture.read_text(encoding="utf-8")
+        == "LC_ALL=[set] LANG=[set] TZ=[set] XDG_SET=[]\n"
+    )
+
+
 # --- Safe subprocess execution, BrokenPipe, timeout, output cap, killpg guard ---
 
 

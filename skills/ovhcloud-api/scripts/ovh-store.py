@@ -556,6 +556,8 @@ def _build_clean_env(source_env: Mapping[str, str] | None = None) -> dict[str, s
         if key == "PATH":
             clean[key] = _validate_path_list(raw_val)
         elif key in _PATH_ENV_KEYS:
+            if type(raw_val) is str and not raw_val:
+                continue
             clean[key] = _validate_path_env(raw_val, key, require_abs=True)
         elif key == "NO_COLOR":
             clean[key] = _require_exact_str(
@@ -563,7 +565,7 @@ def _build_clean_env(source_env: Mapping[str, str] | None = None) -> dict[str, s
             )
         else:
             clean[key] = _require_exact_str(
-                raw_val, key, allow_empty=False, max_bytes=MAX_ENV_VAL_BYTES
+                raw_val, key, allow_empty=True, max_bytes=MAX_ENV_VAL_BYTES
             )
     return clean
 

@@ -45,9 +45,9 @@ def collect() -> dict:
     c = out["checks"]
 
     # 1. process + launchd
-    p = subprocess.run(["pgrep", "-f", "/openobserve"], capture_output=True, text=True)
+    p = subprocess.run(["pgrep", "-f", "/openobserve"], capture_output=True, text=True, check=False, timeout=15)
     c["process_running"] = bool(p.stdout.strip())
-    b = subprocess.run([str(Path.home() / ".local/bin/openobserve"), "--version"], capture_output=True, text=True)
+    b = subprocess.run([str(Path.home() / ".local/bin/openobserve"), "--version"], capture_output=True, text=True, check=False, timeout=15)
     c["binary_version"] = b.stdout.strip() or b.stderr.strip()
 
     # 2. health must be 200 at the base-URI-prefixed path
@@ -78,8 +78,8 @@ def collect() -> dict:
                     "type": s.get("stream_type"),
                     "docs": (s.get("stats") or {}).get("doc_num", 0),
                 }
-        except Exception:  # noqa: BLE001
-            pass
+        except (ValueError, AttributeError, TypeError) as exc:
+            print(f"openobserve_verify: failed to parse streams for {org}: {exc}", file=sys.stderr)
         c["streams"][org] = {"status": st, "rows": rows}
 
     # 6. search returns rows for each real stream
@@ -95,8 +95,8 @@ def collect() -> dict:
         n = None
         try:
             n = len(json.loads(body).get("hits", []))
-        except Exception:  # noqa: BLE001
-            pass
+        except (ValueError, AttributeError, TypeError) as exc:
+            print(f"openobserve_verify: failed to parse search hits for {org}/{stream}: {exc}", file=sys.stderr)
         c["search"][f"{org}/{stream}"] = {"status": st, "hits": n}
 
     # 7. the exact Prometheus path Grafana's datasource uses
@@ -130,7 +130,7 @@ def collect() -> dict:
     c["sqlite_wal_bytes"] = (DATA / "db/metadata.sqlite-wal").stat().st_size if (DATA / "db/metadata.sqlite-wal").exists() else 0
 
     # 10. vector is still delivering
-    v = subprocess.run(["pgrep", "-f", "vector"], capture_output=True, text=True)
+    v = subprocess.run(["pgrep", "-f", "vector"], capture_output=True, text=True, check=False, timeout=15)
     c["vector_running"] = bool(v.stdout.strip())
     return out
 
