@@ -23,6 +23,7 @@ jobs:
   sync:
     name: Discover and add new issues
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: write
       pull-requests: write
@@ -30,7 +31,9 @@ jobs:
       # (175 PRs and 0 issues in the 2026-11-25 dry runs).
       issues: read
     steps:
-      - uses: actions/checkout@v7
+      # Checkout credentials are needed to push the rolling auto/track-new-issues branch below.
+      - name: Check out repository # zizmor: ignore[artipacked]
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Find third-party issues opened by djbclark
         id: discover
@@ -52,16 +55,17 @@ jobs:
 
       - name: Update workflow matrix
         id: update
+        env:
+          DRY_RUN: ${{ github.event.inputs.dry_run }}
         run: |
-          new_count=$(python3 -c "import json; print(len(json.load(open('/tmp/new-issues.json'))))")
+          new_count=$(python3 -c "import json, os; print(len(json.load(open(os.path.join(os.environ['RUNNER_TEMP'], 'new-issues.json')))))")
           if [ "$new_count" -eq 0 ]; then
             echo "No new issues to add."
             echo "updated=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
-          dry_run="${{ github.event.inputs.dry_run }}"
-          if [ "$dry_run" = "true" ]; then
+          if [ "$DRY_RUN" = "true" ]; then
             echo "updated=false (dry run)" >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -74,7 +78,7 @@ jobs:
         if: steps.update.outputs.updated == 'true'
         run: |
           set -euo pipefail
-          new_count=$(python3 -c "import json; print(len(json.load(open('/tmp/new-issues.json'))))")
+          new_count=$(python3 -c "import json, os; print(len(json.load(open(os.path.join(os.environ['RUNNER_TEMP'], 'new-issues.json')))))")
           branch="auto/track-new-issues"
 
           git config user.name "djbclark[bot]"
@@ -83,26 +87,27 @@ jobs:
           git add .github/tracked-issues.json
 
           python3 << 'PYEOF'
-          import json
-          with open('/tmp/new-issues.json') as f:
+          import json, os
+          tmp = os.environ["RUNNER_TEMP"]
+          with open(os.path.join(tmp, "new-issues.json")) as f:
               items = json.load(f)
-          with open('/tmp/pr-body.txt', 'w') as f:
+          with open(os.path.join(tmp, "pr-body.txt"), "w") as f:
               f.write("## New third-party issues detected\n\nAuto-added tracking for:\n")
               for item in items:
                   f.write(f"- [{item['repo']}#{item['number']}]({item['url']}) - {item['title']}\n")
           PYEOF
 
           total=$(python3 -c "import json; print(f\"Total tracked: {len(json.load(open('.github/tracked-issues.json'))['issue'])} issues\")")
-          echo "" >> /tmp/pr-body.txt
-          echo "$total" >> /tmp/pr-body.txt
+          echo "" >> "$RUNNER_TEMP/pr-body.txt"
+          echo "$total" >> "$RUNNER_TEMP/pr-body.txt"
 
           # Git 2.55+ (GitHub-hosted runners) rejects combining -m and -F/--file.
           {
             echo "ci: auto-add $new_count new tracked issue(s)"
             echo
-            cat /tmp/pr-body.txt
-          } > /tmp/commit-msg.txt
-          git commit -F /tmp/commit-msg.txt
+            cat "$RUNNER_TEMP/pr-body.txt"
+          } > "$RUNNER_TEMP/commit-msg.txt"
+          git commit -F "$RUNNER_TEMP/commit-msg.txt"
           git fetch origin "$branch" 2>/dev/null || true
           git push --force-with-lease origin "$branch"
 
@@ -118,7 +123,7 @@ jobs:
             gh pr edit "$existing" \
               --repo "${GITHUB_REPOSITORY}" \
               --title "$title" \
-              --body-file /tmp/pr-body.txt
+              --body-file "$RUNNER_TEMP/pr-body.txt"
             echo "Updated rolling PR #${existing} on branch $branch"
           else
             label_args=()
@@ -130,7 +135,7 @@ jobs:
               --base master \
               --head "$branch" \
               --title "$title" \
-              --body-file /tmp/pr-body.txt \
+              --body-file "$RUNNER_TEMP/pr-body.txt" \
               "${label_args[@]}"
             echo "Created rolling PR on branch $branch"
           fi

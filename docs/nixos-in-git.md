@@ -20,12 +20,12 @@ Hetzner host, vps-primary, is retired from active service.
    ```
 
    It is a fast-forward as long as nobody commits to the branch directly; do not.
-   During the Hermes migration, check for `/var/lib/hermes-migration/upgrade.hold`
-   before promoting. While it exists, the nightly timer and manual upgrade are
-   skipped. A manual start can return success when nothing was applied. If the
-   revision does not match the promoted commit, check
-   `systemctl show -p ConditionResult nixos-upgrade.service`. The migration owner
-   releases the hold and restarts the timer after reconciling the deployment branch.
+   `/var/lib/hermes-migration/upgrade.hold` exists only during a live Hermes rollback
+   (operator ruling 2026-12-25: never block a host's unrelated updates to protect one
+   project). Do not create it, or stop `nixos-upgrade.timer`, for anything else. While it
+   exists, the nightly timer and manual upgrade are skipped, and a manual start can return
+   success with nothing applied (`systemctl show -p ConditionResult nixos-upgrade.service`).
+   The rollback owner removes it and restarts the timer after reconciling the deployment branch.
 4. `nixos-version --configuration-revision` on the host prints the deployed git commit.
 5. nixpkgs is **exactly `flake.lock`** (textbook: the lock names what is deployed). A weekly
    workflow, `.github/workflows/nixos-lock-update.yml` (Mondays 02:23 UTC, also runnable with

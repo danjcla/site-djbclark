@@ -5,8 +5,8 @@
 # roles/basic_memory_mcp.
 #
 # Why (measured 2026-10-12, load average 230 on the 8-core / 16 GB Mac, swap
-# 10.5 of 11.3 GB used): 15 concurrent agent sessions (claude, cursor-agent,
-# codex, agy, opencode, hermes) each ran their own crawl4ai (Python + Playwright
+# 10.5 of 11.3 GB used): 15 concurrent agent sessions each ran their own
+# crawl4ai (Python + Playwright
 # driver + 3 headless Chromium processes), arxiv and paper-search: ~3.4 GB,
 # ~0.8 GB and ~0.4 GB phys footprint (top MEM; ps RSS hides the compressed and
 # swapped pages). Every bigteam / acp-dispatch slice added another set.
