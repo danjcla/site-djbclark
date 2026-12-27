@@ -278,7 +278,10 @@ def lint_telegram_inbox_literals(findings: list[str], strict: bool = False) -> N
     try:
         result = subprocess.run(cmd, cwd=REPO, capture_output=True, text=True, check=False, timeout=30)
     except (OSError, subprocess.TimeoutExpired) as exc:
-        print(f"registry-lint: inbox literal-ID guard skipped (rg failed to run: {exc})")
+        if strict or TELEGRAM_INBOX_LITERAL_GUARD_HARD_FAIL:
+            findings.append(f"inbox literal-ID guard failed (rg failed to run: {exc})")
+        else:
+            print(f"registry-lint: inbox literal-ID guard skipped (rg failed to run: {exc})")
         return
     hits = [line for line in result.stdout.splitlines() if line]
     for line in hits:

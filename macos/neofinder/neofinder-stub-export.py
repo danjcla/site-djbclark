@@ -3153,7 +3153,13 @@ end run
 
 
 def neofinder_running():
-    return subprocess.run(["pgrep", "-xq", "NeoFinder"], check=False, timeout=10).returncode == 0
+    try:
+        return (
+            subprocess.run(["pgrep", "-xq", "NeoFinder"], check=False, timeout=10).returncode == 0
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        eprint(f"neofinder_running: pgrep failed ({exc}); treating NeoFinder as not running")
+        return False
 
 
 def cmd_stub_dates(args):

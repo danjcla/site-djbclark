@@ -74,6 +74,43 @@ class PlocateWatchTest(unittest.TestCase):
         for part in ("50h old", "timer is inactive", "result was exit-code"):
             self.assertIn(part, out)
 
+    def test_darwin_launchctl_timeout_reports_problem_instead_of_crashing(self):
+        d = Path(tempfile.mkdtemp())
+        db = d / "plocate.db"
+        db.write_text("x")
+        log_path = d / "updatedb.log"
+        log_path.write_text("")
+        with (
+            mock.patch.object(pw, "DB", str(db)),
+            mock.patch.object(pw, "LOG", log_path),
+            mock.patch.object(
+                pw.subprocess,
+                "run",
+                side_effect=pw.subprocess.TimeoutExpired(["launchctl"], 15),
+            ),
+            mock.patch.object(pw, "fda_problem", return_value=None),
+        ):
+            problems = pw.check(36, platform="darwin")
+
+        self.assertEqual(len(problems), 1)
+        self.assertIn("timed out", problems[0])
+
+    def test_linux_systemctl_timeout_reports_problem_instead_of_crashing(self):
+        db = Path(tempfile.mkdtemp()) / "locatedb"
+        db.write_text("x")
+        with (
+            mock.patch.object(pw, "LINUX_DB", str(db)),
+            mock.patch.object(
+                pw.subprocess,
+                "run",
+                side_effect=pw.subprocess.TimeoutExpired(["systemctl"], 15),
+            ),
+        ):
+            problems = pw.check(36, platform="linux")
+
+        self.assertEqual(len(problems), 2)
+        self.assertTrue(all("timed out" in p for p in problems))
+
 
 if __name__ == "__main__":
     unittest.main()

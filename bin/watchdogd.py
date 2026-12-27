@@ -311,7 +311,7 @@ class System:
     def stress(self, g: GlobalCfg) -> dict[str, Any]:
         load = os.getloadavg()[{1: 0, 5: 1, 15: 2}.get(g.load_window_min, 0)]
         ncpu = os.cpu_count() or 1
-        swap_pct = 0.0
+        swap_pct: float | None = 0.0
         try:
             out = subprocess.run(
                 ["sysctl", "-n", "vm.swapusage"],
@@ -323,9 +323,12 @@ class System:
             total = float(re.search(r"total = ([\d.]+)M", out).group(1))
             used = float(re.search(r"used = ([\d.]+)M", out).group(1))
             swap_pct = 100.0 * used / total if total else 0.0
-        except (AttributeError, ValueError, OSError, subprocess.TimeoutExpired):
+        except subprocess.TimeoutExpired:
+            log.warning("sysctl vm.swapusage timed out; treating stress as degraded")
+            swap_pct = None
+        except (AttributeError, ValueError, OSError):
             pass
-        pressure = 0
+        pressure: int | None = 0
         try:
             pressure = int(
                 subprocess.run(
@@ -337,7 +340,12 @@ class System:
                 ).stdout.strip()
                 or 0
             )
-        except (ValueError, OSError, subprocess.TimeoutExpired):
+        except subprocess.TimeoutExpired:
+            log.warning(
+                "sysctl kern.memorystatus_vm_pressure_level timed out; treating stress as degraded"
+            )
+            pressure = None
+        except (ValueError, OSError):
             pass
         return assess_stress(g, load / ncpu, swap_pct, pressure)
 
@@ -447,19 +455,28 @@ class System:
             return None
 
 
-def assess_stress(g: GlobalCfg, load_per_cpu: float, swap_pct: float, pressure: int):
+def assess_stress(
+    g: GlobalCfg,
+    load_per_cpu: float,
+    swap_pct: float | None,
+    pressure: int | None,
+):
     reasons = []
     if g.load_per_cpu and load_per_cpu > g.load_per_cpu:
         reasons.append(f"load/cpu {load_per_cpu:.1f} > {g.load_per_cpu:g}")
-    if g.swap_percent and swap_pct > g.swap_percent:
+    if swap_pct is None:
+        reasons.append("swap usage unknown (timed out)")
+    elif g.swap_percent and swap_pct > g.swap_percent:
         reasons.append(f"swap {swap_pct:.0f}% > {g.swap_percent:g}%")
-    if g.memory_pressure_level and pressure >= g.memory_pressure_level:
+    if pressure is None:
+        reasons.append("memory pressure unknown (timed out)")
+    elif g.memory_pressure_level and pressure >= g.memory_pressure_level:
         reasons.append(f"memory pressure level {pressure} >= {g.memory_pressure_level}")
     return {
         "stressed": bool(reasons),
         "why": "; ".join(reasons),
         "load_per_cpu": round(load_per_cpu, 2),
-        "swap_percent": round(swap_pct, 1),
+        "swap_percent": round(swap_pct, 1) if swap_pct is not None else None,
         "memory_pressure_level": pressure,
     }
 
@@ -1372,12 +1389,22 @@ def main(argv: list[str] | None = None) -> int:
     jobs = system.launchd_jobs()
     stress = system.stress(gcfg)
     if a.dry_run:
+        swap_disp = (
+            "unknown"
+            if stress["swap_percent"] is None
+            else f"{stress['swap_percent']}%"
+        )
+        press_disp = (
+            "unknown"
+            if stress["memory_pressure_level"] is None
+            else str(stress["memory_pressure_level"])
+        )
         print(
             f"watchdogd dry run {time.strftime('%Y-%m-%d %H:%M:%S %z')}: "
             f"{len(services)} service(s); stress: "
             f"{'STRESSED (' + stress['why'] + ')' if stress['stressed'] else 'normal'} "
-            f"[load/cpu {stress['load_per_cpu']}, swap {stress['swap_percent']}%, "
-            f"memory pressure {stress['memory_pressure_level']}]"
+            f"[load/cpu {stress['load_per_cpu']}, swap {swap_disp}, "
+            f"memory pressure {press_disp}]"
         )
     # One thread per service: a slow probe (up to its timeout) never delays the others.
     with ThreadPoolExecutor(max_workers=max(1, len(services))) as pool:

@@ -53,10 +53,13 @@ def abbreviation(query, names):
     """fzf's own matcher in filter mode: query letters in order, ranked."""
     if not shutil.which("fzf"):
         return []
-    r = subprocess.run(
-        ["fzf", "--ignore-case", "--filter", query],
-        input="\n".join(names), capture_output=True, text=True, check=False, timeout=15,
-    )
+    try:
+        r = subprocess.run(
+            ["fzf", "--ignore-case", "--filter", query],
+            input="\n".join(names), capture_output=True, text=True, check=False, timeout=15,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return []
     return r.stdout.split("\n")[:-1] if r.returncode == 0 else []
 
 
