@@ -84,10 +84,11 @@ class Handler(BaseHTTPRequestHandler):
                 self.wfile.flush()
             self.wfile.write(b"0\r\n\r\n")
         except Exception as exc:
+            self.log_message("xai upstream error: %s: %s", type(exc).__name__, exc)
             try:
                 self._plain(502, f"xai upstream error: {type(exc).__name__}: {exc}")
-            except Exception:
-                pass
+            except OSError as write_exc:
+                self.log_message("failed to send 502 response: %s", write_exc)
         finally:
             conn.close()
             self.close_connection = True

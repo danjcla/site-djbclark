@@ -1,52 +1,38 @@
-# Hermes web dashboard (bigmac)
+# Hermes web dashboard (`vps-hub`)
 
-> **Hermes runs only on `bigmac` (djbclark, 2026-12-04; expanded 2026-12-13: "We should
-> no longer have hermes on mac, only on bigmac").** `mac` retired all Hermes services,
-> binaries (`~/.local/bin/hermes*`), LaunchAgents (including unmanaged
-> `com.nousresearch.hermes.runtime.*` jobs), Paseo's `hermes/*` provider
-> (`agents.providers.hermes.enabled: false` in `~/.paseo/config.json`), `~/.hermes`
-> runtime state, and its `/hermes-mcp` Funnel route. The switch is `site_hermes_host`
-> in `inventory/group_vars/all.yml`; `roles/site_agents` keeps the dashboard on that host
-> and parks the plists as `*.plist.disabled` elsewhere. `mac` clients reach the MCP at
-> `https://bigmac.greyhound-sidemirror.ts.net:8443/hermes-mcp/mcp` with the bearer
-> `HERMES_MCP_TOKEN` (sudo-secretspec). `hermes-ping` (plus `hibernate-disk-check` and
+> **Hermes runs on `vps-hub` (`100.82.208.87`, moved from `bigmac` on 2026-12-24).**
+> `mac` retired all Hermes services on 2026-12-04; `bigmac` stopped and disabled its
+> Hermes LaunchAgents on 2026-12-24 (kept parked on disk as the rollback copy until Phase 6
+> post-soak retirement). The switch is `site_hermes_host: vps-hub` in
+> `inventory/group_vars/all.yml`. Clients reach the MCP at
+> `https://vps-hub.greyhound-sidemirror.ts.net:8443/hermes-mcp/mcp` with bearer
+> `HERMES_MCP_TOKEN` (`sudo-secretspec`). `hermes-ping` (plus `hibernate-disk-check` and
 > `jobber-notify`) falls back to outbound-only Telegram Bot API `sendMessage` via
-> `sudo-secretspec` when no local `hermes` binary is installed — no local Hermes runtime
-> or `~/.hermes` state is needed on `mac`.
+> `sudo-secretspec` when no local `hermes` binary is installed.
 
-KeepAlive LaunchAgent so the Android Hermes app can reach bigmac over
-Tailscale after a reboot or a closed Terminal. Not the stayturgid fleet
-dashboard (`com.stayturgid.dashboard` on loopback :4097).
+NixOS system service so the Android Hermes app and browsers can reach `vps-hub` over
+Tailscale. Not the stayturgid fleet dashboard (`com.stayturgid.dashboard` on loopback :4097).
 
 ## Live process
 
 | Item | Value |
 | ---- | ----- |
-| LaunchAgent | `com.djbclark.hermes-dashboard` |
-| Program | `~/.local/bin/hermes dashboard --host 100.97.8.124 --port 9119 --no-open --skip-build` |
-| KeepAlive / RunAtLoad | true |
-| Bind | Tailscale `100.97.8.124:9119` (not LAN, not loopback) |
-| URL | `http://100.97.8.124:9119` |
-| Auth | Nous OAuth and/or `dashboard.basic_auth` in `~/.hermes` (never git) |
-| Logs | `~/.hermes/logs/dashboard.log`, `dashboard.error.log` |
-| Role | `roles/site_agents` |
+| Systemd unit | `hermes-dashboard.service` (NixOS, `User=djbclark`, `TZ=America/New_York`) |
+| Bind | Tailscale `100.82.208.87:9119` (not LAN, not loopback) |
+| URL | `http://100.82.208.87:9119` |
+| Auth | Nous OAuth and/or `dashboard.basic_auth` in `~/.hermes/config.yaml` (never git) |
+| Funnel MCP | `https://vps-hub.greyhound-sidemirror.ts.net:8443/hermes-mcp/mcp` |
+| Rollback copy | `bigmac` `com.djbclark.hermes-dashboard` LaunchAgent (disabled, kept until Phase 6) |
 
 ### Operator commands
 
 ```bash
-cd ${OPS_ROOT:-~/ops}/site-public-djbclark   # run on bigmac
-just site-agents-apply --tags hermes-dashboard
-just site-agents-status
-launchctl print "gui/$(id -u)/com.djbclark.hermes-dashboard"
-curl -sS http://100.97.8.124:9119/api/status
+ssh vps-hub 'systemctl status hermes-dashboard.service'
+ssh vps-hub 'curl -sS http://100.82.208.87:9119/api/status'
 ```
 
-Do not run `hermes dashboard --stop` from a live gateway session if this job
-is loaded — launchd will restart it. Boot it out instead:
-
-```bash
-launchctl bootout "gui/$(id -u)/com.djbclark.hermes-dashboard"
-```
+Restart only via `ssh vps-hub-root 'systemctl restart hermes-dashboard.service'` (never
+`hermes dashboard --stop` while systemd manages it).
 
 ## Do not start a second gateway (or Paseo `hermes/*` provider) on `mac`
 
