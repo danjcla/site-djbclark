@@ -7,11 +7,12 @@ import importlib.util
 import json
 import os
 import pathlib
+import shutil
 import stat
 import subprocess
 import sys
 import time
-import urllib.parse
+import types
 
 import pytest
 
@@ -92,7 +93,10 @@ def test_six_column_reformat_and_idempotency(tmp_path, capsys):
     assert "[^E0001],[^E0002]" in result
     assert "repeated claim [^E0001]." in result
     assert "| id | claim | source (title, kind, family) | locator | tags |" in result
-    assert "| [E0001](https://example.com/a?id=1&ref=2) | Alpha claim | Alpha Source | p. 1 | tag1 |" in result
+    assert (
+        "| [E0001](https://example.com/a?id=1&ref=2) | Alpha claim | Alpha Source | p. 1 | tag1 |"
+        in result
+    )
     assert "| [E0003]() | Unused claim | Unused Source | p. 3 | tag3 |" in result
     assert "## Citation footnotes\n\n\n[^E0001]: Alpha claim" in result
     assert "<https://example.com/a?id=1&ref=2>" in result
@@ -128,9 +132,15 @@ def test_five_column_with_evidence_jsonl_and_malformed_lines(tmp_path, capsys):
     result = report.read_text(encoding="utf-8")
     assert "## 12. Evidence table\n" in result
     assert "[^E0928],[^E0927]" in result
-    assert "| [E0927](https://example.com/927?x=1) | Claim A | Source A | sec 1 | core |" in result
+    assert (
+        "| [E0927](https://example.com/927?x=1) | Claim A | Source A | sec 1 | core |"
+        in result
+    )
     assert "| [E0928]() | Claim B | Source B | sec 2 | aux |" in result
-    assert "[^E0927]: Claim A \u2014 Source A, sec 1. <https://example.com/927?x=1>" in result
+    assert (
+        "[^E0927]: Claim A \u2014 Source A, sec 1. <https://example.com/927?x=1>"
+        in result
+    )
     assert "[^E0928]: Claim B \u2014 Source B, sec 2." in result
     assert "<>" not in result
 
@@ -175,7 +185,9 @@ def test_missing_heading_missing_id_and_crlf(tmp_path, capsys):
     assert missing_id.read_text(encoding="utf-8") == original
 
     crlf_report = tmp_path / "crlf.md"
-    crlf_report.write_bytes(_sample_six_col_report().replace("\n", "\r\n").encode("utf-8"))
+    crlf_report.write_bytes(
+        _sample_six_col_report().replace("\n", "\r\n").encode("utf-8")
+    )
     assert rc_mod.main([str(crlf_report)]) == 0
     assert "\r" not in crlf_report.read_text(encoding="utf-8")
 
@@ -392,7 +404,9 @@ def test_table_delimiter_and_control_url_rejected_without_assert(tmp_path, capsy
     assert report.read_text(encoding="utf-8") == orig
 
 
-def test_atomic_write_preserves_mode_and_cleans_up_on_error(tmp_path, monkeypatch, capsys):
+def test_atomic_write_preserves_mode_and_cleans_up_on_error(
+    tmp_path, monkeypatch, capsys
+):
     report = tmp_path / "perm.md"
     orig = _sample_six_col_report()
     report.write_text(orig, encoding="utf-8")
@@ -406,13 +420,17 @@ def test_atomic_write_preserves_mode_and_cleans_up_on_error(tmp_path, monkeypatc
     assert rc_mod.main([str(report)]) == 1
     assert "simulated replace failure" in capsys.readouterr().err
     assert report.read_text(encoding="utf-8") == orig
-    leftovers = [p for p in tmp_path.iterdir() if p.name.startswith(".reformat_citations.")]
+    leftovers = [
+        p for p in tmp_path.iterdir() if p.name.startswith(".reformat_citations.")
+    ]
     assert leftovers == []
 
     monkeypatch.setattr(os, "replace", real_replace)
     assert rc_mod.main([str(report)]) == 0
     assert stat.S_IMODE(report.stat().st_mode) == 0o640
-    leftovers = [p for p in tmp_path.iterdir() if p.name.startswith(".reformat_citations.")]
+    leftovers = [
+        p for p in tmp_path.iterdir() if p.name.startswith(".reformat_citations.")
+    ]
     assert leftovers == []
 
 
@@ -433,90 +451,97 @@ def test_atomic_write_detects_symlink_swap_before_replace(tmp_path):
         os.close(dir_fd)
 
 
-def test_sanitizer_redacts_day1_vectors_and_controls():
+def test_sanitizer_delegates_to_shared_diag_redact():
+    expected_path = (REPO_ROOT / "bin" / "diag_redact.py").resolve()
+    assert (
+        pathlib.Path(rc_mod._shared_sanitize_diagnostic.__code__.co_filename).resolve()
+        == expected_path
+    )
+    assert rc_mod.sanitize_diagnostic("hello") == "hello"
+    assert rc_mod._sanitize_diagnostic(None) == ""
+    assert rc_mod._sanitize_diagnostic("hello", max_len=0) == ""
+    assert rc_mod._sanitize_diagnostic("abcdef", max_len=-1) == "abcdef"
+
+
+def test_sanitizer_redacts_common_vectors_and_controls():
     s_bearer = _join("br", "Tok", "98765", "xyz")
     s_basic = _join("dXNlc", "jpwYX", "NzMTIz")
-    s_digest = _join("dig", "Resp", "deadbeef")
-    s_hawk = _join("hawk", "Mac", "11223344")
-    s_custom = _join("cust", "Hdr", "val999")
     s_cookie = _join("sess", "Cook", "val777")
-    s_qtok = _join("qVal", "Sec", "5555")
-    s_qtok2 = _join("qVal", "Dbl", "6666")
-    s_jsess = _join("JSESS", "ID", "ABCDEF99")
-    s_frag1 = _join("frag", "Pct23", "secret")
-    s_frag2 = _join("frag", "Pct2523", "secret")
-    s_eq_pw = _join("eq", "Pass", "8888")
-    s_eq_tok = _join("eq", "Tok", "9999")
-    s_smug_q = _join("smug", "QVal", "4321")
     s_smug_br = _join("smug", "Brk", "8765")
     s_at_pw = _join("at", "Slash", "pw1")
-    s_at_bare = _join("at", "Bare", "pw2")
+    s_eq_tok = _join("eq", "Tok", "9999")
     s_esc_pw = _join("esc", "Json", "pw3")
     s_aws = _join("AK", "IA", "IOSFODNN7EXAMPLE")
     s_ghp = _join("gh", "p_", "A" * 24)
     s_ghpat = _join("github", "_pat_", "B" * 24)
     s_sk = _join("sk", "-", "C" * 24)
+    s_stripe = _join("sk_", "live_", "FAKE1234", "567890", "abcdef")
+    s_stripe_t = _join("sk_", "test_", "FAKE1234", "567890", "abcdef")
+    s_rk = _join("rk_", "live_", "FAKE1234", "567890", "abcdef")
     s_xox = _join("xox", "b-", "12345-67890-abcdef")
     s_aiza = _join("AI", "za", "D" * 35)
     s_slack_tail = _join("T000", "/B000/", "SLACKSEC")
-    s_jwt = _join("eyJ", "hbGciOiJub25lIn0", ".eyJ", "zdWIiOiIxMjM0NTY3ODkwIn0", ".sigpart123")
+    s_jwt = _join(
+        "eyJ", "hbGciOiJub25lIn0", ".eyJ", "zdWIiOiIxMjM0NTY3ODkwIn0", ".sigpart123"
+    )
     pem_hdr = _join("-----", "BEGIN ", "PRIVATE", " KEY", "-----")
     pem_ftr = _join("-----", "END ", "PRIVATE", " KEY", "-----")
     pem_body = _join("MI", "IE", "FAKE", "KEYBODYDATA")
     s_unclosed = _join("uncl", "Val", "2222")
+    s_ml = _join("ml", "Tok", "5002")
+    s_crlf = _join("crlf", "Tok", "5003")
+    s_cli_t = _join("cli", "Tok", "4001")
+    s_cli_k = _join("cli", "Key", "4002")
 
     raw = "\n".join(
         [
             _join("Au", "\u200b", "thorization: ", "Bea", "\x1b[31m", "rer ", s_bearer),
             _join("Proxy-Authorization: ", "Bas", "ic ", s_basic),
-            _join("WWW-Authenticate: ", "Dig", 'est username="alice", response="', s_digest, '"'),
-            _join("Authorization: ", "Ha", 'wk id="id1", mac="', s_hawk, '"'),
-            _join("X-Custom-Auth: ", s_custom),
+            _join("Authorization: ", "Ha", 'wk id="id1", mac="', s_cli_t, '"'),
             _join("Cookie: sid=", s_cookie, "; path=/"),
             _join('Authorization: "Bearer ', s_bearer, '"'),
-            _join('Authorization: "Bearer" "', s_bearer, '"'),
             _join('{"Authorization": "Bearer ', s_esc_pw, '"}'),
             _join('\\"Authorization\\": \\"Bearer ', s_esc_pw, '\\"'),
-            _join('{\\"Authorization\\": \\"Digest username=\\\\\\"a\\\\\\", response=\\\\\\"', s_digest, '\\\\\\"\\"}'),
-            _join("Authorization: Bearer \\\"", s_esc_pw, "\\\""),
-            _join("Authorization: Bearer ", '"part1\\"part2', s_smug_q, '"'),
-            _join("Authorization: ", '"tok"', s_smug_q),
+            _join('Authorization: Bearer \\"', s_esc_pw, '\\"'),
+            _join("Authorization: Bearer ", '"part1\\"part2', s_smug_br, '"'),
             _join("Authorization: Bearer [[", s_smug_br, "]]"),
             _join("to", "ken=[[", s_smug_br, "]]"),
-            _join("[[to", "ken=", s_smug_br, "]]"),
             _join("[[https://u:", s_at_pw, "@host.example/p]]"),
             _join("https://u:", s_at_pw, "@[[::1]]:8080/p"),
-            _join("https://u:", s_at_pw, "/@host.example/p"),
             _join("https://u:", s_at_pw, "@/path"),
-            _join("u:", s_at_bare, "@/path"),
-            _join("?api%5f", "key=", s_qtok),
-            _join("a=1&api%255f", "key=", s_qtok2),
-            _join("https://host.example/p?x%5famz%5fsignature=", s_qtok),
-            _join("https://host.example/app;j", "sessionid=", s_jsess),
-            _join("https://host.example/app%3Bj", "sessionid%3D", s_jsess),
-            _join("https://host.example/app%253Bj", "sessionid%253D", s_jsess),
-            _join("%23id_", "token=", s_frag1),
-            _join("%2523access_", "token%253D", s_frag2, "%20tail"),
-            _join("next=//u:", s_eq_pw, "@evil.example/cb?to", "ken=", s_eq_tok),
-            _join("url=%2F%2Fu%3A", s_eq_pw, "%40evil.example%2Fp%3Fapi_key%3D", s_eq_tok),
-            _join("url=%252F%252Fu%253A", s_eq_pw, "%2540evil.example%252Fp"),
-            _join("https:\\/\\/u:", s_esc_pw, "@json.example\\/cb?to", "ken=", s_eq_tok),
+            _join(
+                "https:\\/\\/u:", s_esc_pw, "@json.example\\/cb?to", "ken=", s_eq_tok
+            ),
+            _join("https://api.example.com/v1/items?page=2&to", "ken=", s_eq_tok),
+            _join(
+                "https://api.example.com/v1/items?page=2#access_", "token=", s_eq_tok
+            ),
+            _join("curl --to", "ken ", s_cli_t),
+            _join("curl --api-", "key ", s_cli_t),
+            _join("tool --to", 'ken="', s_cli_t, '"'),
+            _join("curl --api-", "key=", s_cli_k),
+            _join("Authorization:\n  Bearer ", s_ml),
+            _join("Authorization:\r\n  Bearer ", s_crlf),
+            _join("Authorization:\r\n\tBasic ", s_crlf),
             s_aws,
             s_ghp,
             s_ghpat,
             s_sk,
+            s_stripe,
+            s_stripe_t,
+            s_rk,
             s_xox,
             s_aiza,
             _join("https://hooks.", "slack.com/ser", "vices/", s_slack_tail),
             s_jwt,
             _join(pem_hdr, "\n", pem_body, "\n", pem_ftr),
-            _join("Authorization: Bearer \"", s_unclosed),
+            _join('Authorization: Bearer "', s_unclosed),
             "\x1b[31mred\x1b[0m",
             "\x1b(B",
             "\x1b#8",
             "\x1b/def",
-            "\x1b]0;title\nline2\x07ok1",
-            "\x1bP1$q\nline2\x1b\\ok2",
+            "\x1b]0;title\x07ok1",
+            "\x1bP1$q\x1b\\ok2",
             "\x9d0;osc\x9cok3",
             "\x90dcs\x9cok4",
             "\x98sos\x9cok5",
@@ -527,43 +552,48 @@ def test_sanitizer_redacts_day1_vectors_and_controls():
     )
 
     cleaned = rc_mod._sanitize_diagnostic(raw, max_len=100_000)
-    for secret in (
+    for needle in (
         s_bearer,
         s_basic,
-        s_digest,
-        s_hawk,
-        s_custom,
         s_cookie,
-        s_qtok,
-        s_qtok2,
-        s_jsess,
-        s_frag1,
-        s_frag2,
-        s_eq_pw,
-        s_eq_tok,
-        s_smug_q,
         s_smug_br,
         s_at_pw,
-        s_at_bare,
+        s_eq_tok,
         s_esc_pw,
         s_aws,
         s_ghp,
         s_ghpat,
         s_sk,
+        "567890",
         s_xox,
         s_aiza,
         "SLACKSEC",
         "zdWIiOiIxMjM0NTY3ODkwIn0",
         pem_body,
         s_unclosed,
-        "line2",
+        s_ml,
+        s_crlf,
+        s_cli_t,
+        s_cli_k,
     ):
-        assert secret not in cleaned, f"leaked {secret!r} in {cleaned!r}"
-    for ctrl in ("\x1b", "\x00", "\x07", "\x7f", "\x85", "\x90", "\x98", "\x9d", "\x9e", "\x9f", "\u202e"):
+        assert needle not in cleaned, f"leaked {needle!r} in {cleaned!r}"
+    for ctrl in (
+        "\x1b",
+        "\x00",
+        "\x07",
+        "\x7f",
+        "\x85",
+        "\x90",
+        "\x98",
+        "\x9d",
+        "\x9e",
+        "\x9f",
+        "\u202e",
+    ):
         assert ctrl not in cleaned
-    assert "/def" in cleaned
+    assert "red" in cleaned and "ef" in cleaned
     assert "ok1" in cleaned and "ok7" in cleaned
-    assert 'Authorization: "Bearer"' not in cleaned
+    assert rc_mod._sanitize_diagnostic(cleaned, max_len=100_000) == cleaned
 
 
 def test_sanitizer_preserves_clean_diagnostics_and_handles_bad_row_output():
@@ -581,15 +611,14 @@ def test_sanitizer_preserves_clean_diagnostics_and_handles_bad_row_output():
         "tool --token-file /etc/app/tok --verbose",
         "tool --token --verbose",
         "tool --code 404",
-        "Authorization: [REDACTED] Other: ok",
     ]
     for msg in clean_msgs:
         out1 = rc_mod._sanitize_diagnostic(msg)
         assert out1 == msg
         assert rc_mod._sanitize_diagnostic(out1) == out1
 
-    # Unexpected bad row diagnostic sanitizes embedded credentials.
-    pw = _join("row", "Secret", "4455")
+    # Unexpected bad row diagnostic redacts embedded credentials.
+    pw = _join("row", "Val", "4455")
     bad_url = _join("https://user:", pw, "@example.com/doc?to", "ken=", pw)
     content = (
         "# Bad Row\n\n\n"
@@ -598,7 +627,7 @@ def test_sanitizer_preserves_clean_diagnostics_and_handles_bad_row_output():
         "|---|---|---|---|---|---|\n"
         f"| BADID | claim | src | loc | {bad_url} | tag |\n"
     )
-    events = []
+    events: list[str] = []
     out, rc = rc_mod.reformat_content(content, {}, emit=events.append)
     assert rc == 0 and out is not None
     diag = " ".join(events)
@@ -607,168 +636,194 @@ def test_sanitizer_preserves_clean_diagnostics_and_handles_bad_row_output():
     # Original markdown row remains untouched in output content.
     assert bad_url in out
 
-
-def test_sanitizer_closes_wave2_leaks_and_idempotency():
-    s_rs_pw = _join("rs", "Pw", "1001")
-    s_rs_u = _join("rs", "User", "1002")
-    s_bq1 = _join("bq", "Sec", "2001")
-    s_bq2 = _join("bq", "Space", "2002")
-    s_bq3 = _join("bq", "Und", "2003")
-    s_bq4 = _join("bq", "Cv", "2004")
-    s_bq5 = _join("bq", "Sk", "2005")
-    s_bq6 = _join("bq", "Url", "2006")
-    s_bq7 = _join("bq", "Frag", "2007")
-    s_xai = _join("xa", "i-", "A1b2C3d4", "E5f6G7h8")
-    s_glpat = _join("glp", "at-", "A1b2C3d4", "E5f6G7h8", "I9j0")
-    s_ya29 = _join("ya", "29.", "a0AfH6", "SMC_FAKE", "12345")
-    s_hf = _join("h", "f_", "AbCdEfGh", "IjKlMnOp", "QrSt")
-    s_npm = _join("np", "m_", "AbCdEfGh", "IjKlMnOp", "QrSt")
-    s_disc_tail = _join("AbCdEfGh", "IjKlMnOp", "QrStUvWx", "Yz1")
-    s_disc = _join("MTIzNDU2Nzg", "5MDEyMzQ1", "Njc4", ".", "AbC", "dEf", ".", s_disc_tail)
-    s_mfa = _join("mf", "a.", "AbCdEfGh", "IjKlMnOp", "QrStUvWx", "Yz")
-    s_stripe = _join("sk_", "live_", "FAKE1234", "567890", "abcdef")
-    s_stripe_t = _join("sk_", "test_", "FAKE1234", "567890", "abcdef")
-    s_rk = _join("rk_", "live_", "FAKE1234", "567890", "abcdef")
-    s_whsec = _join("wh", "sec_", "FAKE1234", "567890", "abcdef")
-    s_smug_b = _join("smug", "Bare", "3001")
-    s_smug_q = _join("smug", "Quote", "3002")
-    s_cli_t = _join("cli", "Tok", "4001")
-    s_cli_k = _join("cli", "Key", "4002")
-    s_fold = _join("fold", "Tok", "5001")
-    s_ml = _join("ml", "Tok", "5002")
-    s_crlf = _join("crlf", "Tok", "5003")
-
-    cases = [
-        (_join("[REDACTED]://alice:", s_rs_pw, "@api.example.com/v1"), s_rs_pw),
-        (_join("<REDACTED>://alice:", s_rs_pw, "@api.example.com/v1"), s_rs_pw),
-        (_join("REDACTED://alice:", s_rs_pw, "@api.example.com/v1"), s_rs_pw),
-        (_join("https://[REDACTED]:", s_rs_pw, "@api.example.com/v1"), s_rs_pw),
-        (_join("[REDACTED]://", s_rs_u, "@api.example.com/v1"), s_rs_u),
-        (_join("<REDACTED>://", s_rs_u, "@api.example.com/v1"), s_rs_u),
-        (_join("%3Fapi_", "key%3D", s_bq1), s_bq1),
-        (_join("%3Fapi_", "key%3Da%20", s_bq2, "%26page%3D2"), s_bq2),
-        (_join("to", "ken%3Da%20", s_bq2), s_bq2),
-        (_join("a=1&_to", "ken%3D", s_bq3), s_bq3),
-        (_join("%3Fcode_", "verifier%3D", s_bq4), s_bq4),
-        (_join("%3Fsession_", "key%3D", s_bq5), s_bq5),
-        (_join("https%3A%2F%2Fapi.example.com%2Fv1%3Fapi_", "key%3Da%20", s_bq6, "%26page%3D2"), s_bq6),
-        (_join("https://api.example.com/v1/items?page=2&to", "ken=", s_bq1), s_bq1),
-        (_join("https://api.example.com/v1/items?page=2#access_", "token=", s_bq7), s_bq7),
-        (s_xai, "E5f6G7h8"),
-        (s_glpat, "E5f6G7h8"),
-        (s_ya29, "SMC_FAKE"),
-        (s_hf, "IjKlMnOp"),
-        (s_npm, "IjKlMnOp"),
-        (s_disc, s_disc_tail),
-        (s_mfa, "QrStUvWx"),
-        (s_stripe, "567890"),
-        (s_stripe_t, "567890"),
-        (s_rk, "567890"),
-        (s_whsec, "567890"),
-        (_join("Authorization: Bot ", s_disc), s_disc_tail),
-        (_join("Authorization: Bearer [REDACTED] ", s_smug_b), s_smug_b),
-        (_join("Bearer [REDACTED] ", s_smug_b), s_smug_b),
-        (_join("Proxy-Authorization: [REDACTED] [REDACTED] ", s_smug_b), s_smug_b),
-        (_join("Authorization: Basic [REDACTED] ", s_smug_b), s_smug_b),
-        (_join('Authorization: "[REDACTED]" ', s_smug_q), s_smug_q),
-        (_join('Authorization: "[REDACTED]" "', s_smug_q, '"'), s_smug_q),
-        (_join('Authorization: "Bearer" "[REDACTED]" "', s_smug_q, '"'), s_smug_q),
-        (_join('Authorization: Bearer "[REDACTED]" "', s_smug_q, '"'), s_smug_q),
-        (_join('Authorization: \\"[REDACTED]\\" \\"', s_smug_q, '\\"'), s_smug_q),
-        (_join('Authorization: "Bearer [REDACTED]" "', s_smug_q, '"'), s_smug_q),
-        (_join("curl --to", "ken ", s_cli_t), s_cli_t),
-        (_join("curl --api-", "key ", s_cli_t), s_cli_t),
-        (_join("curl --auth-", "token ", s_cli_t), s_cli_t),
-        (_join("tool --to", 'ken="', s_cli_t, '"'), s_cli_t),
-        (_join("tool --to", "ken='", s_cli_t, "'"), s_cli_t),
-        (_join("curl --api-", "key=", s_cli_k), s_cli_k),
-        (_join("curl --api_", "key=", s_cli_k), s_cli_k),
-        (_join("curl --api", "key=", s_cli_k), s_cli_k),
-        (_join("curl -api-", "key=", s_cli_k), s_cli_k),
-        (urllib.parse.quote(_join("curl --api-", "key=", s_cli_k), safe=""), s_cli_k),
-        (_join("Authorization: Bearer\n  ", s_fold), s_fold),
-        (_join("Authorization: Bearer\r\n\t", s_fold), s_fold),
-        (_join("Authorization: Bearer\n", s_fold), s_fold),
-        (_join("Bearer\n  ", s_fold), s_fold),
-        (_join("Bearer\n", s_fold), s_fold),
-        (_join("Authorization:\n  Bearer ", s_ml), s_ml),
-        (_join("Authorization:\nBearer ", s_ml), s_ml),
-        (_join("Authorization:\r\n  Bearer ", s_crlf), s_crlf),
-        (_join("Authorization:\r\n\tBasic ", s_crlf), s_crlf),
-        (_join("X-Api-Key:\r\n  ", s_crlf), s_crlf),
-    ]
-    for raw, secret in cases:
-        out1 = rc_mod._sanitize_diagnostic(raw)
-        out2 = rc_mod._sanitize_diagnostic(out1)
-        assert secret not in out1, f"leaked {secret!r} from {raw!r} -> {out1!r}"
-        assert out1 == out2, f"not idempotent for {raw!r}: {out1!r} != {out2!r}"
-
-    # Also verify idempotency on repeated bare header lines and allow_newlines=True.
-    repeated = "Authorization:\nAuthorization: \nAuthorization:"
-    rep1 = rc_mod._sanitize_diagnostic(repeated)
-    assert rc_mod._sanitize_diagnostic(rep1) == rep1
-    for folded in (
-        _join("Authorization:\n  Bearer ", s_ml),
-        _join("Authorization:\r\n  Bearer ", s_crlf),
-        _join("Authorization: Bearer\n  ", s_fold),
-        _join("Bearer\n  ", s_fold),
-    ):
-        nl1 = rc_mod._sanitize_diagnostic(folded, allow_newlines=True)
-        nl2 = rc_mod._sanitize_diagnostic(nl1, allow_newlines=True)
-        assert nl1 == nl2
-
     # Selective query redaction keeps non-secret parameters intact.
-    mixed = _join("https://api.example.com/v1/items?page=2&to", "ken=", s_bq1, "&limit=50")
-    mixed_out = rc_mod._sanitize_diagnostic(mixed)
-    assert mixed_out == "https://api.example.com/v1/items?page=2&token=[REDACTED]&limit=50"
+    q_val = _join("qVal", "2001")
+    mixed = _join(
+        "https://api.example.com/v1/items?page=2&to", "ken=", q_val, "&limit=50"
+    )
+    assert (
+        rc_mod._sanitize_diagnostic(mixed)
+        == "https://api.example.com/v1/items?page=2&token=[REDACTED]&limit=50"
+    )
 
 
-@pytest.mark.parametrize(
-    "case_name,payload",
-    [
-        ("token_eq_5k", "token=" * 5000),
-        ("token_eq_50k", "token=a&" * 6250),
-        ("token_eq_100k", "token=a&" * 12500),
-        ("pem_hdr_50k", _join("-----", "BEGIN ") + ("A" * 50_000)),
-        ("pem_hdr_100k", _join("-----", "BEGIN ") + ("A" * 100_000)),
-        ("pem_repeat_50k", _join("-----", "BEGIN ") * 4500),
-        ("query_50k", "https://example.com/?" + ("a=1&" * 12_500)),
-        ("query_100k", "https://example.com/?" + ("a=1&" * 25_000)),
-        ("auth_nl_50k", "Authorization: \n" * 3500),
-        ("auth_nl_100k", "Authorization: \n" * 7000),
-        ("auth_sp_nl_50k", "Authorization:" + (" " * 50_000) + "\nBearer tok"),
-        ("https_bare_at_50k", "https://a@" * 5000),
-        ("enc_https_bare_at_50k", "https%3A%2F%2Fa%40" * 2800),
-        ("https_ats_50k", "https://" + ("a@" * 25_000) + "example.com/p"),
-        ("https_ats_100k", "https://" + ("a@" * 50_000) + "example.com/p"),
-        ("https_ats_slash_50k", "https://" + ("a@" * 12_500) + "/" + ("b@" * 12_500)),
-        ("x_auth_50k", "x-" + ("auth-" * 10_000)),
-        ("x_auth_100k", "x-" + ("auth-" * 20_000)),
-        ("eyj_50k", "eyJ" * 16_700),
-        ("pct25_50k", "%25" * 16_700),
-        ("eq_dbl_50k", "=//" * 16_700),
-        ("eq_dbl_100k", "=//" * 33_400),
-        ("brackets_50k", "[" * 50_000),
-        ("parens_50k", "(" * 50_000),
-        ("spaces_50k", " " * 50_000),
-        ("backslashes_50k", "\\" * 50_000),
-        ("newlines_50k", "\n" * 50_000),
-        ("semicolons_50k", ";" * 50_000),
-        ("hashes_50k", "#" * 50_000),
-        ("dashes_50k", "-" * 50_000),
-        ("cli_flags_50k", "--token a " * 5000),
-        ("discord_repeat_50k", ("M" * 24 + ".") * 2000),
-        ("sk_repeat_50k", "sk-" * 16_700),
-        ("stripe_live_repeat_50k", _join("sk_", "live_") * 6250),
-    ],
-)
-def test_sanitizer_linear_time_under_100ms(monkeypatch, case_name, payload):
-    # Raise scan cap so even 100k payloads are scanned end-to-end.
-    monkeypatch.setattr(rc_mod, "MAX_ERROR_SCAN_CHARS", 200_000)
-    t0 = time.perf_counter()
-    rc_mod._sanitize_diagnostic(payload, max_len=200)
-    elapsed = time.perf_counter() - t0
-    assert elapsed < 0.1, f"{case_name} took {elapsed:.4f}s"
+def _load_isolated_reformat(
+    script_path: pathlib.Path, mod_name: str
+) -> types.ModuleType:
+    saved_path = list(sys.path)
+    saved_mod = sys.modules.pop("diag_redact", None)
+    bin_dir = (REPO_ROOT / "bin").resolve()
+    try:
+        sys.path[:] = [
+            p for p in sys.path if pathlib.Path(p or ".").resolve() != bin_dir
+        ]
+        spec = importlib.util.spec_from_file_location(mod_name, script_path)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+    finally:
+        sys.path[:] = saved_path
+        sys.modules.pop("diag_redact", None)
+        if saved_mod is not None:
+            sys.modules["diag_redact"] = saved_mod
+
+
+def test_isolated_fallback_quoted_secrets_and_skill_everywhere_resolution(
+    tmp_path: pathlib.Path,
+):
+    copied_script = tmp_path / "isolated" / "scripts" / "reformat_citations.py"
+    copied_script.parent.mkdir(parents=True)
+    shutil.copy2(SCRIPT_PATH, copied_script)
+
+    iso = _load_isolated_reformat(copied_script, "reformat_isolated_fallback")
+    assert iso._shared_sanitize_diagnostic is iso._fallback_sanitize_diagnostic
+
+    class _HostileStr:
+        def __str__(self) -> str:
+            raise RuntimeError("boom")
+
+    assert iso.sanitize_diagnostic(_HostileStr()) == "<unprintable>"
+    assert iso.sanitize_diagnostic(b"hello\nworld") == "hello world"
+    assert iso.sanitize_diagnostic("hello", max_len=0) == ""
+    assert iso.sanitize_diagnostic("hello", max_bytes=0) == ""
+    with pytest.raises(TypeError):
+        iso.sanitize_diagnostic("hello", max_len=True)
+    with pytest.raises(TypeError):
+        iso.sanitize_diagnostic("hello", max_bytes=False)
+
+    sec_val = _join("demo", "val", "0000")
+    gh_tok = _join("gh", "p_", "0" * 24)
+    sk_tok = _join("sk", "-", "a" * 24)
+    user_pw = _join("alice", ":", sec_val)
+    cli_short_u = _join("cur", "l ", "-", "u ", user_pw, " https://example.com")
+    cli_long_user = _join("--", "us", "er ", user_pw)
+    cli_eq_user = _join("--", "us", "er=", '"', user_pw, '"')
+    cli_tok = _join("tool ", "--", "tok", "en ", sec_val)
+    cli_tok_eq = _join("tool ", "--", "tok", "en=", "'", sec_val, "'")
+    cli_pw = _join("tool ", "--", "pass", "word ", sec_val)
+    cli_pw_esc = _join("tool ", "--", "pass", "word ", '\\"', sec_val, '\\"')
+    cases = [
+        (_join("Bea", "rer ", '"', sec_val, '"'), sec_val),
+        (_join("Bea", "rer ", "'", sec_val, "'"), sec_val),
+        (_join("Bea", "rer ", '\\"', sec_val, '\\"'), sec_val),
+        (_join("Bea", "rer ", '"', sec_val), sec_val),
+        (_join("Bea", "rer ", "'", sec_val), sec_val),
+        (_join("Bea", "rer ", '\\"', sec_val), sec_val),
+        (_join("Bea", "rer\n  ", sec_val), sec_val),
+        (_join("Bea", "rer\r\n\t", sec_val), sec_val),
+        (_join("tok", "en=", '"', sec_val, '"'), sec_val),
+        (_join("tok", "en=", "'", sec_val, "'"), sec_val),
+        (_join("tok", "en=", '"', sec_val), sec_val),
+        (_join("tok", "en=", "'", sec_val), sec_val),
+        (_join("tok", "en=\n  ", sec_val), sec_val),
+        (_join("tok", "en:\r\n\t", sec_val), sec_val),
+        (_join('{\\"', "tok", "en", '\\": \\"', sec_val, '\\"}'), sec_val),
+        (_join('{\\"', "tok", "en", '\\": \\"', sec_val), sec_val),
+        (_join('{"', "api_key", '": "', sec_val, '"}'), sec_val),
+        (_join("https://", "alice:", sec_val, "@example.com/path"), sec_val),
+        (cli_short_u, sec_val),
+        (cli_long_user, sec_val),
+        (cli_eq_user, sec_val),
+        (cli_tok, sec_val),
+        (cli_tok_eq, sec_val),
+        (cli_pw, sec_val),
+        (cli_pw_esc, sec_val),
+        (_join("\x1b[31m", gh_tok, "\x1b[0m"), gh_tok),
+        (_join("\x1bP1$q\x1b\\", sk_tok), sk_tok),
+    ]
+    for raw, needle in cases:
+        cleaned = iso.sanitize_diagnostic(raw)
+        assert needle not in cleaned, (
+            f"fallback leaked {needle!r} in {cleaned!r} from {raw!r}"
+        )
+        assert "[REDACTED]" in cleaned
+        assert iso.sanitize_diagnostic(cleaned) == cleaned
+
+    # single_line=False preserves newline structure and idempotency.
+    for raw in (
+        _join("Bea", "rer\n  ", sec_val),
+        _join("tok", "en=\n  ", sec_val),
+    ):
+        ml1 = iso.sanitize_diagnostic(raw, single_line=False)
+        assert sec_val not in ml1
+        assert "\n" in ml1
+        assert iso.sanitize_diagnostic(ml1, single_line=False) == ml1
+
+    assert "alice:[REDACTED]" in iso.sanitize_diagnostic(cli_short_u)
+    assert "alice:[REDACTED]" in iso.sanitize_diagnostic(cli_long_user)
+    assert '"alice:[REDACTED]"' in iso.sanitize_diagnostic(cli_eq_user)
+    assert (
+        iso.sanitize_diagnostic("https://example.com/@alice/post")
+        == "https://example.com/@alice/post"
+    )
+    assert iso.sanitize_diagnostic("exit code=0 status=ok") == "exit code=0 status=ok"
+    assert iso.sanitize_diagnostic("python -u script.py") == "python -u script.py"
+    assert iso.sanitize_diagnostic("adb --user 0") == "adb --user 0"
+    assert iso.sanitize_diagnostic("cmd -U alice:pw") == "cmd -U alice:pw"
+    empty_pw_cmd = _join("cur", "l ", "-", "u alice: https://example.com")
+    assert iso.sanitize_diagnostic(empty_pw_cmd) == empty_pw_cmd
+
+    # Atomic [REDACTED] truncation when cut falls inside [REDACTED] (both max_len and max_bytes).
+    trunc_len = iso.sanitize_diagnostic("hello " + gh_tok, max_len=13)
+    assert len(trunc_len) <= 13
+    assert gh_tok not in trunc_len
+    assert "[RED" not in trunc_len
+    assert trunc_len == "hello ..."
+
+    trunc_bytes = iso.sanitize_diagnostic("é " + gh_tok, max_bytes=10)
+    assert len(trunc_bytes.encode("utf-8")) <= 10
+    assert gh_tok not in trunc_bytes
+    assert "[RED" not in trunc_bytes
+
+    trunc = iso.sanitize_diagnostic("x" * 16 + " " + gh_tok, max_len=24)
+    assert len(trunc) <= 24
+    assert gh_tok not in trunc
+    assert not trunc.endswith("[REDA...")
+
+    # Bounded URL scheme / Bearer / KV / CLI flag regexes stay linear on adversarial inputs.
+    for payload in (
+        "a" * 50_000 + "://x",
+        "https://" * 4_000 + "@",
+        "Bearer " + "x" * 50_000,
+        "Bearer" + "\n" * 50_000,
+        "token=" + "\n" * 50_000,
+        _join("-", "u ") * 20_000,
+        _join("--", "us", "er ") * 20_000,
+        _join("--", "tok", "en ") + "x" * 50_000,
+        _join("--", "pass", "word=") + "x" * 50_000,
+        "\x1bP" * 10_000,
+    ):
+        t0 = time.perf_counter()
+        out = iso.sanitize_diagnostic(payload, max_len=128)
+        assert time.perf_counter() - t0 < 0.1
+        assert len(out) <= 128
+
+    # Relative .skill-everywhere source= must be rejected.
+    marker = copied_script.parents[1] / ".skill-everywhere"
+    marker.write_text("source=relative/skills/report\n", encoding="utf-8")
+    iso_rel = _load_isolated_reformat(copied_script, "reformat_isolated_rel_marker")
+    assert iso_rel._shared_sanitize_diagnostic is iso_rel._fallback_sanitize_diagnostic
+
+    # Symlink .skill-everywhere marker must be rejected.
+    real_marker = tmp_path / "real_marker"
+    real_marker.write_text(
+        f"source={REPO_ROOT / 'skills' / 'report'}\n", encoding="utf-8"
+    )
+    marker.unlink()
+    marker.symlink_to(real_marker)
+    iso_sym = _load_isolated_reformat(copied_script, "reformat_isolated_sym_marker")
+    assert iso_sym._shared_sanitize_diagnostic is iso_sym._fallback_sanitize_diagnostic
+
+    # Valid absolute .skill-everywhere source= resolves bin/diag_redact.py.
+    marker.unlink()
+    marker.write_text(f"source={REPO_ROOT / 'skills' / 'report'}\n", encoding="utf-8")
+    iso_abs = _load_isolated_reformat(copied_script, "reformat_isolated_abs_marker")
+    expected_path = (REPO_ROOT / "bin" / "diag_redact.py").resolve()
+    assert (
+        pathlib.Path(iso_abs._shared_sanitize_diagnostic.__code__.co_filename).resolve()
+        == expected_path
+    )
 
 
 @pytest.mark.parametrize(

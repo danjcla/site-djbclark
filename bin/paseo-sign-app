@@ -66,6 +66,7 @@ def discover_single_identity() -> tuple[str, str]:
         capture_output=True,
         text=True,
         check=True,
+        timeout=30,
     )
     matches: list[tuple[str, str]] = []
     for line in proc.stdout.splitlines():
@@ -112,7 +113,7 @@ def run_codesign(
         str(entitlements),
         str(target),
     ]
-    proc = subprocess.run(cmd, check=False, capture_output=True, text=True)
+    proc = subprocess.run(cmd, check=False, capture_output=True, text=True, timeout=120)
     if proc.returncode != 0:
         detail = proc.stderr.strip() or proc.stdout.strip()
         raise SystemExit(f"codesign failed on {target}: {detail}")
@@ -124,6 +125,7 @@ def inspect_signature(app: pathlib.Path) -> dict[str, str | list[str] | None]:
         check=False,
         capture_output=True,
         text=True,
+        timeout=120,
     )
     if verify.returncode != 0:
         detail = verify.stderr.strip() or verify.stdout.strip()
@@ -134,6 +136,7 @@ def inspect_signature(app: pathlib.Path) -> dict[str, str | list[str] | None]:
         capture_output=True,
         text=True,
         check=True,
+        timeout=30,
     )
     parsed: dict[str, str | list[str] | None] = {
         "identifier": None,

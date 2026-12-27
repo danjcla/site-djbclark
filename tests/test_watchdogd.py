@@ -167,6 +167,51 @@ class StressTests(unittest.TestCase):
         g.memory_pressure_level = 2
         self.assertTrue(wd.assess_stress(g, 0.1, 0, 2)["stressed"])
 
+    def test_stress_swap_timeout_is_degraded_not_healthy_zero(self) -> None:
+        from unittest import mock
+
+        g = wd.GlobalCfg(load_per_cpu=3, swap_percent=70, memory_pressure_level=0)
+
+        def fake_run(cmd, **_kwargs):
+            if cmd[-1] == "vm.swapusage":
+                raise wd.subprocess.TimeoutExpired(cmd, 10)
+            return mock.MagicMock(stdout="1\n", returncode=0)
+
+        with (
+            mock.patch.object(wd.os, "getloadavg", return_value=(0.2, 0.2, 0.2)),
+            mock.patch.object(wd.os, "cpu_count", return_value=4),
+            mock.patch.object(wd.subprocess, "run", side_effect=fake_run),
+        ):
+            res = wd.System().stress(g)
+
+        self.assertTrue(res["stressed"])
+        self.assertIsNone(res["swap_percent"])
+        self.assertIn("swap", res["why"])
+
+    def test_stress_pressure_timeout_is_degraded_not_healthy_zero(self) -> None:
+        from unittest import mock
+
+        g = wd.GlobalCfg(load_per_cpu=3, swap_percent=0, memory_pressure_level=0)
+
+        def fake_run(cmd, **_kwargs):
+            if cmd[-1] == "vm.swapusage":
+                return mock.MagicMock(
+                    stdout="total = 1024.00M  used = 0.00M  free = 1024.00M\n",
+                    returncode=0,
+                )
+            raise wd.subprocess.TimeoutExpired(cmd, 10)
+
+        with (
+            mock.patch.object(wd.os, "getloadavg", return_value=(0.2, 0.2, 0.2)),
+            mock.patch.object(wd.os, "cpu_count", return_value=4),
+            mock.patch.object(wd.subprocess, "run", side_effect=fake_run),
+        ):
+            res = wd.System().stress(g)
+
+        self.assertTrue(res["stressed"])
+        self.assertIsNone(res["memory_pressure_level"])
+        self.assertIn("memory pressure", res["why"])
+
 
 class BudgetTests(unittest.TestCase):
     def setUp(self) -> None:
