@@ -333,8 +333,7 @@ Not possible: `gemini` and `openclaw` are not installed (`~/.gemini` belongs to
 read `~/.gemini/settings.json`, a different file); `aider` has no MCP support;
 `orca` is an orchestration host, not an MCP client.
 
-Verification per client, where one exists: `codex mcp get`, `cursor-agent mcp list`
-(→ `ready`), `agy mcp list` (→ `enabled`), `grok mcp list`.
+Verify MCP registration with `codex mcp get`, `agy mcp list`, or `grok mcp list`.
 
 **Correction, 2026-10-03 — opencode's registration is inert, and I had the
 diagnostic backwards.** An earlier version of this section said to trust

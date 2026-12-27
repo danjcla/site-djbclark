@@ -11,15 +11,18 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from urllib.parse import urlencode
 
+_TMP_DIR = Path(os.environ.get("RUNNER_TEMP") or tempfile.gettempdir())
 DEFAULT_TRACKED = Path(".github/tracked-issues.json")
-DEFAULT_DISCOVERED = Path("/tmp/discovered-issues.txt")
-DEFAULT_NEW = Path("/tmp/new-issues.json")
-DEFAULT_RAW = Path("/tmp/raw-issues.json")
+DEFAULT_DISCOVERED = _TMP_DIR / "discovered-issues.txt"
+DEFAULT_NEW = _TMP_DIR / "new-issues.json"
+DEFAULT_RAW = _TMP_DIR / "raw-issues.json"
 
 # GitHub Search API returns at most 1,000 results (10 pages of 100).
 SEARCH_PAGE_SIZE = 100
@@ -375,7 +378,7 @@ def main(argv: list[str] | None = None) -> int:
     p_disc.add_argument("--raw", type=Path, default=DEFAULT_RAW)
     p_disc.add_argument("--discovered", type=Path, default=DEFAULT_DISCOVERED)
     p_disc.add_argument(
-        "--discovered-json", type=Path, default=Path("/tmp/discovered-issues.json")
+        "--discovered-json", type=Path, default=_TMP_DIR / "discovered-issues.json"
     )
     p_disc.set_defaults(func=cmd_discover)
     p_search = sub.add_parser("search")
