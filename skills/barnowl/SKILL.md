@@ -16,9 +16,9 @@ The command list is `bo run 'show commands'`; a command's flags are in
 `bo run 'help COMMAND'`, or in `commands.c` of
 [github.com/barnowl/barnowl](https://github.com/barnowl/barnowl) (the `OWLCMD_*`
 name and its summary string). The installed client on pastebin is BarnOwl built from upstream master (package `1.11~git20250813.1f65aee-5`,
-[djbclark/barnowl-debian](https://forgejo.mit.edu/djbclark/barnowl-debian/releases)); Debian's own is 1.10.
+`djbclark/barnowl-debian`, formerly on retired Forgejo); Debian's own is 1.10.
 `~/src/barnowl` is **not** the client source: it is djbclark's modules repo
-(forgejo.mit.edu/djbclark/barnowl): `Goose`, `HistoryLoad`, `InstanceStyle`, `Theme`
+(formerly `djbclark/barnowl` on retired Forgejo): `Goose`, `HistoryLoad`, `InstanceStyle`, `Theme`
 (colours; style `themed`) and the `bo-a` launcher. A real client for testing them is built by
 `~/src/barnowl/t/live/local/run.sh` (local podman VM, never the live pastebin session).
 The `themed`/`instancebold` styles wrap body lines wider than the pane
@@ -36,7 +36,7 @@ started and repaired by `bo-a` (`~/src/barnowl/bin/bo-a`). `bo` talks only to th
 session. A second `barnowl` process may be sitting on another tty. Do not type into it.
 
 **`bo-a` runs BarnOwl confined by `kjail`** (Landlock and seccomp,
-[djbclark/kerberos-jail](https://forgejo.mit.edu/djbclark/kerberos-jail); copies in `~/src/barnowl/bin`), with a
+`djbclark/kerberos-jail`, formerly on retired Forgejo; copies in `~/src/barnowl/bin`), with a
 ticket cache holding only `zephyr/zephyr@ATHENA.MIT.EDU` in `~/.local/state/bo-a/jail/krb/cc`. Inside it BarnOwl reads a copy
 of `~/.owl` (made at each `bo-a` start) and can write only its jail `HOME`, regular files in `~/zlog/people` and
 `~/zlog/class`, and `bo`'s answer files in `~/.local/state/bo`; it cannot run other programs, so `zcrypt` and

@@ -10,8 +10,8 @@ more, each in its own worktree) and desktop, web, Android/iOS and CLI clients co
 2. **The Paseo relay is disabled.** Remote clients connecting to Big Mac on HTTPS port 7263
    must use the daemon password. See the
    [November 28 authentication amendment](#d19a-amendment--danndclarkus-wake-route--daemon-password-operator-ruling-2026-11-28).
-3. Linux builds happen in Forgejo CI, never on a host: [forgejo.mit.edu/djbclark/paseo-nix](https://forgejo.mit.edu/djbclark/paseo-nix)
-   packs the npm release into a hash-pinned tarball and carries the NixOS module (`services.paseo`).
+3. Linux builds happen in GitHub Actions, never on a host: [github.com/frdminc/paseo-nix](https://github.com/frdminc/paseo-nix)
+   (originally built on Forgejo CI as `djbclark/paseo-nix`) packs the npm release into a hash-pinned tarball and carries the NixOS module (`services.paseo`).
 4. Voice mode and dictation are off on the servers (`speech.enable = false`): on, the daemon downloads about
    200 MB of speech models at startup. The Mac app keeps them.
 
@@ -171,7 +171,7 @@ the plain "handoff" and "second opinion" stay with the `handoff` skill and `acp-
 
 1. Bump `pins.env` and relock `bundle/` in paseo-nix, push: the `build` workflow publishes a tarball and prints
    `PIN paseo <url> <hash>`; put that in `pkgs/pins.json` and push.
-2. Build the checks on the runner: hyades-nix-build's `nix-build` workflow with `repo=https://forgejo.mit.edu/djbclark/paseo-nix.git`.
+2. Verify checks in CI on `github.com/frdminc/paseo-nix` (replacing the retired `hyades-nix-build` Forgejo `nix-build` workflow).
 3. Update the consumers on the runner too (`update=paseo-nix`, `attrs=none` to only lock; it prints the new `flake.lock`): vps-hub
    (`dir=nixos`, then promote, [nixos-in-git.md](nixos-in-git.md)); get.sipb.cloud is retired (2026-12-05) and no longer updated. Deploy only the pushed branch head (`~/CLAUDE.md` 36: rebuilds are shared).
 4. Fork desktop builds disable the in-app updater. Upgrade them by installing a verified fork build by hand.
