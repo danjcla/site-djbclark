@@ -15,7 +15,7 @@
 #   Login uses system users through PAM (services.dovecot2.enablePAM). esekla has no password, so IMAP
 #   login stays impossible until a password is set for esekla by hand after deploy.
 # - Build tools for esekla's instamp/zakmake flow: boost (boost_program_options), gcc, gnumake,
-#   pkg-config and git, in a per-user profile /etc/profiles/per-user/esekla, not system-wide.
+#   pkg-config, git and git-tools (git-restore-mtime), in a per-user profile /etc/profiles/per-user/esekla, not system-wide.
 #   Boost headers (boost.dev) and libraries (boost.out) are found without -I/-L through CPATH and
 #   LIBRARY_PATH set for esekla only in environment.shellInit.
 # - Static web targets: loopback-only nginx on 127.0.0.1:8088, the same listener the Mailman branch
@@ -69,6 +69,7 @@ let
       pkgs.gnumake
       pkgs.pkg-config
       pkgs.git
+      pkgs.git-tools # git-restore-mtime, which Zak's build uses for source mtimes (Zak, 2026-12-28)
     ];
     pathsToLink = [
       "/bin"
