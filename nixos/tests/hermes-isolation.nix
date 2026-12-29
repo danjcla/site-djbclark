@@ -40,6 +40,13 @@ pkgs.testers.runNixOSTest {
     };
     users.users.djbclark.isNormalUser = true;
     environment.systemPackages = [ broker ];
+    # The dashboard fixture has no network listener. Keep its real dependency
+    # graph without attempting a Tailscale login inside the VM.
+    systemd.services.tailscaled.serviceConfig = {
+      Type = "oneshot";
+      RemainAfterExit = true;
+      ExecStart = "${pkgs.coreutils}/bin/true";
+    };
     systemd.services.hermes-gateway.serviceConfig.Restart = lib.mkForce "no";
     systemd.services.hermes-dashboard.serviceConfig.Restart = lib.mkForce "no";
   };
