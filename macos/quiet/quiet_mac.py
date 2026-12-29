@@ -1280,9 +1280,10 @@ def _run_bounded(
     out_chunks: list[bytes] = []
     err_chunks: list[bytes] = []
     total_bytes = 0
-    selector = selectors.DefaultSelector()
+    selector: selectors.BaseSelector | None = None
     reaped = False
     try:
+        selector = selectors.DefaultSelector()
         for pipe, tag in ((stdout_pipe, "out"), (stderr_pipe, "err")):
             fd = pipe.fileno()
             os.set_blocking(fd, False)
@@ -1359,10 +1360,16 @@ def _run_bounded(
                 ),
             ) from exc
         reaped = True
-    finally:
-        selector.close()
-        if not reaped and proc.poll() is None:
+    except BaseException:
+        if not reaped:
             _terminate_and_reap(proc)
+        raise
+    finally:
+        if selector is not None:
+            try:
+                selector.close()
+            except OSError:
+                pass
         try:
             stdout_pipe.close()
         except OSError:

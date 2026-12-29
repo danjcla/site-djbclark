@@ -1424,5 +1424,20 @@ class SanitizerDelegationAndGuardTests(unittest.TestCase):
             )
 
 
+class SelectorSetupCleanupTests(unittest.TestCase):
+    def test_selector_failure_reaps_group_and_closes_pipes(self):
+        proc = mock.Mock()
+        with (
+            mock.patch.object(qm.subprocess, "Popen", return_value=proc),
+            mock.patch.object(qm.selectors, "DefaultSelector", side_effect=OSError),
+            mock.patch.object(qm, "_terminate_and_reap") as reap,
+            self.assertRaises(OSError),
+        ):
+            qm._run_bounded(["/bin/true"], timeout=1)
+        reap.assert_called_once_with(proc)
+        proc.stdout.close.assert_called_once()
+        proc.stderr.close.assert_called_once()
+
+
 if __name__ == "__main__":
     unittest.main()
