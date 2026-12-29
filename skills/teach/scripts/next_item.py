@@ -202,6 +202,8 @@ def _validate_hermes_ping_dry() -> bool:
         return False
     if type(raw) is not str:
         raise ValueError("invalid HERMES_PING_DRY: must be exact str")
+    if raw.isspace():
+        return False
     if _has_bad_unicode(raw):
         raise ValueError(
             "invalid HERMES_PING_DRY: contains control or format character"
@@ -551,6 +553,7 @@ def _run_bounded(
     *,
     timeout: float = _PING_TIMEOUT_SECONDS,
     max_bytes: int = _MAX_SUBPROCESS_BYTES,
+    env: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Run argv in a new session with combined byte cap, deadline, killpg, and reap.
 
@@ -585,6 +588,7 @@ def _run_bounded(
         stderr=subprocess.PIPE,
         start_new_session=True,
         close_fds=True,
+        env=env,
     )
     if proc.stdout is None or proc.stderr is None:
         _kill_process_group(proc, signal.SIGKILL)
@@ -1004,8 +1008,10 @@ def ping(prefix: str, result: dict[str, Any]) -> None:
     if dry:
         print(msg)
     else:
+        env = dict(os.environ)
+        env.pop("HERMES_PING_DRY", None)
         res = _run_bounded(
-            [hp, msg], timeout=_PING_TIMEOUT_SECONDS, max_bytes=_MAX_SUBPROCESS_BYTES
+            [hp, msg], timeout=_PING_TIMEOUT_SECONDS, max_bytes=_MAX_SUBPROCESS_BYTES, env=env
         )
         if res["timed_out"] or res["truncated"] or res["returncode"] != 0:
             err_detail = res["stderr"].decode("utf-8", errors="replace")

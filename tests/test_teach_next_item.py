@@ -359,7 +359,7 @@ def test_run_bounded_none_pipes_guard(monkeypatch):
 def test_ping_live_calls_hermes_and_launchctl_without_double_dash(monkeypatch, capsys):
     calls: list[list[str]] = []
 
-    def fake_run(argv, *, timeout, max_bytes):
+    def fake_run(argv, *, timeout, max_bytes, env=None):
         calls.append(list(argv))
         return {
             "returncode": 1 if len(calls) == 1 else 0,
@@ -725,7 +725,7 @@ def test_env_vars_validation(monkeypatch):
     for truthy in ("1", "true", "TRUE", "yes", "on"):
         monkeypatch.setenv("HERMES_PING_DRY", truthy)
         assert next_item._validate_hermes_ping_dry() is True
-    for falsy in ("", "0", "false", "FALSE", "no", "off"):
+    for falsy in ("", "0", "false", "FALSE", "no", "off", " ", "\t"):
         monkeypatch.setenv("HERMES_PING_DRY", falsy)
         assert next_item._validate_hermes_ping_dry() is False
     for bad in ("maybe", "2", "1\n", StrSub("1")):
@@ -752,7 +752,7 @@ def test_ping_truncates_item_and_stderr_atomically_around_redacted(monkeypatch, 
     pw_val = _join("demo", "pass", "0000")
     calls: list[list[str]] = []
 
-    def fake_run(argv, *, timeout, max_bytes):
+    def fake_run(argv, *, timeout, max_bytes, env=None):
         calls.append(list(argv))
         return {
             "returncode": 1,
@@ -1183,3 +1183,21 @@ def test_50k_linear_benchmarks(name, payload, limit_s):
         next_item.names(payload)
     elapsed = time.monotonic() - start
     assert elapsed < limit_s, f"{name} took {elapsed:.4f}s (limit {limit_s}s)"
+
+
+@pytest.mark.parametrize("dry_value", ["", "0", "false", "no", "off", " ", "\t"])
+def test_ping_child_does_not_inherit_false_dry_value(dry_value, tmp_path, monkeypatch):
+    recorder = tmp_path / "hermes-ping"
+    receipt = tmp_path / "receipt"
+    recorder.write_text(
+        '#!/bin/sh\n'
+        'test "${HERMES_PING_DRY+x}" != x || exit 1\n'
+        'printf "%s\n" "$1" > "$PING_RECEIPT"\n'
+    )
+    recorder.chmod(0o700)
+    monkeypatch.setenv("HERMES_PING_BIN", str(recorder))
+    monkeypatch.setenv("PING_RECEIPT", str(receipt))
+    monkeypatch.setenv("HERMES_PING_DRY", dry_value)
+    next_item.ping("teach:", {"mode": "new", "day": "1", "raw": "Example"})
+    assert receipt.read_text().strip() == "teach: Day 1 — Example"
+    assert os.environ["HERMES_PING_DRY"] == dry_value
