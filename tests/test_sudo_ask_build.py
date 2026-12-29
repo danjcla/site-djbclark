@@ -5,6 +5,7 @@ import errno
 import fcntl
 import hashlib
 import importlib.util
+import io
 import os
 import stat
 import subprocess
@@ -862,13 +863,46 @@ class TestSwiftcRunAndCompileTo:
         elapsed = time.monotonic() - t0
         assert elapsed < 5.0
         assert rc != 0
-        assert "[output truncated]" in out
-        assert len(out) <= 300
+        assert out == "[output withheld: subprocess exceeded output limit]"
+
+    def test_run_selector_failure_closes_both_pipes(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        proc = SimpleNamespace(stdout=io.BytesIO(), stderr=io.BytesIO())
+        reaped = []
+
+        def fail_selector():
+            raise OSError("synthetic selector failure")
+
+        monkeypatch.setattr(build.subprocess, "Popen", lambda *args, **kwargs: proc)
+        monkeypatch.setattr(build.selectors, "DefaultSelector", fail_selector)
+        monkeypatch.setattr(build, "_kill_and_reap", reaped.append)
+        with pytest.raises(OSError, match="synthetic selector failure"):
+            build.run([sys.executable, "-c", "pass"])
+        assert reaped == [proc]
+        assert proc.stdout.closed and proc.stderr.closed
+
+    def test_run_interrupt_during_final_wait_reaps_child(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        reaped = []
+
+        def interrupt_wait(*, timeout: float) -> int:
+            raise KeyboardInterrupt("synthetic interruption during final wait")
+
+        proc = SimpleNamespace(stdout=None, stderr=None, wait=interrupt_wait)
+        monkeypatch.setattr(build.subprocess, "Popen", lambda *args, **kwargs: proc)
+        monkeypatch.setattr(build, "_kill_and_reap", reaped.append)
+        with pytest.raises(KeyboardInterrupt, match="synthetic interruption"):
+            build.run([sys.executable, "-c", "pass"])
+        assert reaped == [proc]
 
     def test_run_timeout_kills_and_reaps(self) -> None:
         t0 = time.monotonic()
-        with pytest.raises(subprocess.TimeoutExpired):
-            build.run([sys.executable, "-c", "import time; time.sleep(30)"], timeout=0.2)
+        with pytest.raises(subprocess.TimeoutExpired) as raised:
+            build.run(
+                [sys.executable, "-c", "import time; print('partial diagnostic', flush=True); time.sleep(30)"],
+                timeout=0.2,
+            )
+        assert raised.value.output == "[output withheld: subprocess timed out]"
         assert time.monotonic() - t0 < 5.0
 
     def test_run_ignores_nul_developer_dir(self, monkeypatch: pytest.MonkeyPatch) -> None:

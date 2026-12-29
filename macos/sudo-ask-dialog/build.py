@@ -1551,6 +1551,8 @@ def _validate_timeout(timeout: object) -> float:
         if timeout > _MAX_TIMEOUT_INT:
             return _MAX_TIMEOUT_SECS
         return float(timeout)
+    if type(timeout) is not float:
+        raise ValueError("timeout must be int or float (not bool)")
     if not math.isfinite(timeout) or timeout <= 0.0:
         raise ValueError("timeout must be finite and > 0")
     if timeout > _MAX_TIMEOUT_SECS:
@@ -1559,8 +1561,12 @@ def _validate_timeout(timeout: object) -> float:
 
 
 def _kill_and_reap(proc: subprocess.Popen[bytes]) -> None:
+    pid = proc.pid
     try:
-        os.killpg(proc.pid, signal.SIGKILL)
+        if type(pid) is int and pid > 1 and pid not in (os.getpid(), os.getpgrp()):
+            os.killpg(pid, signal.SIGKILL)
+        elif proc.poll() is None:
+            proc.kill()
     except OSError:
         try:
             proc.kill()
@@ -1744,18 +1750,16 @@ def run(argv: list[str], timeout: float = 300) -> tuple[int, str]:
     total_bytes = 0
     capped = False
     timed_out = False
-    sel = selectors.DefaultSelector()
-    open_pipes: list[object] = []
+    sel: selectors.BaseSelector | None = None
     rc: int | None = None
     try:
+        sel = selectors.DefaultSelector()
         if proc.stdout is not None:
             os.set_blocking(proc.stdout.fileno(), False)
             sel.register(proc.stdout, selectors.EVENT_READ, stdout_chunks)
-            open_pipes.append(proc.stdout)
         if proc.stderr is not None:
             os.set_blocking(proc.stderr.fileno(), False)
             sel.register(proc.stderr, selectors.EVENT_READ, stderr_chunks)
-            open_pipes.append(proc.stderr)
 
         while sel.get_map() and not capped:
             remaining = deadline - time.monotonic()
@@ -1767,60 +1771,52 @@ def run(argv: list[str], timeout: float = 300) -> tuple[int, str]:
                 timed_out = True
                 break
             for key, _mask in events:
-                pipe = key.fileobj
-                fd = pipe if type(pipe) is int else pipe.fileno()
                 try:
-                    chunk = os.read(fd, _READ_CHUNK_BYTES)
+                    chunk = os.read(key.fd, _READ_CHUNK_BYTES)
                 except BlockingIOError:
                     continue
-                except OSError:
-                    sel.unregister(pipe)
-                    if hasattr(pipe, "close"):
-                        pipe.close()
-                    continue
                 if not chunk:
-                    sel.unregister(pipe)
-                    if hasattr(pipe, "close"):
-                        pipe.close()
+                    sel.unregister(key.fileobj)
                     continue
                 room = _MAX_OUTPUT_BYTES - total_bytes
                 if len(chunk) > room:
-                    if room > 0:
-                        key.data.append(chunk[:room])
-                    total_bytes = _MAX_OUTPUT_BYTES
                     capped = True
                     break
                 key.data.append(chunk)
                 total_bytes += len(chunk)
+        if timed_out or capped:
+            _kill_and_reap(proc)
+            rc = proc.returncode if type(proc.returncode) is int and proc.returncode != 0 else -9
+        else:
+            remaining = max(0.0, deadline - time.monotonic())
+            try:
+                rc = proc.wait(timeout=remaining)
+            except subprocess.TimeoutExpired:
+                timed_out = True
+                _kill_and_reap(proc)
+
     except BaseException:
         _kill_and_reap(proc)
         raise
     finally:
-        sel.close()
-        for pipe in open_pipes:
+        if sel is not None:
             try:
-                if hasattr(pipe, "closed") and not pipe.closed and hasattr(pipe, "close"):
+                sel.close()
+            except OSError:
+                pass
+        for pipe in (proc.stdout, proc.stderr):
+            try:
+                if pipe is not None and not pipe.closed:
                     pipe.close()
             except OSError:
                 pass
 
-    if timed_out or capped:
-        _kill_and_reap(proc)
-        rc = proc.returncode if type(proc.returncode) is int else -9
-    else:
-        remaining = max(0.0, deadline - time.monotonic())
-        try:
-            rc = proc.wait(timeout=remaining)
-        except subprocess.TimeoutExpired:
-            timed_out = True
-            _kill_and_reap(proc)
-
+    if timed_out:
+        raise subprocess.TimeoutExpired(cmd, limit_secs, output="[output withheld: subprocess timed out]")
+    if capped:
+        return rc if rc is not None else -9, "[output withheld: subprocess exceeded output limit]"
     combined = (b"".join(stdout_chunks) + b"".join(stderr_chunks)).decode("utf-8", errors="replace")
     sanitized = _sanitize_text(combined).strip()
-    if capped:
-        sanitized = (sanitized + "\n[output truncated]").strip()
-    if timed_out:
-        raise subprocess.TimeoutExpired(cmd, limit_secs, output=sanitized)
     if type(rc) is not int:
         raise RuntimeError("invalid subprocess return code")
     return rc, sanitized
