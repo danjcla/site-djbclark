@@ -28,6 +28,7 @@
 #     scp /workspace/zak-hosting/instamp.cpp esekla@vps-hub:instamp.cpp
 # Not deployed while /var/lib/hermes-migration/upgrade.hold is set.
 {
+  config,
   pkgs,
   lib,
   ...
@@ -213,6 +214,22 @@ in
           }
         ];
       };
+    };
+  };
+
+  # Tailnet-only HTTPS preview of the club dev site. Separate port; never funnel it.
+  systemd.services.maynardchess-dev-tailscale-serve = {
+    description = "Serve the Maynard Chess dev site on the tailnet over HTTPS 22443";
+    wantedBy = [ "multi-user.target" ];
+    after = [ "tailscaled.service" "nginx.service" ];
+    bindsTo = [ "tailscaled.service" ];
+    wants = [ "nginx.service" ];
+    serviceConfig = {
+      Type = "oneshot";
+      RemainAfterExit = true;
+      ExecStartPre = "${pkgs.coreutils}/bin/timeout 120 ${pkgs.bash}/bin/sh -c 'until ${config.services.tailscale.package}/bin/tailscale status >/dev/null 2>&1; do sleep 1; done'";
+      ExecStart = "${pkgs.bash}/bin/sh -c 'for i in 1 2 3 4 5 6; do ${config.services.tailscale.package}/bin/tailscale serve --bg --https=22443 http://127.0.0.1:8088 && exit 0; sleep $$i; done; exit 1'";
+      ExecStop = "${pkgs.bash}/bin/sh -c 'for i in 1 2 3 4 5 6; do ${config.services.tailscale.package}/bin/tailscale serve --https=22443 off && exit 0; sleep $$i; done; exit 1'";
     };
   };
 }
