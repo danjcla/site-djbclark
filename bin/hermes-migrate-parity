@@ -14,8 +14,8 @@ Eliminates every false-green bypass and enforces strict stage-gated machine evid
   - Full declarative NixOS unit coverage (Hermes, LiteLLM, PG, Basic Memory, arXiv, Paper Search,
     Firecrawl, SIPB proxy, Bot Screen/VNC) with LoadState==loaded + User check + /proc/<pid>/environ TZ.
   - Mandatory post-cutover evidence: Paseo provider disabled,
-    doctor green/red map, MCP tool counts, Shortwave >= 2 deliveries, Bot Screen, recaptured
-    external-state.json v2 diff, and S1 logical-URI boundary/replay receipt.
+    doctor green/red map, MCP tool counts, Bot Screen, recaptured
+    external-state.json v2 diff, and S1 logical-URI boundary/replay receipt (Shortwave retired).
   - Closed ALLOWED_RETIRED_COMMANDS manifest (no arbitrary --retire-command bypass).
   - Full 4-axis cron classification across 100% of jobs + duplicate memory-journal cron 1ccb235e9d50
     fail-closed check + baseline_health (exit-10 alert vs drift vs gating transport/interpreter errors).
@@ -156,7 +156,30 @@ def _without_request_count_growth(base: Any, tgt: Any) -> Any:
                 out[k] = _without_request_count_growth(b, v)
         return out
     if isinstance(base, list) and isinstance(tgt, list) and len(base) == len(tgt):
-        return [_without_request_count_growth(b, t) for b, t in zip(base, tgt)]
+        return [_without_request_count_growth(b, t) for b, t in zip(base, tgt, strict=True)]
+    return tgt
+
+
+def _without_live_pool_churn(base: Any, tgt: Any, waived: list[str], prefix: str = "auth.credential_pool") -> Any:
+    """Reset grown request_count counters and live last_status transitions under --waive-runtime-churn."""
+    if isinstance(base, dict) and isinstance(tgt, dict):
+        out = {}
+        for k, v in tgt.items():
+            b = base.get(k)
+            path = f"{prefix}.{k}"
+            if k == "request_count" and type(b) is int and type(v) is int and v > b:
+                out[k] = b
+            elif k == "last_status" and b != v:
+                waived.append(path)
+                out[k] = b
+            else:
+                out[k] = _without_live_pool_churn(b, v, waived, path)
+        return out
+    if isinstance(base, list) and isinstance(tgt, list) and len(base) == len(tgt):
+        return [
+            _without_live_pool_churn(b, t, waived, f"{prefix}[{i}]")
+            for i, (b, t) in enumerate(zip(base, tgt, strict=True))
+        ]
     return tgt
 
 
@@ -308,14 +331,15 @@ CRON_JOB_CLASSIFICATIONS: dict[str, dict[str, Any]] = {
         "vps_enabled": False,
     },
     "9d3c911fc0c5": {
-        "name": "Shortwave Todos Sync",
+        "name": "Shortwave Todos Sync (retired)",
         "execution_hosts": ["bigmac"],
         "external_state_paths": ["~/Library/Application Support/Shortwave", "~/.hermes/inbox/shortwave-todos"],
         "commands": ["shortwave-todos-sync"],
-        "delivery_route": "mac_atomic_push_bridge",
+        "delivery_route": "historical_disabled",
         "cadence": "every 30m",
-        "baseline_health": "baseline_red_drift",
+        "baseline_health": "disabled",
         "vps_enabled": False,
+        "receipt_required": False,
     },
     "ac5b83ee2df8": {
         "name": "Gateway Fork Invariants",
@@ -630,11 +654,11 @@ MAC_ONLY_DISABLED_CRONS = {
         "mac_interactive_disabled_on_vps",
     )
 }
-MAC_BRIDGED_CRONS = {"9d3c911fc0c5"}
+MAC_BRIDGED_CRONS: set[str] = set()
 SYSTEMD_PORTED_CRONS = {"ac5b83ee2df8", "1ccb235e9d50"}
 LINUX_REWRITTEN_CRONS = {"b75bca72f1cf", "39d3abfde579"}
 HELD_DEP_CRONS = {"062d7913eeb1"}
-HISTORICAL_DISABLED_CRONS = {"f821be766a47", "9e0629a2a54d", "38e26afc7395"}
+HISTORICAL_DISABLED_CRONS = {"f821be766a47", "9e0629a2a54d", "38e26afc7395", "9d3c911fc0c5"}
 
 # Full declarative NixOS unit set (Hermes + ALL host-local dependencies + Bot Screen)
 REQUIRED_LOADED_NIXOS_UNITS = (
@@ -786,7 +810,7 @@ def _diff_recursive(b: Any, t: Any, path: str, gaps: list[str], allow_paths: set
         if len(b) != len(t):
             gaps.append(f"{path}: list length mismatch baseline={len(b)} target={len(t)}")
             return
-        for idx, (bi, ti) in enumerate(zip(b, t)):
+        for idx, (bi, ti) in enumerate(zip(b, t, strict=True)):
             _diff_recursive(bi, ti, f"{path}[{idx}]", gaps, allow_paths)
     elif b != t:
         # M2: Never print raw string values in gap text (avoid leaking unrecognized config values).
@@ -1311,6 +1335,7 @@ def check_parity(
     # 5. Deep recursive auth.json parity + mandatory post-cutover doctor green/red split (repro #6)
     b_auth = baseline["auth"]
     t_auth = target["auth"]
+    waived_status: list[str] = []
     if b_auth.get("present"):
         if not t_auth.get("present"):
             gaps.append("target auth.json missing")
@@ -1322,7 +1347,9 @@ def check_parity(
             _diff_recursive(b_auth.get("credential_pool_counts", {}), t_auth.get("credential_pool_counts", {}), "auth.credential_pool_counts", gaps)
             t_pool = t_auth.get("credential_pool", {})
             if live_churn:
-                t_pool = _without_request_count_growth(b_auth.get("credential_pool", {}), t_pool)
+                t_pool = _without_live_pool_churn(b_auth.get("credential_pool", {}), t_pool, waived_status)
+                for wpath in waived_status:
+                    warnings.append(f"waived live credential_pool status churn: {wpath}")
             _diff_recursive(b_auth.get("credential_pool", {}), t_pool, "auth.credential_pool", gaps)
 
     if stage == "post-cutover" and doctor_green_map is None:
@@ -1346,7 +1373,7 @@ def check_parity(
             if t_cfg.get("dashboard_public_url") != EXPECTED_VPS_DASHBOARD_URL:
                 gaps.append(f"target config dashboard.public_url must be {EXPECTED_VPS_DASHBOARD_URL!r}, got {t_cfg.get('dashboard_public_url')!r}")
 
-    # 7. Full 4-axis cron parity across 100% of jobs + 1ccb235e9d50 dedup + mandatory post-cutover Shortwave
+    # 7. Full 4-axis cron parity across 100% of jobs + 1ccb235e9d50 dedup (Shortwave retired)
     b_cron = baseline["cron"]
     t_cron = target["cron"]
     b_jobs = b_cron.get("jobs", {})
@@ -1517,12 +1544,13 @@ def check_parity(
                         if outcome not in ("ok", "baseline_alert_preserved", "baseline_red_drift_preserved"):
                             gaps.append(f"cron receipt for ({jid}, {exp_host}) failed with outcome={outcome} (exit_code={rec['exit_code']})")
 
-    # Mandatory post-cutover Shortwave recurring delivery receipt (repro #6)
+    # Shortwave is retired; validate delivery receipts only when explicitly provided.
     if stage == "post-cutover":
-        _validate_shortwave_receipts(
-            shortwave_receipts, shortwave_receipt_root, b_run_id,
-            activation_ts, _parse_iso_utc(target.get("collected_at_utc")), gaps, warnings,
-        )
+        if shortwave_receipts is not None:
+            _validate_shortwave_receipts(
+                shortwave_receipts, shortwave_receipt_root, b_run_id,
+                activation_ts, _parse_iso_utc(target.get("collected_at_utc")), gaps, warnings,
+            )
     elif shortwave_deliveries is not None and shortwave_deliveries < 2:
         gaps.append(f"Shortwave recurring bridge requires >= 2 verified deliveries (got {shortwave_deliveries})")
 
@@ -1659,6 +1687,7 @@ def check_parity(
     # 13. Signal linked-device state
     b_sig = baseline.get("signal_state", {})
     t_sig = target.get("signal_state", {})
+    waived_signal_files: list[str] = []
     if b_sig.get("present"):
         if not t_sig.get("present"):
             gaps.append("Signal linked-device state ~/.local/share/signal-cli missing on target")
@@ -1668,6 +1697,17 @@ def check_parity(
             for sf, binfo in sorted((b_sig.get("files") or {}).items()):
                 tinfo = (t_sig.get("files") or {}).get(sf)
                 if not tinfo or tinfo.get("sha256") != binfo.get("sha256"):
+                    if (
+                        live_churn
+                        and sf.endswith("/account.db")
+                        and t_sig.get("dir_mode") == "0700"
+                        and isinstance(tinfo, dict)
+                        and int(tinfo.get("size") or 0) > 0
+                        and tinfo.get("mode") == "0600"
+                    ):
+                        warnings.append(f"waived live Signal account.db digest drift (mode 0600, size={tinfo.get('size')}): {sf}")
+                        waived_signal_files.append(sf)
+                        continue
                     gaps.append(f"Signal linked-device file missing or mismatch on target: {sf}")
     sig_svc = t_svcs.get("signal-cli-hermes.service", {})
     if stage in ("staged", "pre-release") and sig_svc.get("running"):
@@ -2033,7 +2073,11 @@ def check_parity(
                 "cron_output_rotation",
                 "cron_scheduler_owned_fields",
                 "auth_credential_pool_request_count_growth",
+                "auth_credential_pool_last_status_transitions",
+                "signal_account_db_live_digest_drift",
             ],
+            "waived_credential_pool_status": waived_status,
+            "waived_signal_account_db": waived_signal_files,
         }
     if recorded_waivers:
         out["waivers"] = recorded_waivers

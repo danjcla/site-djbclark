@@ -278,12 +278,12 @@ class RealEnv:
     def list_procs(self) -> List[Proc]:
         out = subprocess.run(
             ["/bin/ps", "-axww", "-o", "pid=,ppid=,uid=,stat=,time=,lstart=,command="],
-            capture_output=True, text=True, timeout=60).stdout
+            capture_output=True, text=True, timeout=60, check=False).stdout
         return [p for p in (parse_ps_line(l) for l in out.splitlines()) if p]
 
     def proc_identity(self, pid: int) -> Optional[Tuple[str, str]]:
         r = subprocess.run(["/bin/ps", "-ww", "-o", "lstart=,command=", "-p", str(pid)],
-                           capture_output=True, text=True, timeout=30)
+                           capture_output=True, text=True, timeout=30, check=False)
         line = r.stdout.strip("\n")
         t = line.split(None, 5)
         if len(t) < 6:
@@ -301,23 +301,23 @@ class RealEnv:
             cnt = ctypes.c_uint32(4)
             if lib.host_statistics(lib.mach_host_self(), 3, ctypes.byref(buf), ctypes.byref(cnt)) == 0:
                 return CpuTimes(buf[0], buf[1], buf[2], buf[3])  # user, system, idle, nice
-        except Exception:
+        except (OSError, AttributeError, ctypes.ArgumentError):
+            # Non-macOS or mach host_statistics unavailable; fall back to top(1).
             pass
         # Fallback: one top sample, scaled to fake ticks.
         out = subprocess.run(["/usr/bin/top", "-l", "2", "-n", "0", "-s", "1"],
-                             capture_output=True, text=True, timeout=30).stdout
-        m = None
-        for m in re.finditer(r"CPU usage:\s*([\d.]+)% user,\s*([\d.]+)% sys,\s*([\d.]+)% idle", out):
-            pass
+                             capture_output=True, text=True, timeout=30, check=False).stdout
+        matches = list(re.finditer(r"CPU usage:\s*([\d.]+)% user,\s*([\d.]+)% sys,\s*([\d.]+)% idle", out))
+        m = matches[-1] if matches else None
         if not m:
             raise RuntimeError("cannot read CPU usage")
         u, s, i = (float(x) for x in m.groups())
         # monotone counters whose per-sample delta reproduces the percentages
-        self._acc = [a + b for a, b in zip(getattr(self, "_acc", [0, 0, 0]), [u * 100, s * 100, i * 100])]
+        self._acc = [a + b for a, b in zip(getattr(self, "_acc", [0, 0, 0]), [u * 100, s * 100, i * 100], strict=True)]
         return CpuTimes(int(self._acc[0]), int(self._acc[1]), int(self._acc[2]), 0)
 
     def taskpolicy(self, args: List[str]) -> Tuple[int, str]:
-        r = subprocess.run([TASKPOLICY] + args, capture_output=True, text=True, timeout=15)
+        r = subprocess.run([TASKPOLICY] + args, capture_output=True, text=True, timeout=15, check=False)
         return r.returncode, (r.stdout + r.stderr).strip()
 
 

@@ -29,7 +29,6 @@ from __future__ import annotations
 import argparse
 import json
 import subprocess
-import sys
 from pathlib import Path
 from typing import Any
 
@@ -50,7 +49,7 @@ def git_recent(root: Path, days: int) -> int:
         out = subprocess.run(
             ["git", "-C", str(root), "log", f"--since={days}.days", "--name-only",
              "--pretty=format:", "--", "."],
-            capture_output=True, text=True, timeout=30,
+            capture_output=True, text=True, timeout=30, check=False,
         )
         if out.returncode != 0:
             return 0

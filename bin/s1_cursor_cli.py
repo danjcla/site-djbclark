@@ -189,7 +189,7 @@ def open_store_readonly(session: Session) -> Iterator[sqlite3.Connection]:
                     ):
                         raise PermissionError(
                             "SQLite sidecar is outside the Cursor session allow-list"
-                        )
+                        ) from None
                     shutil.copyfile(
                         original,
                         copied

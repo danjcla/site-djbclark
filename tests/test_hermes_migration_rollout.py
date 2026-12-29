@@ -62,7 +62,7 @@ def test_rollout_toml_schema_three_hosts_no_internal_ids_and_validator():
     checks_by_id = {c["id"]: c for c in data["checks"]}
     assert "--stage pre-release" in checks_by_id["parity-pre-release"]["run"]
     assert "--stage post-cutover" in checks_by_id["parity-post-cutover"]["run"]
-    assert "--shortwave-delivery-receipts" in checks_by_id["parity-post-cutover"]["run"]
+    assert "--shortwave-delivery-receipts" not in checks_by_id["parity-post-cutover"]["run"]
     assert "--shortwave-deliveries" not in checks_by_id["parity-post-cutover"]["run"]
     assert check_ids.index("parity-post-cutover") < check_ids.index("resume-s1-ingest")
     # M-e: Basic Memory hold strictly bound to cleared 58cffb98 / 88829d69 & verification artifact SHA-256
@@ -871,7 +871,7 @@ def test_full_parity_blocks_every_adversary_candidate(tmp_path: Path):
     ))
     post_inputs = dict(
         stage="post-cutover", doctor_green_map=full_doc, mcp_tool_counts=full_mcp,
-        shortwave_receipts=shortwave, shortwave_receipt_root=bridge_root,
+        shortwave_receipts=None, shortwave_receipt_root=None,
         s1_boundary_receipt=full_s1, cron_receipts=full_cron_rec,
         cutover_started_at_utc=cutover_ts, activation_evidence=ready,
         pre_release_target=pre_target, enforce_freshness=True,
@@ -884,14 +884,20 @@ def test_full_parity_blocks_every_adversary_candidate(tmp_path: Path):
 
     r_post_ok = post_check()
     assert r_post_ok["ok"] is True, r_post_ok
-    assert any("source collection remains baseline red" in warning for warning in r_post_ok["warnings"])
-    assert post_check(shortwave_receipts=None)["ok"] is False
+    assert "9d3c911fc0c5@bigmac" not in cron_jobs_map
+    sw_enabled_tgt = json.loads(json.dumps(post_tgt))
+    sw_enabled_tgt["cron"]["jobs"]["9d3c911fc0c5"]["enabled"] = True
+    sw_enabled_tgt = base_mod.seal_receipt(sw_enabled_tgt)
+    assert any("9d3c911fc0c5" in gap for gap in post_check(target=sw_enabled_tgt)["gaps"])
+    r_sw_opt = post_check(shortwave_receipts=shortwave, shortwave_receipt_root=bridge_root)
+    assert r_sw_opt["ok"] is True, r_sw_opt
+    assert any("source collection remains baseline red" in warning for warning in r_sw_opt["warnings"])
     latest = shortwave["receipts"][-1]
     target_payload = bridge_root / "generations" / latest["generation_id"] / "latest.json"
     target_payload.chmod(0o644)
-    assert any("mode 0600" in gap for gap in post_check()["gaps"])
+    assert any("mode 0600" in gap for gap in post_check(shortwave_receipts=shortwave, shortwave_receipt_root=bridge_root)["gaps"])
     target_payload.chmod(0o600)
-    assert post_check()["ok"]
+    assert post_check(shortwave_receipts=shortwave, shortwave_receipt_root=bridge_root)["ok"]
     assert any(
         "must match the verified readiness evidence" in gap
         for gap in post_check(cutover_started_at_utc=None)["gaps"]
@@ -1322,9 +1328,16 @@ def test_endpoints_dashboard_signing_secret_status_and_litellm_gate(tmp_path: Pa
             elif self.path == "/api/sessions":
                 self.send_response(401)
                 self.end_headers()
-            elif self.path == "/api/auth/oauth/login":
+            elif self.path == "/auth/login?provider=nous":
                 self.send_response(302)
-                self.send_header("Location", f"https://portal.nousresearch.com/auth?redirect_uri=http://127.0.0.1:{port}/api/auth/oauth/callback")
+                self.send_header("Location", f"https://portal.nousresearch.com/auth?redirect_uri=http://127.0.0.1:{port}/auth/callback")
+                self.end_headers()
+            elif self.path == "/custom/oauth/login":
+                self.send_response(302)
+                self.send_header("Location", f"https://portal.nousresearch.com/auth?redirect_uri=http://127.0.0.1:{port}/auth/callback")
+                self.end_headers()
+            elif self.path == "/api/auth/oauth/login":
+                self.send_response(401)
                 self.end_headers()
             elif self.path == "/v1/models":
                 if self.headers.get("Authorization") != f"Bearer {gate_tok}":
@@ -1372,7 +1385,49 @@ def test_endpoints_dashboard_signing_secret_status_and_litellm_gate(tmp_path: Pa
 
         dash_res = ep_mod.check_dashboard_endpoint(f"http://127.0.0.1:{port}", signing_sec, expected_public_url=f"http://127.0.0.1:{port}")
         assert dash_res["ok"] is True and dash_res["manual_login_receipt_required"] is True
+        assert dash_res["oauth_login_path"] == "/auth/login?provider=nous"
         assert signing_sec not in json.dumps(dash_res)
+
+        # Mismatched expected_public_url host fails redirect_uri validation.
+        mismatch_res = ep_mod.check_dashboard_endpoint(f"http://127.0.0.1:{port}", signing_sec, expected_public_url=f"http://100.113.53.87:{port}")
+        assert mismatch_res["ok"] is False and mismatch_res["oauth_redirect_ok"] is False
+
+        # Legacy /api/auth/oauth/login returns 401 on mock server; --oauth-login-path override works cleanly via CLI.
+        from unittest import mock
+        import contextlib, io
+        clean_env = {k: v for k, v in os.environ.items() if k != "HERMES_HOST"}
+        clean_env.update({
+            "HERMES_MCP_TOKEN": mcp_tok,
+            "HERMES_DASHBOARD_BASIC_AUTH_SECRET": signing_sec,
+            "HERMES_ENDPOINTS_NO_SECRETSPEC": "1",
+        })
+        with mock.patch.dict(os.environ, clean_env, clear=True), mock.patch.object(ep_mod.shutil, "which", return_value="/usr/bin/sudo-secretspec"):
+            buf_ok = io.StringIO()
+            with contextlib.redirect_stdout(buf_ok):
+                rc_ok = ep_mod.main([
+                    "--mcp-url", f"http://127.0.0.1:{port}/hermes-mcp/mcp",
+                    "--dashboard-url", f"http://127.0.0.1:{port}",
+                    "--expected-public-url", f"http://127.0.0.1:{port}",
+                    "--oauth-login-path", "/custom/oauth/login",
+                    "--skip-host-match",
+                ])
+            cli_ok = json.loads(buf_ok.getvalue())
+            assert rc_ok == 0 and cli_ok["dashboard"]["ok"] is True
+            assert cli_ok["dashboard"]["oauth_login_path"] == "/custom/oauth/login"
+            assert mcp_tok not in buf_ok.getvalue() and signing_sec not in buf_ok.getvalue()
+
+            buf_legacy = io.StringIO()
+            with contextlib.redirect_stdout(buf_legacy):
+                rc_legacy = ep_mod.main([
+                    "--mcp-url", f"http://127.0.0.1:{port}/hermes-mcp/mcp",
+                    "--dashboard-url", f"http://127.0.0.1:{port}",
+                    "--expected-public-url", f"http://127.0.0.1:{port}",
+                    "--oauth-login-path", "/api/auth/oauth/login",
+                    "--skip-host-match",
+                ])
+            cli_legacy = json.loads(buf_legacy.getvalue())
+            assert rc_legacy == 1 and cli_legacy["dashboard"]["oauth_login_status"] == 401
+            assert cli_legacy["dashboard"]["oauth_redirect_ok"] is False
 
         # Short signing secret (<48B) fails!
         short_res = ep_mod.check_dashboard_endpoint(f"http://127.0.0.1:{port}", base64.b64encode(b"short").decode(), expected_public_url=f"http://127.0.0.1:{port}")
@@ -1460,5 +1515,53 @@ def test_runtime_churn_waiver_live_gateway_is_post_cutover_only_and_bounded(tmp_
         if allowed != "request_count":
             assert allowed in gaps("staged", "operator ruling"), allowed
     for still_closed in ("mismatch on target: config.yaml", "missing ~/.hermes entry on target: gateway_state.json",
-                         "cron/output/lost/1.md", "profiles/a/b/state.db", "last_status"):
+                         "cron/output/lost/1.md", "profiles/a/b/state.db"):
         assert still_closed in waived, still_closed
+    assert "last_status" not in waived
+    assert "last_status" in strict
+    assert "last_status" in gaps("staged", "operator ruling")
+
+
+def test_post_cutover_live_churn_waives_signal_account_db_only_when_hardened_and_waived():
+    parity_mod = _load_script("hermes-migrate-parity")
+
+    def snap(host, sig, phase=None):
+        return parity_mod.seal_receipt({
+            "phase": phase or ("final-source" if host == "bigmac" else "post-cutover"),
+            "bailian": {"present": True},
+            "schema": 4,
+            "hostname": host,
+            "run_id": "sig-live",
+            "platform": "nixos",
+            "tree_manifest": {"config.yaml": {"sha256": "a" * 64, "mode": "0600", "type": "file", "owner_class": "self"}},
+            "sensitive_file_modes": {},
+            "git_worktree": {"is_git_repo": False},
+            "listeners_probe_ok": True,
+            "listeners_meta": {"ports": {}},
+            "auth": {"present": False},
+            "config": {"present": False},
+            "cron": {"jobs": {}},
+            "sqlite_dbs": {},
+            "signal_state": sig,
+        })
+
+    base = snap("bigmac", {"present": True, "dir_mode": "0700", "files": {"data/611541.d/account.db": {"sha256": "a" * 64, "size": 100, "mode": "0600"}}})
+    tgt_ok = snap("vps-hub", {"present": True, "dir_mode": "0700", "files": {"data/611541.d/account.db": {"sha256": "b" * 64, "size": 120, "mode": "0600"}}})
+    tgt_pre = snap("vps-hub", {"present": True, "dir_mode": "0700", "files": {"data/611541.d/account.db": {"sha256": "b" * 64, "size": 120, "mode": "0600"}}}, phase="pre-release")
+    tgt_bad_mode = snap("vps-hub", {"present": True, "dir_mode": "0700", "files": {"data/611541.d/account.db": {"sha256": "b" * 64, "size": 120, "mode": "0644"}}})
+    tgt_empty = snap("vps-hub", {"present": True, "dir_mode": "0700", "files": {"data/611541.d/account.db": {"sha256": "b" * 64, "size": 0, "mode": "0600"}}})
+    parity_mod._validated_activation = lambda *_: parity_mod._parse_iso_utc("2026-12-24T12:00:00+00:00")
+
+    def run(tgt, stage, reason):
+        return parity_mod.check_parity(
+            base, tgt, manifest_keys=set(), platform_transforms={}, stage=stage,
+            require_external_parity=False, require_external_inventory=False, waive_runtime_churn=reason,
+        )
+
+    waived_res = run(tgt_ok, "post-cutover", "operator ruling")
+    assert "Signal linked-device file missing or mismatch on target: data/611541.d/account.db" not in waived_res["gaps"]
+    assert waived_res["waivers"]["runtime_churn"]["live_gateway"]["waived_signal_account_db"] == ["data/611541.d/account.db"]
+    assert "Signal linked-device file missing or mismatch on target: data/611541.d/account.db" in run(tgt_ok, "post-cutover", None)["gaps"]
+    assert "Signal linked-device file missing or mismatch on target: data/611541.d/account.db" in run(tgt_pre, "pre-release", "operator ruling")["gaps"]
+    assert "Signal linked-device file missing or mismatch on target: data/611541.d/account.db" in run(tgt_bad_mode, "post-cutover", "operator ruling")["gaps"]
+    assert "Signal linked-device file missing or mismatch on target: data/611541.d/account.db" in run(tgt_empty, "post-cutover", "operator ruling")["gaps"]

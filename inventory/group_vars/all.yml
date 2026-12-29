@@ -132,6 +132,9 @@ site_tailnet_ipv4:
 
 # S1 evidence ingest every 15 min on the :07/:22/:37/:52 clock (com.djbclark.s1-ingest; phase starts 12:07am); enabled 2026-10-13 after the R1 index and CAS pack migrations.
 site_agents_s1_ingest_enabled: true
+site_agents_s1_ingest_hermes_source_mode: remote
+site_agents_s1_ingest_hermes_source_host: vps-hub
+site_agents_hermes_m6_active: true
 
 # Keep control_node memory installs on the renamed private companion.
 stayturgid_ops_memory_target: /Users/djbclark/ops/site-private-djbclark/memory

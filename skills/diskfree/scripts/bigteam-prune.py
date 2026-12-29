@@ -84,7 +84,7 @@ def git(d, *a, timeout=120, stdin=None):
     cmd = ["git", "-c", "status.showUntrackedFiles=all", "-c", "core.fsmonitor=false", "-C", str(d), *a]
     try:
         r = subprocess.run(cmd, capture_output=True, text=True, errors="surrogateescape", timeout=timeout, env=git_env(),
-                           input=stdin, stdin=None if stdin is not None else subprocess.DEVNULL)
+                           input=stdin, stdin=None if stdin is not None else subprocess.DEVNULL, check=False)
         return r.returncode, r.stdout
     except subprocess.TimeoutExpired:
         return 124, ""
@@ -246,7 +246,7 @@ def non_commit_ids(c, ids):
     lines = out.splitlines()
     if rc or len(lines) != len(ids):
         return None
-    return [i for i, ln in zip(ids, lines) if ln.strip() != "commit"]
+    return [i for i, ln in zip(ids, lines, strict=True) if ln.strip() != "commit"]
 
 
 def _log_file_ids(p, ids):
@@ -312,7 +312,7 @@ def ignored_ok(c, rel):
         raise e
 
     try:
-        for root, dirs, files in os.walk(p, onerror=fail):
+        for _root, dirs, files in os.walk(p, onerror=fail):
             if ".git" in dirs or ".git" in files:
                 return False
             if "HEAD" in files and "objects" in dirs and "refs" in dirs:
@@ -358,7 +358,7 @@ def ssh_real_host(host, user=None, port=None):
     missing, failing, timing out or printing no hostname), which keeps the checkout."""
     cmd = ["ssh", "-G"] + (["-l", user] if user else []) + (["-p", str(port)] if port else []) + ["--", host]
     try:
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=10, env=git_env(), stdin=subprocess.DEVNULL)
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=10, env=git_env(), stdin=subprocess.DEVNULL, check=False)
     except (OSError, subprocess.TimeoutExpired):
         return None
     if r.returncode:
@@ -803,7 +803,7 @@ def size_kb(c):
     checkouts that are about to be removed: the size is informational and nothing depends on it."""
     try:
         r = subprocess.run(["nice", "-n", "19", "dust", "-d", "0", "-o", "b", "-j", str(c)], capture_output=True, text=True,
-                           timeout=120, cwd=tempfile.gettempdir(), stdin=subprocess.DEVNULL)
+                           timeout=120, cwd=tempfile.gettempdir(), stdin=subprocess.DEVNULL, check=False)
         if r.returncode:
             return 0
         size = json.loads(r.stdout[r.stdout.index("{"):])["size"]
@@ -832,12 +832,12 @@ def main():
         for c in checkouts(d):
             ok, why = safe(c)
             (plan if ok else kept).append((c, d, size_kb(c) if ok else 0, why))
-    for c, d, size, why in plan:
+    for c, d, size, _why in plan:
         ok, res = remove(c, d, baseline) if apply else (True, "would remove")
         if ok and apply:
             freed += size
         print(f"{'REMOVED' if apply and ok else ('KEPT' if apply else 'PLAN')} {size/1024:7.1f} MB {c} ({res})")
-    for c, d, size, why in kept:
+    for c, _d, _size, why in kept:
         print(f"KEEP    {'':>10} {c} ({why})")
     print(f"{'freed' if apply else 'would free'}: {freed/1048576 if apply else sum(p[2] for p in plan)/1048576:.2f} GB; kept {len(kept)} checkout(s)")
     if lock is not None:
