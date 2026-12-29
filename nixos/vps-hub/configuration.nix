@@ -59,6 +59,7 @@
   time.timeZone = "UTC";
   services.hermesMigration = {
     enable = true;
+    isolateRuntime = true;
     tailnetAddress = "100.82.208.87";
   };
   networking.useDHCP = false;
