@@ -138,6 +138,9 @@ _TRUNCATED_TOKEN_PREFIX_RE = re.compile(
     rf"|{_SLASH}services{_SLASH}T|{_SLASH}webhooks{_SLASH}|{_SLASH}hooks{_SLASH}catch{_SLASH}"
 )
 _URL_SCHEME_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]{0,15}:(?://|\\/\\/|\\\\/\\\\/)")
+_URL_AUTH_START_RE = re.compile(
+    _URL_SCHEME_RE.pattern + r"""|(?:^|(?<=[\s="'(\[,]))//"""
+)
 _URL_AUTH_HARD_STOP = frozenset(" \t\r\n/?#\"'<>")
 _URL_AUTH_SOFT_STOP = frozenset(",;)")
 _PLACEHOLDERS = frozenset(
@@ -859,7 +862,7 @@ def _scan_url_auth_end(text: str, auth_start: int) -> int:
 def _redact_url_userinfo(text: str, *, raw_truncated: bool = False) -> str:
     out: list[str] = []
     pos = 0
-    while (m := _URL_SCHEME_RE.search(text, pos)) is not None:
+    while (m := _URL_AUTH_START_RE.search(text, pos)) is not None:
         auth_start = m.end()
         auth_end = _scan_url_auth_end(text, auth_start)
         at = text.rfind("@", auth_start, auth_end)
