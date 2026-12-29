@@ -1045,3 +1045,41 @@ def test_shared_bridge_masks_vendor_value_before_final_truncation() -> None:
         mock.call("input", max_len=None, single_line=True),
         mock.call("[REDACTED]", max_len=8, single_line=True),
     ]
+
+
+@pytest.mark.parametrize("standalone", [False, True])
+def test_bridge_assignment_masks_in_both_modes(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path, standalone: bool
+) -> None:
+    module = _load_bridge_without_shared(monkeypatch, tmp_path) if standalone else bridge
+    for key in ("session", "code", "state", "password"):
+        benign = r'{"' + key + r'":"example\"trailing"}'
+        output = module.sanitize_diagnostic(benign)
+        assert "example" not in output and "trailing" not in output
+        assert "[REDACTED]" in output
+
+
+def test_duplicate_content_type_is_invalid() -> None:
+    from email.message import Message
+
+    headers = Message()
+    headers.add_header("Content-Type", "text/plain")
+    headers.add_header("content-type", "text/plain")
+    assert bridge._validate_and_collect_request_headers(headers) == (
+        None,
+        "duplicate Content-Type header",
+    )
+
+
+def test_head_error_has_no_response_body() -> None:
+    srv, t, port = _start_server()
+    try:
+        head, body = _split_http(
+            _raw_http(port, b"HEAD /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+        )
+        assert " 501 " in head.splitlines()[0]
+        assert not body
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        t.join(timeout=2)

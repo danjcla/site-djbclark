@@ -219,6 +219,9 @@ _FALLBACK_KV_KEY_RE = re.compile(
     r"(?<![A-Za-z0-9_-])([A-Za-z0-9_-]{1,64})((?:\\?[\"'])?[ ]?[:=][ ]?)"
 )
 _FALLBACK_KV_VALUE_RE = re.compile(
+    r'"(?:[^"\x5c]|\x5c.)*(?:"|\x5c?$)'
+    r"|'(?:[^'\x5c]|\x5c.)*(?:'|\x5c?$)"
+    r"|"
     r"\\?\"(?:[^\"\\]|\\(?!\"))*(?:\\?\")?"
     r"|\\?'(?:[^'\\]|\\(?!'))*(?:\\?')?"
     r"|(?:[A-Za-z]{3,10}[ ])?[^\s\"',;&\\]+"
@@ -424,6 +427,7 @@ def sanitize_diagnostic(value: Any, *, max_len: int | None = None) -> str:
     if shared is None:
         return _fallback_sanitize_diagnostic(value, max_len=max_len)
     out = shared(_bounded_diagnostic_text(value), max_len=None, single_line=True)
+    out = _fallback_scrub_assignments(out)
     if "xai-" in out:
         out = _XAI_MASK_RE.sub(_REDACTED, out)
     if max_len is not None and len(out) > max_len:
@@ -1105,6 +1109,7 @@ def _validate_and_collect_request_headers(
     total_bytes = 0
     cl_values: list[str] = []
     te_seen = False
+    content_type_seen = False
     for k, v in raw_items:
         if type(k) is not str or type(v) is not str:
             return None, "invalid header type"
@@ -1122,6 +1127,10 @@ def _validate_and_collect_request_headers(
             cl_values.append(v.strip())
         elif lk == "transfer-encoding":
             te_seen = True
+        elif lk == "content-type":
+            if content_type_seen:
+                return None, "duplicate Content-Type header"
+            content_type_seen = True
 
     if te_seen and cl_values:
         return None, "conflicting Transfer-Encoding and Content-Length"
@@ -1454,7 +1463,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Connection", "close")
         self.end_headers()
-        self.wfile.write(data)
+        if self.command != "HEAD":
+            self.wfile.write(data)
         self.close_connection = True
 
     def send_error(
