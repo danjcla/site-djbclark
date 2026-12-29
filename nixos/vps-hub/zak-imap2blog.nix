@@ -60,6 +60,39 @@ let
     locations."/".tryFiles = "$uri $uri/ =404";
   };
 
+  # Old MediaWiki URLs (/wiki/..., /w/index.php?title=..., /index.php?title=...)
+  # redirect to the matching imap2blog page; anything else under them goes home.
+  wikiRedirects = ''
+    location = /wiki { return 301 /; }
+    location = /wiki/ { return 301 /; }
+    location = /wiki/Main_Page { return 301 /; }
+    location = /wiki/Maynard-area_Chess_Club { return 301 /; }
+    location = /wiki/Maynard-area_Chess_Club/ { return 301 /; }
+    location = /wiki/Maynard-area_Chess_Club/Accounting { return 301 /1798560480_Accounting_history_g1_180008.html; }
+    location = /wiki/Maynard-area_Chess_Club/Clocks_HOWTO { return 301 /1767020580_Chess_clocks_HOWTO_g2_200004.html; }
+    location = /wiki/Maynard-area_Chess_Club/Donate { return 301 /1767020640_Donations_g1_200005.html; }
+    location = /wiki/Maynard-area_Chess_Club/KidsChess5x6 { return 301 /1798560360_Chess_variants_for_kids_g1_180006.html; }
+    location = /wiki/Maynard-area_Chess_Club/Organizing_Notes { return 301 /1798560420_Organizing_notes_g1_180007.html; }
+    location = /wiki/Area { return 301 /1798560540_Area_g1_180009.html; }
+    location = /wiki/Category:Area { return 301 /1798560540_Area_g1_180009.html; }
+    location ^~ /wiki/Area/ { return 301 /1798560540_Area_g1_180009.html; }
+    location = /wiki/File:KidsChess5x6.pdf { return 301 /media/KidsChess5x6.pdf; }
+    location = /wiki/File:Chess-Flyer-4x6-v7.png { return 301 /media/Chess-Flyer-4x6-v7.png; }
+    location = /wiki/File:Maynard_Chess_Club_Flyer.jpg { return 301 /media/Maynard_Chess_Club_Flyer.jpg; }
+    location = /wiki/File:Chess_Club_Donations_Begging.jpg { return 301 /media/Chess_Club_Donations_Begging.jpg; }
+    location = /wiki/File:Avery5520_Return_Address_Labels.pdf { return 301 /media/Avery5520_Return_Address_Labels.pdf; }
+    location = /wiki/File:Avery5520_Area_Community_B-Board_Requests.pdf { return 301 /media/Avery5520_Area_Community_B-Board_Requests.pdf; }
+    location ^~ /wiki/ { return 301 /; }
+    location ~ ^/(w/)?index\.php$ {
+      if ($arg_title = "") { return 301 /; }
+      rewrite ^ /wiki/$arg_title? permanent;
+    }
+  '';
+
+  prodHost = staticHost "prod" // {
+    extraConfig = wikiRedirects;
+  };
+
   # Per-user build tools: only esekla's login profile gets them.
   eseklaTools = pkgs.buildEnv {
     name = "esekla-build-tools";
@@ -193,7 +226,7 @@ in
     virtualHosts = {
       ${devHost} = staticHost "dev";
     }
-    // lib.genAttrs prodHosts (_: staticHost "prod")
+    // lib.genAttrs prodHosts (_: prodHost)
     // {
       # Bare loopback URLs (no Host header, no /etc/hosts): 127.0.0.1:8088 is the dev site and
       # 127.0.0.1:8089 the prod site, each the default server on its port. The Host-based names
@@ -201,7 +234,7 @@ in
       "maynardchess-dev-loopback" = staticHost "dev" // {
         default = true;
       };
-      "maynardchess-prod-loopback" = staticHost "prod" // {
+      "maynardchess-prod-loopback" = prodHost // {
         default = true;
         listen = [
           {
