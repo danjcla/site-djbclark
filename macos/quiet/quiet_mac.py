@@ -120,7 +120,8 @@ Version """
 
 _DEFAULT_SUBPROCESS_TIMEOUT_S = 20.0
 _MAX_SUBPROCESS_TIMEOUT_S = 86400.0
-_INTERACTIVE_SUBPROCESS_TIMEOUT_S = 300.0
+# Allow the default 600-second approval window plus queue/command time.
+_INTERACTIVE_SUBPROCESS_TIMEOUT_S = 900.0
 _DEFAULT_SUBPROCESS_MAX_BYTES = 4 * 1024 * 1024
 _KILL_GRACE_S = 1.0
 
@@ -1262,14 +1263,32 @@ def _run_bounded(
         stdin=stdin_opt,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
-        start_new_session=True,
+        start_new_session=not inherit_stdin,
         close_fds=True,
         env=env,
     )
+
+    def cleanup() -> None:
+        if not inherit_stdin:
+            _terminate_and_reap(proc)
+            return
+        # Interactive children share the foreground group to access /dev/tty.
+        # Signal only the directly managed child, never the calling shell's group.
+        for send, wait_s in ((proc.terminate, _KILL_GRACE_S), (proc.kill, 2.0)):
+            try:
+                send()
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=wait_s)
+                return
+            except (subprocess.TimeoutExpired, OSError):
+                pass
+
     stdout_pipe = proc.stdout
     stderr_pipe = proc.stderr
     if stdout_pipe is None or stderr_pipe is None:
-        _terminate_and_reap(proc)
+        cleanup()
         if stdout_pipe is not None:
             stdout_pipe.close()
         if stderr_pipe is not None:
@@ -1291,7 +1310,7 @@ def _run_bounded(
         while selector.get_map():
             remaining_s = deadline - time.monotonic()
             if remaining_s <= 0.0:
-                _terminate_and_reap(proc)
+                cleanup()
                 reaped = True
                 raise subprocess.TimeoutExpired(
                     cmd,
@@ -1321,7 +1340,7 @@ def _run_bounded(
                     continue
                 total_bytes += len(chunk)
                 if total_bytes > max_bytes:
-                    _terminate_and_reap(proc)
+                    cleanup()
                     reaped = True
                     raise OSError(
                         errno.EFBIG, f"subprocess output exceeded {max_bytes} bytes"
@@ -1332,7 +1351,7 @@ def _run_bounded(
                     err_chunks.append(chunk)
         remaining_s = deadline - time.monotonic()
         if remaining_s <= 0.0:
-            _terminate_and_reap(proc)
+            cleanup()
             reaped = True
             raise subprocess.TimeoutExpired(
                 cmd,
@@ -1347,7 +1366,7 @@ def _run_bounded(
         try:
             rc = proc.wait(timeout=remaining_s)
         except subprocess.TimeoutExpired as exc:
-            _terminate_and_reap(proc)
+            cleanup()
             reaped = True
             raise subprocess.TimeoutExpired(
                 cmd,
@@ -1362,7 +1381,7 @@ def _run_bounded(
         reaped = True
     except BaseException:
         if not reaped:
-            _terminate_and_reap(proc)
+            cleanup()
         raise
     finally:
         if selector is not None:
@@ -1385,6 +1404,18 @@ def _run_bounded(
         stdout=b"".join(out_chunks).decode("utf-8", errors="replace"),
         stderr=b"".join(err_chunks).decode("utf-8", errors="replace"),
     )
+
+
+def _run_interactive(argv: list[str]) -> subprocess.CompletedProcess[str]:
+    """Keep normal terminal authentication and report a bounded timeout."""
+    try:
+        return _run_bounded(
+            argv, timeout=_INTERACTIVE_SUBPROCESS_TIMEOUT_S, inherit_stdin=True
+        )
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess(
+            argv, 124, stdout="", stderr="administrator command timed out"
+        )
 
 
 def _echo_bounded_output(result: subprocess.CompletedProcess[str]) -> None:
@@ -2324,7 +2355,6 @@ def _write_if_changed(path: Path, data: bytes, mode: int | None = None) -> bool:
             if stat.S_IMODE(st.st_mode) != mode:
                 os.fchmod(fd, mode)
                 os.fsync(fd)
-                return True
         finally:
             if fd != -1:
                 os.close(fd)
@@ -2837,10 +2867,8 @@ def ensure_plocate() -> int:
         return 1
     brew_path = _validate_abs_path_str(brew, "brew")
     try:
-        result = _run_bounded(
+        result = _run_interactive(
             [*_sudo_prefix(), brew_path, "services", "start", "plocate"],
-            timeout=_INTERACTIVE_SUBPROCESS_TIMEOUT_S,
-            inherit_stdin=True,
         )
         _echo_bounded_output(result)
     except (OSError, subprocess.TimeoutExpired) as exc:
@@ -3230,7 +3258,7 @@ def cmd_install() -> int:
             "root helper: a dialog will ask to install it. Click Allow.\n"
             "Touch ID works. Enter and Esc do not decide."
         )
-        root = _run_bounded(
+        root = _run_interactive(
             [
                 *_sudo_prefix(fresh=True),
                 python,
@@ -3239,8 +3267,6 @@ def cmd_install() -> int:
                 "--user",
                 user,
             ],
-            timeout=_INTERACTIVE_SUBPROCESS_TIMEOUT_S,
-            inherit_stdin=True,
         )
         _echo_bounded_output(root)
         root_rc = root.returncode
@@ -3321,10 +3347,8 @@ def cmd_system_flags() -> int:
     rc, out = run_root_helper(False)
     if rc != 0:
         print(out or "sudo -n failed; asking with a dialog")
-        asked = _run_bounded(
+        asked = _run_interactive(
             [*_sudo_prefix(), str(HELPER)],
-            timeout=_INTERACTIVE_SUBPROCESS_TIMEOUT_S,
-            inherit_stdin=True,
         )
         rc = asked.returncode
         if asked.stdout:
@@ -3443,10 +3467,10 @@ def _enable_user(uid: int) -> None:
         _run(["launchctl", "enable", target])
 
 
-def remove_root_files() -> None:
+def remove_root_files() -> int:
     if not HELPER.exists() and not SUDOERS.exists():
-        return
-    _run_bounded(
+        return 0
+    result = _run_interactive(
         [
             *_sudo_prefix(fresh=True),
             "/bin/rm",
@@ -3457,9 +3481,11 @@ def remove_root_files() -> None:
             str(HELPER_REVERT),
             str(ROOT_LIB / "daemons.tsv"),
         ],
-        timeout=_INTERACTIVE_SUBPROCESS_TIMEOUT_S,
-        inherit_stdin=True,
     )
+    if result.returncode != 0:
+        _echo_bounded_output(result)
+        print("quiet-mac: root files may remain installed", file=sys.stderr)
+    return result.returncode
 
 
 def cmd_uninstall(continue_jobs: bool = True) -> int:
@@ -3468,13 +3494,13 @@ def cmd_uninstall(continue_jobs: bool = True) -> int:
     if continue_jobs and uid == os.getuid():
         _continue_policy(uid)
     bootout_agent(LABEL_THAW)
-    remove_root_files()
+    remove_rc = remove_root_files()
     dest = libexec_dir()
     if dest.exists() or dest.is_symlink():
         _rmtree_pinned(dest)
     print("uninstall: agents removed. Disable flags were left set.")
     print("Without the fixer, launchd will start those daemons again on demand.")
-    return 0
+    return remove_rc
 
 
 def pause_site_apple_daemons() -> str:
@@ -3488,6 +3514,11 @@ def pause_site_apple_daemons() -> str:
         text = _read_regular_text(path, max_bytes=256 * 1024)
     except FileNotFoundError:
         return "no site apple-daemons rule"
+    except (OSError, ValueError) as exc:
+        return (
+            "site apple-daemons rule not changed; watchdog may still be enabled: "
+            + _sanitize_log_message(str(exc))
+        )
     new, note = disable_toml_service(text, "apple-daemons")
     if note == "already":
         return f"site apple-daemons already disabled ({path})"
@@ -3593,24 +3624,27 @@ def cmd_factory() -> int:
         "Spotlight indexing on, and remove the Apple Intelligence profile.\n"
         "Click Allow. Touch ID works. Enter and Esc do not decide."
     )
-    root = _run_bounded(
+    root = _run_interactive(
         [
             *_sudo_prefix(),
             agent_python(),
             str(Path(__file__).resolve()),
             "--factory-root",
         ],
-        timeout=_INTERACTIVE_SUBPROCESS_TIMEOUT_S,
-        inherit_stdin=True,
     )
     _echo_bounded_output(root)
+    if root.returncode != 0:
+        print("factory: root restore incomplete; root helpers left installed", file=sys.stderr)
+        return root.returncode
     bootout_agent(LABEL_THAW)
-    remove_root_files()
+    remove_rc = remove_root_files()
+    if remove_rc != 0:
+        return remove_rc
     print(
         "factory: quiet-mac agents removed. Disable flags were enabled.\n"
         "File name search is still: plocate -i NAME"
     )
-    return 0 if root.returncode == 0 else root.returncode
+    return 0
 
 
 def cmd_revert() -> int:
@@ -3630,7 +3664,9 @@ def cmd_revert() -> int:
     elif root_out:
         print(root_out)
     bootout_agent(LABEL_THAW)
-    remove_root_files()
+    remove_rc = remove_root_files()
+    if remove_rc != 0:
+        return remove_rc
     print("revert: flags enabled, frozen jobs continued, quiet-mac removed.")
     return 0 if root_rc == 0 else 1
 

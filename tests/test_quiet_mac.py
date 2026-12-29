@@ -1439,5 +1439,52 @@ class SelectorSetupCleanupTests(unittest.TestCase):
         proc.stderr.close.assert_called_once()
 
 
+class InteractiveReviewRegressionTests(unittest.TestCase):
+    def test_interactive_cleanup_preserves_terminal_and_signals_only_child(self):
+        proc = mock.Mock()
+        with (
+            mock.patch.object(qm.subprocess, "Popen", return_value=proc) as spawn,
+            mock.patch.object(qm.selectors, "DefaultSelector", side_effect=OSError),
+            mock.patch.object(qm, "_terminate_and_reap") as reap_group,
+            self.assertRaises(OSError),
+        ):
+            qm._run_bounded(["/bin/true"], timeout=1, inherit_stdin=True)
+        self.assertFalse(spawn.call_args.kwargs["start_new_session"])
+        self.assertIsNone(spawn.call_args.kwargs["stdin"])
+        reap_group.assert_not_called()
+        proc.terminate.assert_called_once()
+        proc.wait.assert_called_once()
+        proc.kill.assert_not_called()
+
+    def test_approval_timeout_is_reported_without_partial_output(self):
+        cmd = ["/bin/true"]
+        with mock.patch.object(
+            qm, "_run_bounded",
+            side_effect=subprocess.TimeoutExpired(cmd, 900, stderr="discard me"),
+        ) as run:
+            result = qm._run_interactive(cmd)
+        self.assertGreater(run.call_args.kwargs["timeout"], 600)
+        self.assertTrue(run.call_args.kwargs["inherit_stdin"])
+        self.assertEqual(result.returncode, 124)
+        self.assertEqual(result.stderr, "administrator command timed out")
+
+    def test_unreadable_optional_watchdog_rule_is_left_alone(self):
+        with (
+            mock.patch.object(qm, "_read_regular_text", side_effect=ValueError("not regular")),
+            mock.patch.object(qm, "_atomic_write_bytes") as write,
+        ):
+            self.assertIn("watchdog may still be enabled", qm.pause_site_apple_daemons())
+        write.assert_not_called()
+
+    def test_mode_repair_does_not_signal_content_change(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp).resolve() / "agent.plist"
+            path.write_bytes(b"fixed bytes")
+            path.chmod(0o644)
+            self.assertFalse(qm._write_if_changed(path, b"fixed bytes", 0o600))
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+            self.assertTrue(qm._write_if_changed(path, b"changed bytes", 0o600))
+
+
 if __name__ == "__main__":
     unittest.main()
