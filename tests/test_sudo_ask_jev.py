@@ -1168,5 +1168,35 @@ class SanitizerDelegationAndFallbackTests(unittest.TestCase):
                 self.assertLessEqual(len(out), 128)
 
 
+class SelectorSetupCleanupTests(unittest.TestCase):
+    def test_reaps_group_after_leader_exits(self):
+        proc = mock.Mock()
+        proc.pid = 2**28
+        proc.poll.return_value = 0
+        with mock.patch.object(jev.os, "killpg") as killpg:
+            jev._kill_and_reap_group(proc)
+        self.assertEqual(
+            killpg.call_args_list,
+            [
+                mock.call(proc.pid, jev.signal.SIGTERM),
+                mock.call(proc.pid, jev.signal.SIGKILL),
+            ],
+        )
+
+    def test_selector_failure_reaps_group_and_closes_pipes(self):
+        proc = mock.Mock()
+        with (
+            mock.patch.object(jev.subprocess, "Popen", return_value=proc),
+            mock.patch.object(jev.selectors, "DefaultSelector", side_effect=OSError),
+            mock.patch.object(jev, "_kill_and_reap_group") as reap,
+            self.assertRaises(OSError),
+        ):
+            jev._run_bounded_subprocess(["/bin/true"], input_bytes=b"", timeout_s=1)
+        reap.assert_called_once_with(proc)
+        proc.stdin.close.assert_called_once()
+        proc.stdout.close.assert_called_once()
+        proc.stderr.close.assert_called_once()
+
+
 if __name__ == "__main__":
     unittest.main()

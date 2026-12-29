@@ -1214,8 +1214,6 @@ def _can_signal_process_group(pid: object) -> bool:
 
 
 def _kill_and_reap_group(proc: subprocess.Popen[bytes]) -> None:
-    if proc.poll() is not None:
-        return
     pid = getattr(proc, "pid", None)
     try:
         if _can_signal_process_group(pid) and type(pid) is int:
@@ -1226,7 +1224,6 @@ def _kill_and_reap_group(proc: subprocess.Popen[bytes]) -> None:
         pass
     try:
         proc.wait(timeout=0.15)
-        return
     except subprocess.TimeoutExpired:
         pass
     try:
@@ -1291,7 +1288,7 @@ def _run_bounded_subprocess(
         _kill_and_reap_group(proc)
         raise OSError("subprocess pipes unavailable")
 
-    sel = selectors.DefaultSelector()
+    sel: selectors.BaseSelector | None = None
     deadline = time.monotonic() + timeout_valid
     in_view = memoryview(input_bytes)
     in_offset = 0
@@ -1301,6 +1298,7 @@ def _run_bounded_subprocess(
     killed = False
 
     try:
+        sel = selectors.DefaultSelector()
         os.set_blocking(stdin.fileno(), False)
         os.set_blocking(stdout.fileno(), False)
         os.set_blocking(stderr.fileno(), False)
@@ -1378,13 +1376,15 @@ def _run_bounded_subprocess(
             _kill_and_reap_group(proc)
             raise
         return rc, b"".join(out_chunks), b"".join(err_chunks)
+    except BaseException:
+        if not killed:
+            _kill_and_reap_group(proc)
+        raise
     finally:
-        sel.close()
+        _close_quietly(sel)
         _close_quietly(stdin)
         _close_quietly(stdout)
         _close_quietly(stderr)
-        if not killed and proc.poll() is None:
-            _kill_and_reap_group(proc)
 
 
 def transport(state_text: str, max_ms: int) -> object:
