@@ -10,22 +10,12 @@ Hetzner host, vps-primary, is retired from active service.
 2. The host's `system.autoUpgrade` pulls
    `github:djbclark/site-djbclark/deploy-vps-hub?dir=nixos#vps-hub` (this repo is
    public, so no credentials) every night at 04:00 UTC (plus a random delay of up to 45 min).
-3. **`deploy-vps-hub` is a promotion branch**, not `master`. Many agents commit to
-   `master`, and an unattended host that also reboots itself must not run whatever landed
-   there. A config change reaches the host only when someone moves the branch:
-
-   ```bash
-   git push origin master:deploy-vps-hub     # promote
-   ssh vps-hub-root systemctl start nixos-upgrade # apply now (else the 04:00 run applies it); root only for this step
-   ```
-
-   It is a fast-forward as long as nobody commits to the branch directly; do not.
+3. **`deploy-vps-hub` is the promotion branch.** The nightly upgrade reads it. For
+   an approved manual activation, follow the pinned-SHA procedure below.
    `/var/lib/hermes-migration/upgrade.hold` exists only during a live Hermes rollback
    (operator ruling 2026-12-25: never block a host's unrelated updates to protect one
-   project). Do not create it, or stop `nixos-upgrade.timer`, for anything else. While it
-   exists, the nightly timer and manual upgrade are skipped, and a manual start can return
-   success with nothing applied (`systemctl show -p ConditionResult nixos-upgrade.service`).
-   The rollback owner removes it and restarts the timer after reconciling the deployment branch.
+   project). Keep `nixos-upgrade.timer` active. The hold skips the scheduled
+   upgrade service and must be cleared by the rollback owner after reconciliation.
 4. `nixos-version --configuration-revision` on the host prints the deployed git commit.
 5. nixpkgs is **exactly `flake.lock`** (textbook: the lock names what is deployed). A weekly
    workflow, `.github/workflows/nixos-lock-update.yml` (Mondays 02:23 UTC, also runnable with
@@ -50,15 +40,34 @@ Hetzner host, vps-primary, is retired from active service.
 
 ## Rules
 
-1. **Never run `nixos-rebuild` by hand on the host.** Use `systemctl start nixos-upgrade`.
-   The same trap hit on 2026-10-13 with the channel-based setup (`autoUpgrade.channel` left
-   root's channel stale; a manual rebuild went 11767 -> 4364). `/etc/nixos` now holds only a
-   README, so a bare `nixos-rebuild switch` fails instead of deploying stale config (checked:
-   "file 'nixos-config' was not found"). The pre-flake files are in `/root/etc-nixos-pre-flake/`.
-2. Edit `nixos/` in the repo, commit, push `master`, then promote. Rollback of a config:
-   `git push -f origin <good-commit>:deploy-vps-hub` and `systemctl start nixos-upgrade`,
-   or switch the host back to a known generation (below), or pick an older generation in GRUB
-   from the Contabo console.
+1. **Manual activation requires the full SHA already on `deploy-vps-hub`.** Complete
+   CI and the rollout approvals. Before promoting, verify that `nixos-upgrade.service`
+   is idle with no queued job, the Hermes rollback hold is absent, and the next
+   `nixos-upgrade.timer` trigger leaves enough time to finish. Keep the timer active.
+   [Operator ruling on the upgrade hold](https://github.com/frdminc/djbclark-ade/issues/1935)
+
+   ```sh
+   candidate=FULL_APPROVED_COMMIT_SHA
+   git push origin "$candidate:refs/heads/deploy-vps-hub" || exit 1
+   test "$(git ls-remote origin refs/heads/deploy-vps-hub | cut -f 1)" = "$candidate" || exit 1
+   ```
+
+   Recheck the upgrade service, hold, and time to the next timer trigger immediately
+   before switching.
+
+   ```sh
+   ssh vps-hub-root "nixos-rebuild switch --flake 'github:frdminc/site-djbclark/$candidate?dir=nixos#vps-hub'"
+   ssh vps-hub nixos-version --configuration-revision
+   ```
+
+   Stop if promotion fails or the branch or live revision differs from the expected
+   SHA. `/etc/nixos` edits, bare `nixos-rebuild switch`, and `nixos-rebuild switch --rollback`
+   are prohibited. The previous channel-based installation switched to a stale
+   generation during a bare rebuild on 2026-10-13.
+2. Edit `nixos/` in the repo and reconcile `master` with the deployment history
+   before promotion. For rollback, switch the host to a known generation (below)
+   or pick an older generation from the Contabo console. Reconcile the deployment
+   branch before the next scheduled upgrade.
 
    **Host rollback: do not use `nixos-rebuild switch --rollback`.** It re-execs through
    `<nixpkgs/nixos>`, and these flake hosts have no channel; in a systemd unit there is no
@@ -119,7 +128,7 @@ Hetzner host, vps-primary, is retired from active service.
    build; commit the printed lock to `master`.
 6. **Rebuilds are shared** (`~/CLAUDE.md` 36): several agents change `nixos/`. Fold other agents' pending
    input bumps into yours (for example `update='paseo-nix <other-input>'`),
-   promote `master`'s head only, tell the agents waiting on it, and check
+   promote the exact reviewed candidate, tell the agents waiting on it, and check
    `nixos-version --configuration-revision` afterwards.
 
 ## Historical migration on vps-primary
