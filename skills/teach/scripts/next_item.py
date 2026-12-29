@@ -54,17 +54,6 @@ KEEP_PREFIXES = ("cc-plugin-", "claude ", "anthropic-skills:", "composio ")
 _MISSING = object()
 _BAD_UNICODE_CATS = frozenset(("Cc", "Cf", "Cs", "Zl", "Zp"))
 _MACOS_ROOT_ALIASES = frozenset(("var", "tmp", "etc"))
-_FSYNC_TOLERATED_ERRNOS = frozenset(
-    code
-    for code in (
-        errno.EINVAL,
-        errno.EROFS,
-        getattr(errno, "ENOTSUP", errno.EOPNOTSUPP),
-        getattr(errno, "EOPNOTSUPP", errno.ENOTSUP),
-    )
-    if type(code) is int
-)
-
 _MAX_PATH_LEN = 4096
 _MAX_CHECKLIST_BYTES = 2 * 1024 * 1024
 _MAX_SUBPROCESS_BYTES = 65536
@@ -287,7 +276,7 @@ _FALLBACK_ANSI_RE = re.compile(
 )
 _FALLBACK_ASCII_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
 _FALLBACK_BEARER_RE = re.compile(
-    rf"(?i)\b(Bearer[ \t\n]+)({_FALLBACK_BEARER_VAL})",
+    rf"(?i)\b((?:Bearer|Basic)[ \t\n]+)({_FALLBACK_BEARER_VAL})",
     re.DOTALL,
 )
 _FALLBACK_KV_RE = re.compile(
@@ -303,7 +292,7 @@ _FALLBACK_CLI_FLAG_RE = re.compile(
     re.DOTALL,
 )
 _FALLBACK_URI_USERINFO_RE = re.compile(
-    r"(?i)(?<![a-z0-9+.-])([a-z][a-z0-9+.-]{0,15}://)[^/\s?#]+@"
+    r"""(?i)((?<![a-z0-9+.-])[a-z][a-z0-9+.-]{0,15}://|(?:^|(?<=[\s="'(\[,]))//)[^/\s?#]+@"""
 )
 _FALLBACK_PREFIX_RE = re.compile(
     r"(?<![A-Za-z0-9_])(?:gh[pousr]_[A-Za-z0-9_]{16,}|sk-[A-Za-z0-9_-]{16,})"
@@ -393,9 +382,9 @@ def _fallback_sanitize_diagnostic(
                 or unicodedata.category(ch) not in _BAD_UNICODE_CATS
             )
     lower = s.lower()
-    if "://" in s and "@" in s:
+    if "//" in s and "@" in s:
         s = _FALLBACK_URI_USERINFO_RE.sub(rf"\1{_FALLBACK_REDACTED}@", s)
-    if "bearer" in lower:
+    if "bearer" in lower or "basic" in lower:
         s = _FALLBACK_BEARER_RE.sub(_redact_fallback_val, s)
     if "gh" in s or "sk-" in s:
         s = _FALLBACK_PREFIX_RE.sub(_FALLBACK_REDACTED, s)
@@ -540,6 +529,23 @@ def _kill_process_group(proc: subprocess.Popen[bytes], sig: int) -> None:
         pass
 
 
+def _terminate_and_reap(proc: subprocess.Popen[bytes]) -> None:
+    end = time.monotonic() + _KILL_GRACE_SECONDS
+    _kill_process_group(proc, signal.SIGTERM)
+    try:
+        proc.wait(timeout=_KILL_GRACE_SECONDS)
+    except subprocess.TimeoutExpired:
+        pass
+    # A reaped leader says nothing about group members. Preserve the grace
+    # interval, then signal the group even when the leader is gone.
+    time.sleep(max(0.0, end - time.monotonic()))
+    _kill_process_group(proc, signal.SIGKILL)
+    try:
+        proc.wait(timeout=1.0)
+    except subprocess.TimeoutExpired:
+        pass
+
+
 def _close_stream_quietly(stream: Any) -> None:
     if stream is not None:
         try:
@@ -642,15 +648,21 @@ def _run_bounded(
                     sel.unregister(key.fd)
                     continue
                 if len(chunk) > remaining_bytes:
-                    if remaining_bytes > 0:
-                        key.data.append(chunk[:remaining_bytes])
-                        total_bytes += remaining_bytes
+                    stdout_chunks.clear()
+                    stderr_chunks.clear()
                     truncated = True
                     break
                 key.data.append(chunk)
                 total_bytes += len(chunk)
             if truncated:
                 break
+        if not (timed_out or truncated):
+            try:
+                proc.wait(timeout=max(0.0, deadline - time.monotonic()))
+            except subprocess.TimeoutExpired:
+                timed_out = True
+        if timed_out or truncated:
+            _terminate_and_reap(proc)
     except BaseException:
         _kill_process_group(proc, signal.SIGKILL)
         try:
@@ -667,32 +679,6 @@ def _run_bounded(
         _close_stream_quietly(proc.stdout)
         _close_stream_quietly(proc.stderr)
 
-    if timed_out or truncated:
-        _kill_process_group(proc, signal.SIGTERM)
-        try:
-            proc.wait(timeout=_KILL_GRACE_SECONDS)
-        except subprocess.TimeoutExpired:
-            _kill_process_group(proc, signal.SIGKILL)
-            try:
-                proc.wait(timeout=1.0)
-            except subprocess.TimeoutExpired:
-                pass
-    else:
-        wait_remaining = max(0.0, deadline - time.monotonic())
-        try:
-            proc.wait(timeout=wait_remaining)
-        except subprocess.TimeoutExpired:
-            timed_out = True
-            _kill_process_group(proc, signal.SIGTERM)
-            try:
-                proc.wait(timeout=_KILL_GRACE_SECONDS)
-            except subprocess.TimeoutExpired:
-                _kill_process_group(proc, signal.SIGKILL)
-                try:
-                    proc.wait(timeout=1.0)
-                except subprocess.TimeoutExpired:
-                    pass
-
     return {
         "returncode": proc.returncode,
         "stdout": b"".join(stdout_chunks),
@@ -700,14 +686,6 @@ def _run_bounded(
         "timed_out": timed_out,
         "truncated": truncated,
     }
-
-
-def _fsync_dir_tolerating(dir_fd: int) -> None:
-    try:
-        os.fsync(dir_fd)
-    except OSError as exc:
-        if exc.errno not in _FSYNC_TOLERATED_ERRNOS:
-            raise
 
 
 def _open_macos_root_alias(root_fd: int, part: str, dir_flags: int) -> int:
@@ -797,7 +775,6 @@ def _read_checklist_text(path: str, max_bytes: int = _MAX_CHECKLIST_BYTES) -> st
             cur_fd = next_fd
             if part != "..":
                 at_root = False
-        _fsync_dir_tolerating(cur_fd)
         leaf = raw_parts[-1]
         if leaf == "..":
             raise IsADirectoryError(errno.EISDIR, "checklist path must be a file")
@@ -868,7 +845,7 @@ def names(text: str) -> list[str]:
 def parse(path: str) -> list[dict[str, Any]]:
     content = _read_checklist_text(path)
     days: list[dict[str, Any]] = []
-    for line in content.split("\n"):
+    for line in content.replace("\r\n", "\n").split("\n"):
         m = LINE.match(line)
         if not m:
             continue
@@ -882,10 +859,6 @@ def parse(path: str) -> list[dict[str, Any]]:
         install, use = _split_use_section(body)
         if install.translate(_ASCII_LOWER_TRANS).startswith("install "):
             install = install[len("install ") :]
-        if body.startswith("**Use only:**"):
-            install = ""
-            if use == "":
-                use = body
         days.append(
             {
                 "day": m.group("day"),
@@ -1071,7 +1044,7 @@ def main() -> None:
     try:
         days = parse(checklist_path)
     except FileNotFoundError:
-        if a.ping is not None:
+        if a.ping:
             try:
                 ping(a.ping, {"mode": "done", "day": None, "also": []})
             except (OSError, ValueError, RuntimeError) as exc:
@@ -1099,7 +1072,7 @@ def main() -> None:
     else:
         result = pick(days, a.today)
     result["last"] = last_recap(days, a.today)
-    if a.ping is not None:
+    if a.ping:
         try:
             ping(a.ping, result)
         except (OSError, ValueError, RuntimeError) as exc:
@@ -1110,4 +1083,8 @@ def main() -> None:
 
 
 if __name__ == "__main__":
+    def _terminate_cli(_signum: int, _frame: object) -> None:
+        raise SystemExit(128 + signal.SIGTERM)
+
+    signal.signal(signal.SIGTERM, _terminate_cli)
     main()

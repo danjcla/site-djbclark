@@ -5,6 +5,7 @@ import json
 import os
 import pwd
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -306,7 +307,7 @@ def test_run_bounded_capture_cap_and_exact_boundary():
     )
     assert over["truncated"] is True
     assert over["timed_out"] is False
-    assert len(over["stdout"]) + len(over["stderr"]) <= 1024
+    assert over["stdout"] == over["stderr"] == b""
 
 
 def test_run_bounded_timeout_kills_process_group(tmp_path: Path):
@@ -319,11 +320,12 @@ def test_run_bounded_timeout_kills_process_group(tmp_path: Path):
     )
     start = time.monotonic()
     res = next_item._run_bounded(
-        [sys.executable, "-c", code], timeout=0.5, max_bytes=4096
+        [sys.executable, "-c", code], timeout=1.5, max_bytes=4096
     )
     elapsed = time.monotonic() - start
     assert res["timed_out"] is True
     assert elapsed < 5.0
+    assert pid_file.exists(), "fixture never started its descendant"
     if pid_file.exists():
         child_pid = int(pid_file.read_text(encoding="utf-8").strip())
         deadline = time.monotonic() + 2.0
@@ -612,29 +614,16 @@ def test_macos_root_alias_not_invoked_on_linux(monkeypatch, tmp_path: Path):
     assert called == []
 
 
-def test_fsync_tolerates_expected_errnos_and_propagates_others(monkeypatch):
-    for code in (
-        errno.EINVAL,
-        errno.EROFS,
-        getattr(errno, "ENOTSUP", errno.EOPNOTSUPP),
-        getattr(errno, "EOPNOTSUPP", errno.ENOTSUP),
-    ):
+def test_checklist_read_does_not_require_directory_fsync(tmp_path, monkeypatch):
+    checklist = tmp_path / "checklist"
+    checklist.write_bytes("- [ ] **Day 1** — **Use only:**  ".encode() + b"\r\n")
+    def unsupported(_fd):
+        raise OSError(errno.ENOTTY, "no sync")
 
-        def raise_ok(_fd, c=code):
-            raise OSError(c, "unsupported")
-
-        monkeypatch.setattr(os, "fsync", raise_ok)
-        next_item._fsync_dir_tolerating(3)
-
-    for bad in (errno.EBADF, errno.EIO, errno.EPERM):
-
-        def raise_bad(_fd, c=bad):
-            raise OSError(c, "fatal")
-
-        monkeypatch.setattr(os, "fsync", raise_bad)
-        with pytest.raises(OSError) as ei:
-            next_item._fsync_dir_tolerating(3)
-        assert ei.value.errno == bad
+    monkeypatch.setattr(os, "fsync", unsupported)
+    row = next_item.parse(str(checklist))[0]
+    assert row["raw"] == "**Use only:**  "
+    assert row["use"] == ""
 
 
 # --- Env validation ---
@@ -1201,3 +1190,62 @@ def test_ping_child_does_not_inherit_false_dry_value(dry_value, tmp_path, monkey
     next_item.ping("teach:", {"mode": "new", "day": "1", "raw": "Example"})
     assert receipt.read_text().strip() == "teach: Day 1 — Example"
     assert os.environ["HERMES_PING_DRY"] == dry_value
+
+
+def test_relative_authority_is_scrubbed_before_rendering():
+    label = "demo-password"
+    diagnostic = f"https://example.test/r?u=//demo:{label}@other.test/p"
+    assert label not in next_item.sanitize_diagnostic(diagnostic)
+    assert label not in next_item._fallback_sanitize_diagnostic(diagnostic)
+    assert next_item._fallback_sanitize_diagnostic(
+        "Authorization: Basic dGVzdA=="
+    ) == "Authorization: Basic [REDACTED]"
+
+
+def test_empty_ping_flag_keeps_json(tmp_path, monkeypatch, capsys):
+    checklist = tmp_path / "checklist"
+    checklist.write_text("- [ ] **Day 1** — ok\n")
+    monkeypatch.setattr(sys, "argv", ["next_item.py", "--file", str(checklist), "--ping", ""])
+    next_item.main()
+    assert json.loads(capsys.readouterr().out)["mode"] == "new"
+
+
+def test_final_wait_interrupt_kills_and_reaps_after_pipes_close(monkeypatch):
+    real_wait = subprocess.Popen.wait
+    calls = []
+    seen = []
+
+    def interrupt_first_wait(proc, timeout=None):
+        seen.append(proc)
+        if len(seen) == 1:
+            raise KeyboardInterrupt
+        return real_wait(proc, timeout=timeout)
+
+    real_kill = next_item._kill_process_group
+
+    def log_kill(proc, sig):
+        calls.append(sig)
+        real_kill(proc, sig)
+
+    monkeypatch.setattr(subprocess.Popen, "wait", interrupt_first_wait)
+    monkeypatch.setattr(next_item, "_kill_process_group", log_kill)
+    with pytest.raises(KeyboardInterrupt):
+        next_item._run_bounded(
+            [sys.executable, "-c", "import os,time; os.close(1); os.close(2); time.sleep(10)"],
+            timeout=3,
+        )
+    assert calls == [signal.SIGKILL]
+    assert seen[-1].returncode is not None
+
+
+def test_termination_escalates_even_after_leader_wait_returns(monkeypatch):
+    events = []
+
+    class ExitedLeader:
+        def wait(self, timeout):
+            events.append("wait")
+
+    monkeypatch.setattr(next_item, "_kill_process_group", lambda _proc, sig: events.append(sig))
+    monkeypatch.setattr(next_item.time, "sleep", lambda _seconds: None)
+    next_item._terminate_and_reap(ExitedLeader())
+    assert events == [signal.SIGTERM, "wait", signal.SIGKILL, "wait"]
