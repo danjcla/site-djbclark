@@ -493,6 +493,12 @@ in
         command = lib.concatMapStrings broker [ "LITELLM_MASTER_KEY" "LITELLM_SALT_KEY" "LITELLM_DATABASE_URL" ]
           + ''
             export DATABASE_URL="$LITELLM_DATABASE_URL"
+            if GEMINI_API_KEY="$(/run/current-system/sw/bin/sudo-secretspec get GEMINI_API_KEY --reason 'LiteLLM Gemini fallback' </dev/null 2>/dev/null)" && [ -n "$GEMINI_API_KEY" ]; then
+              export GEMINI_API_KEY
+            else
+              unset GEMINI_API_KEY
+              printf '%s\n' 'LiteLLM Gemini fallback unavailable: broker did not provide GEMINI_API_KEY' >&2
+            fi
           ''
           + prismaEngineExports
           + command [ (runtime "litellm") "--config" "${home}/.litellm/config.yaml" "--host" loopback "--port" "4000" ];
