@@ -132,7 +132,7 @@ def _has_lone_surrogate(value: str) -> bool:
 
 
 _FALLBACK_RAW_CAP = 65536
-_FALLBACK_TAIL_WINDOW = 256
+_OVERSIZED_DIAGNOSTIC = "[diagnostic withheld: input exceeds limit]"
 _FALLBACK_ELLIPSIS = "..."
 _FALLBACK_UNPRINTABLE_ERRORS = (
     ArithmeticError,
@@ -165,16 +165,44 @@ _FALLBACK_TRANSLATE: dict[int, str | None] = {
     **dict.fromkeys(range(0xD800, 0xE000), None),
 }
 _FALLBACK_ANSI_INTRODUCERS = ("\x1b", "\x90", "\x98", "\x9b", "\x9d", "\x9e", "\x9f")
-# Every sequence ends at the next introducer/line break, so each scan is bounded by the
-# distance to the next one and the whole pass stays linear.
-_FALLBACK_ANSI_RE = re.compile(
-    r"\x1b\][^\x07\x9c\x1b\r\n]*(?:\x07|\x9c|\x1b\\|(?=[\x1b\r\n]|\Z))"
-    r"|\x1b[PX^_][^\x1b\x9c\r\n]*(?:\x1b\\|\x9c|(?=[\x1b\r\n]|\Z))"
-    r"|\x9d[^\x07\x9c\x1b\r\n]*(?:\x9c|\x07|\x1b\\|(?=[\x1b\r\n]|\Z))"
-    r"|[\x90\x98\x9e\x9f][^\x9c\x1b\r\n]*(?:\x9c|\x1b\\|(?=[\x1b\r\n]|\Z))"
-    r"|(?:\x1b\[|\x9b)[\x30-\x3f]*[\x20-\x2f]*[\x40-\x7e]?"
-    r"|\x1b[\x20-\x7e]?"
-)
+def _strip_fallback_ansi(text: str) -> str:
+    """Remove terminal sequences in one forward pass, preserving line boundaries."""
+    pieces: list[str] = []
+    i = 0
+    while i < len(text):
+        ch = text[i]
+        i += 1
+        if ch == "\x1b":
+            if i == len(text):
+                break
+            nxt = text[i]
+            if nxt in "]PX^_[":
+                i += 1
+                ch = {"]": "\x9d", "P": "\x90", "X": "\x98", "^": "\x9e",
+                      "_": "\x9f", "[": "\x9b"}[nxt]
+            else:
+                i += int(" " <= nxt <= "~")
+                continue
+        if ch == "\x9b":
+            while i < len(text) and "0" <= text[i] <= "?":
+                i += 1
+            while i < len(text) and " " <= text[i] <= "/":
+                i += 1
+            if i < len(text) and "@" <= text[i] <= "~":
+                i += 1
+        elif ch in "\x90\x98\x9d\x9e\x9f":
+            end = "\x1b\x9c\r\n\x07" if ch == "\x9d" else "\x1b\x9c\r\n"
+            while i < len(text) and text[i] not in end:
+                i += 1
+            if text.startswith("\x1b\\", i):
+                i += 2
+            elif i < len(text) and text[i] in "\x9c\x07":
+                i += 1
+        else:
+            pieces.append(ch)
+    return "".join(pieces)
+
+
 _FALLBACK_WS_RE = re.compile(r"[ \t\n\u00a0\u1680\u2000-\u200a\u202f\u205f\u3000]+")
 _FALLBACK_PEM_BEGIN_RE = re.compile(
     r"-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?-----"
@@ -298,13 +326,10 @@ def _fallback_coerce(value: object) -> str:
     if type(value) is str:
         return value
     if isinstance(value, (bytes, bytearray)):
-        raw_bytes = bytes(value[: (_FALLBACK_RAW_CAP + _FALLBACK_TAIL_WINDOW) * 4])
-        return raw_bytes.decode("utf-8", errors="replace")
+        return bytes(value).decode("utf-8", errors="replace")
     if isinstance(value, memoryview):
         try:
-            raw_bytes = value.tobytes()[
-                : (_FALLBACK_RAW_CAP + _FALLBACK_TAIL_WINDOW) * 4
-            ]
+            raw_bytes = value.tobytes()
         except _FALLBACK_UNPRINTABLE_ERRORS:
             return "<unprintable>"
         return raw_bytes.decode("utf-8", errors="replace")
@@ -315,6 +340,20 @@ def _fallback_coerce(value: object) -> str:
         return "<unprintable>"
 
 
+def _bounded_diagnostic_text(value: object) -> str:
+    """Withhold oversized input without retaining a prefix or decoding large buffers."""
+    if isinstance(value, memoryview):
+        try:
+            if value.nbytes > _FALLBACK_RAW_CAP:
+                return _OVERSIZED_DIAGNOSTIC
+        except ValueError:
+            return "<unprintable>"
+    elif isinstance(value, (str, bytes, bytearray)) and len(value) > _FALLBACK_RAW_CAP:
+        return _OVERSIZED_DIAGNOSTIC
+    raw = _fallback_coerce(value)
+    return _OVERSIZED_DIAGNOSTIC if len(raw) > _FALLBACK_RAW_CAP else raw
+
+
 def _fallback_sanitize_diagnostic(value: object, *, max_len: int | None = None) -> str:
     """Standalone O(N) sanitizer for when ``bin/diag_redact.py`` is not importable."""
     if value is None:
@@ -323,17 +362,10 @@ def _fallback_sanitize_diagnostic(value: object, *, max_len: int | None = None) 
         raise TypeError("max_len must be int or None")
     if max_len is not None and max_len <= 0:
         return ""
-    raw = _fallback_coerce(value)
-    if len(raw) > _FALLBACK_RAW_CAP:
-        # A masked span may straddle the cap: drop the trailing partial word, mark the cut.
-        raw = raw[:_FALLBACK_RAW_CAP]
-        tail = raw[-_FALLBACK_TAIL_WINDOW:]
-        ws = max(tail.rfind(c) for c in (" ", "\t", "\r", "\n"))
-        keep = len(raw) - len(tail) + ws if ws >= 0 else len(raw) - len(tail)
-        raw = raw[:keep] + " " + _REDACTED
+    raw = _bounded_diagnostic_text(value)
     text = raw.replace("\r\n", "\n")
     if any(c in text for c in _FALLBACK_ANSI_INTRODUCERS):
-        text = _FALLBACK_ANSI_RE.sub("", text)
+        text = _strip_fallback_ansi(text)
     text = text.translate(_FALLBACK_TRANSLATE)
     text = _FALLBACK_WS_RE.sub(" ", text).strip()
     text = _fallback_scrub_pem(text)
@@ -347,8 +379,7 @@ def _fallback_sanitize_diagnostic(value: object, *, max_len: int | None = None) 
     if "bearer" in lower or "basic" in lower:
         text = _FALLBACK_SCHEME_RE.sub(rf"\1\2{_REDACTED}", text)
     text = _FALLBACK_MASKED_RE.sub(_REDACTED, text)
-    if "hooks.slack.com" in text:
-        text = _FALLBACK_SLACK_RE.sub(rf"\1{_REDACTED}", text)
+    text = _FALLBACK_SLACK_RE.sub(rf"\1{_REDACTED}", text)
     if "xai-" in text:
         text = _XAI_MASK_RE.sub(_REDACTED, text)
     if max_len is not None and len(text) > max_len:
@@ -392,8 +423,7 @@ def sanitize_diagnostic(value: Any, *, max_len: int | None = None) -> str:
     shared = _shared_sanitize_diagnostic
     if shared is None:
         return _fallback_sanitize_diagnostic(value, max_len=max_len)
-    pre_cap = None if max_len is None else max(max_len, _FALLBACK_RAW_CAP)
-    out = shared(value, max_len=pre_cap, single_line=True)
+    out = shared(_bounded_diagnostic_text(value), max_len=None, single_line=True)
     if "xai-" in out:
         out = _XAI_MASK_RE.sub(_REDACTED, out)
     if max_len is not None and len(out) > max_len:
@@ -1209,6 +1239,10 @@ class Handler(BaseHTTPRequestHandler):
             self._plain(403, "loopback clients only")
             return
 
+        if self.command == "GET" and self.path == "/":
+            self._plain(404, "only /v1/* is bridged")
+            return
+
         if not self._acquire_slot():
             self._plain(503, "bridge busy")
             return
@@ -1300,7 +1334,7 @@ class Handler(BaseHTTPRequestHandler):
                         502, "xai upstream error: unexpected informational status"
                     )
                     return
-                if 300 <= resp_status < 400:
+                if 300 <= resp_status < 400 and resp_status != HTTPStatus.NOT_MODIFIED:
                     self._plain(502, "xai upstream error: unexpected upstream redirect")
                     return
 
@@ -1341,6 +1375,8 @@ class Handler(BaseHTTPRequestHandler):
                 for rk, rv in safe_resp_headers:
                     lrk = rk.lower()
                     if lrk not in _DROP_RESP and lrk not in resp_hop_by_hop:
+                        if any(ch in rk or ch in rv for ch in ("\r", "\n")):
+                            continue
                         self.send_header(rk, rv)
 
                 if resp_status in (HTTPStatus.NO_CONTENT, HTTPStatus.NOT_MODIFIED):

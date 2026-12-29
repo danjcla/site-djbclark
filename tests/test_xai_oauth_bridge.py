@@ -730,6 +730,20 @@ def test_http_upstream_errors_redirects_204_truncation_and_sanitized_502(
         assert "Transfer-Encoding: chunked" not in head
         assert body == b""
 
+        c_304 = _FakeHTTPSConnection(
+            _FakeHTTPResponse(
+                status=304, reason="Not Modified", headers=[("ETag", '"example"')]
+            )
+        )
+        monkeypatch.setattr(bridge, "_open_upstream_connection", lambda h, p, to: c_304)
+        head, body = _split_http(
+            _raw_http(port, b"GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+        )
+        assert " 304 " in head.splitlines()[0]
+        assert 'ETag: "example"' in head
+        assert "Transfer-Encoding: chunked" not in head
+        assert body == b""
+
         # Upstream exception before headers returns sanitized 502.
         c_err = _FakeHTTPSConnection(
             _FakeHTTPResponse(),
@@ -784,6 +798,10 @@ def test_http_concurrency_busy_and_log_message_safety(
             head, _ = _split_http(
                 _raw_http(port, b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
             )
+            assert " 404 " in head.splitlines()[0]
+            head, _ = _split_http(
+                _raw_http(port, b"GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            )
             assert " 503 " in head.splitlines()[0]
         finally:
             srv._conn_semaphore.release()
@@ -827,17 +845,16 @@ def test_sanitize_diagnostic_delegates_to_shared_diag_redact() -> None:
     import diag_redact
 
     assert bridge._shared_sanitize_diagnostic is diag_redact.sanitize_diagnostic
-    pre_cap = bridge._FALLBACK_RAW_CAP
     with mock.patch.object(
         bridge, "_shared_sanitize_diagnostic", wraps=diag_redact.sanitize_diagnostic
     ) as spy:
         assert bridge.sanitize_diagnostic("hello", max_len=64) == "hello"
-        spy.assert_called_once_with("hello", max_len=pre_cap, single_line=True)
+        spy.assert_called_once_with("hello", max_len=None, single_line=True)
     with mock.patch.object(
         bridge, "_shared_sanitize_diagnostic", return_value="scrubbed"
     ) as spy:
         assert bridge.sanitize_diagnostic("x", max_len=8) == "scrubbed"
-        spy.assert_called_once_with("x", max_len=pre_cap, single_line=True)
+        spy.assert_called_once_with("x", max_len=None, single_line=True)
     assert bridge.sanitize_diagnostic(None) == ""
     assert bridge.sanitize_diagnostic("abc", max_len=0) == ""
     with pytest.raises(TypeError):
@@ -950,9 +967,9 @@ def test_sanitize_diagnostic_standalone_fallback(
         assert "[REDACT" not in out or "[REDACTED_PEM]" in out, (limit, out)
         assert len(out) <= limit
     assert san("x" * 50, max_len=10) == "xxxxxxx..."
-    # Oversized input is capped; a token straddling the cap is not emitted.
+    # Oversized input is withheld in full.
     big = "a " * 40000 + _join("sk-", "proj-", "0123", "4567", "89ab", "cdef")
-    assert san(big, max_len=64).endswith("...")
+    assert san(big, max_len=64) == "[diagnostic withheld: input exceeds limit]"
 
 
 def test_sanitize_diagnostic_standalone_fallback_is_linear(
@@ -1004,3 +1021,27 @@ def test_shared_redactor_adversarial_inputs_stay_bounded() -> None:
         out = bridge.sanitize_diagnostic(sample, max_len=512)
         assert time.process_time() - t0 < 0.5
         assert len(out) <= 512
+
+
+@pytest.mark.parametrize("factory", [str, lambda s: s.encode(), lambda s: bytearray(s.encode()),
+                                     lambda s: memoryview(s.encode())])
+def test_oversized_diagnostics_withhold_entire_input(
+    factory, monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
+) -> None:
+    solo = _load_bridge_without_shared(monkeypatch, tmp_path)
+    sample = factory("prefix-must-not-survive " + "z" * bridge._FALLBACK_RAW_CAP)
+    for module in (bridge, solo):
+        assert module.sanitize_diagnostic(sample) == "[diagnostic withheld: input exceeds limit]"
+        assert "prefix-must-not-survive" not in module.sanitize_diagnostic(sample, max_len=16)
+
+
+def test_shared_bridge_masks_vendor_value_before_final_truncation() -> None:
+    vendor_value = _join("xai-", "demo", "0123", "4567", "89ab", "cdef")
+    with mock.patch.object(
+        bridge, "_shared_sanitize_diagnostic", side_effect=[vendor_value, "bounded"]
+    ) as spy:
+        assert bridge.sanitize_diagnostic("input", max_len=8) == "bounded"
+    assert spy.call_args_list == [
+        mock.call("input", max_len=None, single_line=True),
+        mock.call("[REDACTED]", max_len=8, single_line=True),
+    ]
