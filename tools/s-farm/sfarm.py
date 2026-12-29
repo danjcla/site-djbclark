@@ -14,6 +14,7 @@ entries. Driven by the justfile next to this file; see AGENTS.md.
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 import errno
 import ipaddress
 import math
@@ -299,14 +300,13 @@ def _redact_pem(text: str) -> str:
         label_start = start + begin_len
         close = find(_PEM_DASHES, label_start, limit)
         if close == -1:
-            out.append(text[start:label_start])
-            pos = label_start
-            continue
+            # Without a trustworthy boundary, withhold the rest of the diagnostic.
+            out.append(_REDACTED_PEM)
+            break
         label = text[label_start:close]
         if not label or not _PEM_LABEL_CHARS.issuperset(label):
-            out.append(text[start:label_start])
-            pos = label_start
-            continue
+            out.append(_REDACTED_PEM)
+            break
         if label in miss_labels:
             out.append(_REDACTED_PEM)
             pos = n
@@ -665,17 +665,28 @@ def _scrub_kv_params(text: str, depth: int) -> str:
                 pos = vstart + redacted_len
                 continue
             vend = vstart
-            while vend < n:
-                vc = text[vend]
-                if vc in kv_stops or vc == "?" or vc == "#":
-                    break
-                if vc == ":" and vend + 2 < n and text[vend + 1] == "/" and text[vend + 2] == "/":
-                    break
-                if eq_passes > 0 and vc == "%":
-                    pch, _, ppasses = _match_pct_delim(text, vend, n)
-                    if pch in ("?", "#", "&", ";") and ppasses <= eq_passes:
-                        break
+            if vend < n and text[vend] in ("'", '"'):
+                quote = text[vend]
                 vend += 1
+                while vend < n:
+                    ch = text[vend]
+                    vend += 1
+                    if ch == "\\":
+                        vend = min(n, vend + 1)
+                    elif ch == quote:
+                        break
+            else:
+                while vend < n:
+                    vc = text[vend]
+                    if vc in kv_stops or vc == "?" or vc == "#":
+                        break
+                    if vc == ":" and vend + 2 < n and text[vend + 1] == "/" and text[vend + 2] == "/":
+                        break
+                    if eq_passes > 0 and vc == "%":
+                        pch, _, ppasses = _match_pct_delim(text, vend, n)
+                        if pch in ("?", "#", "&", ";") and ppasses <= eq_passes:
+                            break
+                    vend += 1
             out.append(text[emit_pos:vstart])
             out.append(redacted)
             emit_pos = vend
@@ -1000,11 +1011,12 @@ def _open_dir_fd(
     return fd
 
 
-def _open_rel_dir_fd(root_fd: int, parts: list[str]) -> int:
+def _open_rel_dir_fd(root_fd: int, parts: list[str], *, observed: bool = False) -> int:
     cur_fd = os.dup(root_fd)
     try:
         for part in parts:
-            if part in ("", ".", "..") or "/" in part or "\\" in part or _has_control_or_nul(part):
+            if (part in ("", ".", "..") or "/" in part or "\x00" in part
+                    or (not observed and ("\\" in part or _has_control_or_nul(part)))):
                 raise RuntimeError(f"invalid directory segment: {_sanitize_text(part)}")
             try:
                 next_fd = os.open(part, _DIR_OPEN_FLAGS, dir_fd=cur_fd)
@@ -1767,6 +1779,8 @@ def check_collisions(links: dict[str, str]) -> None:
     seen: dict[str, tuple[str, str]] = {}
     for rel in links:
         parts = _validate_rel_path(rel, "link path")
+        if len(parts) - 1 > MAX_WALK_DEPTH:
+            raise RuntimeError(f"farm directory nesting exceeds {MAX_WALK_DEPTH}")
         for i in range(1, len(parts) + 1):
             prefix = "/".join(parts[:i])
             role = "link" if i == len(parts) else "dir"
@@ -1790,14 +1804,12 @@ def real_dirs(farm: Path) -> list[Path]:
             rel_parts, depth = stack.pop()
             if depth > MAX_WALK_DEPTH:
                 raise RuntimeError(f"farm directory nesting exceeds {MAX_WALK_DEPTH}")
-            cur_fd = _open_rel_dir_fd(farm_fd, rel_parts) if rel_parts else os.dup(farm_fd)
+            cur_fd = _open_rel_dir_fd(farm_fd, rel_parts, observed=True) if rel_parts else os.dup(farm_fd)
             try:
                 cur_path = farm_path.joinpath(*rel_parts) if rel_parts else farm_path
                 out.append(cur_path)
                 children = sorted(os.listdir(cur_fd), reverse=True)
                 for name in children:
-                    if _has_control_or_nul(name):
-                        continue
                     try:
                         st = os.lstat(name, dir_fd=cur_fd)
                     except OSError:
@@ -1827,6 +1839,15 @@ def _call_chflags(chflags_fn: Any, path_str: str, flags: int) -> None:
         chflags_fn(path_str, flags)
 
 
+def _open_observed_dir(farm: Path, path: Path) -> int:
+    """Open a previously listed directory without interpreting its POSIX names as managed paths."""
+    root_fd = _open_dir_fd(farm)
+    try:
+        return _open_rel_dir_fd(root_fd, list(path.relative_to(farm).parts), observed=True)
+    finally:
+        os.close(root_fd)
+
+
 def set_locked(farm: Path, locked: bool) -> None:
     uf_immutable, chflags_fn = _require_chflags()
     dirs = real_dirs(farm)
@@ -1834,8 +1855,8 @@ def set_locked(farm: Path, locked: bool) -> None:
         dirs = list(reversed(dirs))
     # The mode can only change while the flag is clear, hence the two orders.
     for d in dirs:
-        d_str = _validate_cli_path(d, "directory")
-        fd = _open_dir_fd(d)
+        d_str = os.fspath(d)
+        fd = _open_observed_dir(farm, d)
         try:
             st = os.fstat(fd)
             flags = getattr(st, "st_flags", None)
@@ -1858,9 +1879,9 @@ def _is_locked_fd(fd: int, uf_immutable: int, label: str) -> bool:
     return bool(flags & uf_immutable)
 
 
-def is_locked(path: Path) -> bool:
+def is_locked(path: Path, *, farm: Path | None = None) -> bool:
     uf_immutable, _ = _require_chflags()
-    fd = _open_dir_fd(path)
+    fd = _open_dir_fd(path) if farm is None else _open_observed_dir(farm, path)
     try:
         return _is_locked_fd(fd, uf_immutable, str(path))
     finally:
@@ -1898,7 +1919,7 @@ def scan(farm: Path, src: Path) -> tuple[dict[str, str], list[str], list[str]]:
                 sub_dirs: list[list[str]] = []
                 for name in sorted(os.listdir(cur_fd)):
                     rel = "/".join(rel_parts + [name]) if rel_parts else name
-                    if _has_control_or_nul(name):
+                    if "\\" in name or _has_control_or_nul(name):
                         foreign.append(rel)
                         continue
                     st = os.lstat(name, dir_fd=cur_fd)
@@ -1926,15 +1947,11 @@ def scan(farm: Path, src: Path) -> tuple[dict[str, str], list[str], list[str]]:
 
 
 def _farm_exists_dir(farm: Path) -> bool:
-    farm_str = _validate_path_text(farm, "farm")
     try:
-        st = os.lstat(farm_str)
+        fd = _open_dir_fd(farm)
     except FileNotFoundError:
         return False
-    if stat.S_ISLNK(st.st_mode):
-        raise RuntimeError(f"farm path must not be a symlink: {_sanitize_text(farm_str)}")
-    if not stat.S_ISDIR(st.st_mode):
-        raise RuntimeError(f"farm path is not a directory: {_sanitize_text(farm_str)}")
+    os.close(fd)
     return True
 
 
@@ -2118,13 +2135,27 @@ def _mkdir_p_at(root_fd: int, parts: list[str]) -> int:
         raise
 
 
+@contextmanager
+def _temporarily_unlocked(farm: Path):
+    try:
+        set_locked(farm, False)
+        yield
+    except BaseException:
+        try:
+            set_locked(farm, True)
+        except Exception:
+            print("warning: could not restore farm lock after update failure", file=sys.stderr)
+        raise
+    else:
+        set_locked(farm, True)
+
+
 def cmd_update(farm: Path, src: Path, layout: Path) -> None:
     guard(farm, src)
     want, add, remove, stale_dirs, foreign, unsorted = diff(farm, src, layout)
     farm_fd = _ensure_dir_nofollow(farm)
     try:
-        set_locked(farm, False)
-        try:
+        with _temporarily_unlocked(farm):
             for rel in remove:
                 parts = _validate_rel_path(rel, "link path")
                 parent_fd = _open_rel_dir_fd(farm_fd, parts[:-1])
@@ -2180,8 +2211,6 @@ def cmd_update(farm: Path, src: Path, layout: Path) -> None:
             rc, _, err = _run_bounded(["xattr", "-w", XATTR, note, "--", farm_str])
             if rc != 0:
                 raise RuntimeError(f"xattr write failed (exit {rc}): {_sanitize_text(err)}")
-        finally:
-            set_locked(farm, True)
     finally:
         os.close(farm_fd)
     report(add, remove, stale_dirs, foreign, unsorted, "updated")
@@ -2191,7 +2220,7 @@ def cmd_update(farm: Path, src: Path, layout: Path) -> None:
 def cmd_plan(farm: Path, src: Path, layout: Path, check: bool) -> None:
     _, add, remove, stale_dirs, foreign, unsorted = diff(farm, src, layout)
     report(add, remove, stale_dirs, foreign, unsorted, "plan")
-    unlocked = [d for d in real_dirs(farm) if not is_locked(d)] if _farm_exists_dir(farm) else []
+    unlocked = [d for d in real_dirs(farm) if not is_locked(d, farm=farm)] if _farm_exists_dir(farm) else []
     if unlocked:
         print(f"UNLOCKED: {len(unlocked)} director(ies), e.g. {_sanitize_text(str(unlocked[0]))}")
     if check and (add or remove or stale_dirs or unlocked):
@@ -2202,7 +2231,7 @@ def cmd_status(farm: Path, src: Path, layout: Path) -> None:
     if not _farm_exists_dir(farm):
         raise RuntimeError(f"{_sanitize_text(str(farm))} does not exist; run the update first")
     dirs = real_dirs(farm)
-    locked = sum(1 for d in dirs if is_locked(d))
+    locked = sum(1 for d in dirs if is_locked(d, farm=farm))
     have, foreign, _ = scan(farm, src)
     dangling: list[str] = []
     for r in have:
@@ -2232,24 +2261,44 @@ class _SanitizingArgumentParser(argparse.ArgumentParser):
         raise SystemExit(2)
 
 
-def _paths_overlap(src: Path, farm: Path) -> bool:
-    src_norm = Path(os.path.normpath(str(src)))
-    farm_norm = Path(os.path.normpath(str(farm)))
-    if farm_norm == src_norm or src_norm in farm_norm.parents or farm_norm in src_norm.parents:
-        return True
+def _admit_cli_directory(path: Path, *, allow_missing_leaf: bool = False) -> Path:
+    """Canonicalize by walking real directory components, never by dropping '..' lexically."""
     try:
-        src_st = os.stat(src)
-    except OSError:
-        return False
-    if _farm_exists_dir(farm):
-        farm_fd = _open_dir_fd(farm)
+        fd, canonical = _open_dir_fd_with_path(path, allow_dotdot=True)
+    except FileNotFoundError:
+        if not allow_missing_leaf or path.name in ("", ".", ".."):
+            raise
+        fd, parent = _open_dir_fd_with_path(path.parent, allow_dotdot=True)
+        try:
+            try:
+                os.lstat(path.name, dir_fd=fd)
+            except FileNotFoundError:
+                return Path(parent) / path.name
+            raise RuntimeError("farm directory changed during admission")
+        finally:
+            os.close(fd)
+    os.close(fd)
+    return Path(canonical)
+
+
+def _paths_overlap(src: Path, farm: Path) -> bool:
+    # The CLI passes canonical absolute paths from the no-follow walk.
+    if farm == src or src in farm.parents or farm in src.parents:
+        return True
+    src_fd = _open_dir_fd(src)
+    try:
+        src_st = os.fstat(src_fd)
+        try:
+            farm_fd = _open_dir_fd(farm)
+        except FileNotFoundError:
+            return False
         try:
             farm_st = os.fstat(farm_fd)
+            return (src_st.st_dev, src_st.st_ino) == (farm_st.st_dev, farm_st.st_ino)
         finally:
             os.close(farm_fd)
-        if src_st.st_dev == farm_st.st_dev and src_st.st_ino == farm_st.st_ino:
-            return True
-    return False
+    finally:
+        os.close(src_fd)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -2264,14 +2313,8 @@ def main(argv: list[str] | None = None) -> int:
         src = _expand_path_arg(a.src, home, "src")
         farm = _expand_path_arg(a.farm, home, "farm")
         layout = _expand_path_arg(a.layout, home, "layout")
-        try:
-            src_st = os.stat(src)
-        except OSError as exc:
-            raise RuntimeError(
-                f"source {_sanitize_text(str(src))} is not accessible: {_sanitize_text(str(exc))}"
-            ) from exc
-        if not stat.S_ISDIR(src_st.st_mode):
-            raise RuntimeError(f"source {_sanitize_text(str(src))} is not a directory")
+        src = _admit_cli_directory(src)
+        farm = _admit_cli_directory(farm, allow_missing_leaf=True)
         if _paths_overlap(src, farm):
             raise RuntimeError("farm and source must be separate directories")
         if a.command == "update":

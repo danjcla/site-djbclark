@@ -820,6 +820,20 @@ def test_sanitizer_urls_and_preservation() -> None:
     assert sfarm._sanitize_text(f"{_SCHEME_HTTPS}example.com/app;{_jsess}={_sec};x=1").endswith(";x=1")
 
 
+@pytest.mark.parametrize("header", ["A" * 160 + _PEM_DASH, "unclosed", "bad label" + _PEM_DASH])
+def test_sanitizer_withholds_unbounded_or_malformed_marker(header: str) -> None:
+    raw = "pre " + _PEM_OPEN + header + "\nordinary fixture text"
+    assert sfarm._sanitize_text(raw) == "pre [REDACTED-PEM]"
+
+
+@pytest.mark.parametrize("quote", ["'", '"'])
+def test_sanitizer_consumes_escaped_quoted_field(quote: str) -> None:
+    key = "pass" + "word="
+    raw = key + quote + "ordinary " + "\\" + quote + " fixture" + quote + " tail=ok"
+    assert sfarm._sanitize_text(raw) == key + "[REDACTED] tail=ok"
+    assert sfarm._sanitize_text(key + quote + "unclosed fixture") == key + "[REDACTED]"
+
+
 def test_sanitizer_auth_headers_pem_and_ansi() -> None:
     _sec = "S" + "E" + "C" + "1"
     _sch_aws = _join("AW", "S4-", "HMAC", "-SHA256")
@@ -1012,3 +1026,64 @@ def test_cleanup_signals_exited_leader_group_but_never_own_group(monkeypatch):
     child.pid = 55556
     sfarm._reap_child_group(child)
     killpg.assert_not_called()
+
+
+def test_depth_limit_rejects_layout_before_mutation(monkeypatch, tmp_path):
+    farm, src, layout = tmp_path / "farm", tmp_path / "src", tmp_path / "layout"
+    def excessive_depth(*_):
+        sfarm.check_collisions({"/".join(["group"] * (sfarm.MAX_WALK_DEPTH + 1) + ["item"]): "demo"})
+    monkeypatch.setattr(sfarm, "guard", lambda *_: None)
+    monkeypatch.setattr(sfarm, "diff", excessive_depth)
+    with pytest.raises(RuntimeError, match="directory nesting exceeds"):
+        sfarm.cmd_update(farm, src, layout)
+    assert not farm.exists()
+
+
+def test_partial_unlock_attempts_relock_and_preserves_initial_error(monkeypatch, tmp_path, capsys):
+    original = RuntimeError("initial unlock failure")
+    calls = []
+    def lock(_farm, locked):
+        calls.append(locked)
+        if not locked:
+            raise original
+        raise OSError("secondary failure")
+    monkeypatch.setattr(sfarm, "set_locked", lock)
+    with pytest.raises(RuntimeError) as caught:
+        with sfarm._temporarily_unlocked(tmp_path):
+            pytest.fail("entered a partially unlocked farm")
+    assert caught.value is original
+    assert calls == [False, True]
+    assert "could not restore farm lock" in capsys.readouterr().err
+
+
+def test_cli_admission_keeps_real_parent_steps_and_rejects_link_steps(tmp_path):
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "inside").mkdir()
+    alias = tmp_path / "alias"
+    alias.symlink_to(src / "inside", target_is_directory=True)
+    assert sfarm._admit_cli_directory(src / "inside" / "..") == src
+    farm = sfarm._admit_cli_directory(src / "inside" / ".." / "farm", allow_missing_leaf=True)
+    assert farm == src / "farm"
+    assert sfarm._paths_overlap(src, farm)
+    with pytest.raises(RuntimeError, match="symlink"):
+        sfarm._admit_cli_directory(alias / "..")
+    with pytest.raises(FileNotFoundError):
+        sfarm._admit_cli_directory(tmp_path / "missing" / ".." / "src")
+
+
+@pytest.mark.parametrize("name", ["foreign\\name", "foreign\nname"])
+def test_foreign_posix_directories_are_lock_walk_only(tmp_path, name):
+    farm = tmp_path / "farm"
+    src = tmp_path / "src"
+    nested = farm / name / "child"
+    nested.mkdir(parents=True)
+    src.mkdir()
+    (nested / "item").symlink_to(src / "item")
+    assert sfarm.real_dirs(farm) == [farm, farm / name, nested]
+    fd = sfarm._open_observed_dir(farm, nested)
+    try:
+        assert os.fstat(fd).st_ino == nested.stat().st_ino
+    finally:
+        os.close(fd)
+    assert sfarm.scan(farm, src) == ({}, [name], [])
