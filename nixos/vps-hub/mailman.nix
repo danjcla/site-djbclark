@@ -127,6 +127,16 @@ in
       smtpd_milters = [ "inet:127.0.0.1:${toString milterPort}" ];
       non_smtpd_milters = [ "inet:127.0.0.1:${toString milterPort}" ];
       milter_default_action = "accept";
+      # Conservative outbound pacing for the ~121-member Mailman list to avoid Gmail/Yahoo
+      # throttling; prefer IPv4 for outbound delivery.
+      smtp_destination_rate_delay = "15s";
+      smtp_destination_concurrency_limit = 1;
+      smtp_destination_recipient_limit = 5;
+      smtp_address_preference = "ipv4";
+      initial_destination_concurrency = 1;
+      default_destination_concurrency_failed_cohort_limit = 3;
+      minimal_backoff_time = "600s";
+      maximal_backoff_time = "3600s";
     };
   };
 
@@ -166,6 +176,10 @@ in
       Mode = "s";
       Canonicalization = "relaxed/simple";
       OversignHeaders = "From";
+      # Log signing results and reasons to the journal.
+      Syslog = "yes";
+      SyslogSuccess = "yes";
+      LogWhy = "yes";
     };
   };
 
