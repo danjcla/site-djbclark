@@ -9,6 +9,7 @@ on:
       - nixos/vps-hub/hermes*
       - nixos/vps-hub/secretspec-manifest.toml
       - nixos/tests/hermes-held.nix
+      - nixos/tests/hermes-isolation.nix
       - bin/hermes-migrate-drain
       - bin/hermes-migrate-held-generation
       - bin/hermes-wait-ready
@@ -43,3 +44,5 @@ jobs:
             experimental-features = nix-command flakes
       - name: Rehearse staged generation restoration in an isolated VM
         run: nix build --no-link --print-build-logs ./nixos#checks.x86_64-linux.hermes-held
+      - name: Check Hermes runtime isolation with synthetic state
+        run: nix build --no-link --print-build-logs ./nixos#checks.x86_64-linux.hermes-isolation

@@ -2,6 +2,52 @@
 
 The NixOS draft declares the units in the [migration runbook](../../docs/hermes-migration-runbook.md). Its isolated CI VM has no production executables, state, SSH identity, or broker values. The isolated VM exercises the declared Caddy services with synthetic broker values and local stub backends, PostgreSQL 18 tools, a service-local CAS write and readback, and generation restoration. The host already uses UTC and the declaration preserves it. Production staging readiness requires the host checks below.
 
+## Separating the Hermes runtime
+
+The opt-in `services.hermesMigration.isolateRuntime` switch moves the gateway,
+dashboard, MCP bridge, fork checks, journal writer, bot desktop and the xAI
+refresher that imports the fork to `hermes-runtime`. The user has no operator
+group, sudo grant or shared session bus. The staged launcher still imports
+from an absolute path under the operator home. Inside these units only,
+systemd masks home directories and mounts the runtime's private home there.
+The host sees two separate trees. The dashboard receives only its existing
+signing secret at start. Root-only systemd sockets supply that input and the
+result of the operator-side provider and index checks. Empty inputs fail closed.
+Other services such as LiteLLM and PostgreSQL keep their current identities.
+
+1. Run the flake checks `hermes-held` and `hermes-isolation` in CI. Record the
+   deployed revision and bootable generation. Check the promotion diff against
+   that revision. Preserve existing holds, retain a recovery session outside
+   Hermes and confirm no other migration or upgrade is active.
+2. Before switching, drain the gateway, bot, dashboard, bridge, timers, proxies
+   and xAI refresher. Enforce the gateway and refresher holds. Keep
+   `/var/lib/hermes-migration/isolation.ready` absent. Stop the front ends
+   before the back ends. Never start a second refresher on a copied auth store.
+3. Switch through the reviewed deployment branch with isolation enabled. Check
+   the UID and group, the 0700 runtime home, and the inactive units. Stage the
+   reviewed fork and only required private Hermes state under
+   `/var/lib/hermes-runtime/.hermes` on this host. Exclude the operator's
+   keyrings, shell files, Git credentials, SSH identity, sockets and agent
+   enrollment. Inspect links and hardlinks before ownership changes, preserve
+   SQLite journals and protect the stopped recovery copy. Reject launch hooks
+   or jobs that still depend on operator access. Do not copy the operator home.
+4. Once ready, install an empty root-owned 0644 regular file at the readiness
+   path. Start the bridge and dashboard and check their service UIDs,
+   authentication failures and health before restoring ingress. Restore the
+   original hold state only when the old writers have stopped. Start the sole
+   refresher and gateway, verify their UIDs, cron exclusions and state writes,
+   then restore timers and ingress. Repeat the checks after a restart. Report
+   exceptions without printing environment variables or private diagnostics.
+5. To roll back, first disable GitHub issuance and remove any access to App
+   keys before restoring an operator-capable runtime. Drain in the same order,
+   restore holds and remove the readiness file. Preserve the newest database
+   and rotated auth state. Never execute a runtime-writable fork or its jobs
+   as the operator. Restore a trusted fork and review changed data before
+   returning to the prior generation. Verify one writer and all original holds.
+
+The switch alone does not isolate Paseo, its individual seats, or other
+operator services. Keep GitHub App provisioning separate until those checks pass.
+
 ## What authorized staging needs
 
 - The root-owned `/var/lib/hermes-migration` directory holds administrative permits. Ordinary boot with an empty directory loads the units and starts none of the Hermes runtime. Before an authorized staged start, confirm both `gateway.hold` and `xai-refresher.hold` exist. Provision `staging.ready` only after reviewing the root-owned artifacts, private configs and required services. Leave `cutover.ready` and `funnel.ready` absent during staging. Verify MCP on `http://127.0.0.1:18791/mcp` and leave 8443 unallocated. The root-owned permits deliberately survive package rebuilds.
