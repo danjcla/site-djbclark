@@ -268,8 +268,9 @@ in
   # - The club page emails (/home/djbclark/Maildir/Publish) are bind-mounted at
   #   /home/esekla/club-pages, so esekla reaches them without access to djbclark's home (0700).
   #   Group "users" (only djbclark and esekla) gets read/write there.
-  # - `preview` and `publish` are setuid-root wrappers around fixed scripts in /etc/maynardchess,
-  #   executable only by group users. They take no arguments. esekla still has no sudo.
+  # - `preview` and `publish` run the fixed root-owned scripts in /etc/maynardchess through sudo,
+  #   which esekla may use only for those two scripts, with no arguments and no password.
+  #   (A setuid wrapper was tried first, but bash drops root privileges when it runs a script.)
   fileSystems."/home/esekla/club-pages" = {
     device = "/home/djbclark/Maildir/Publish";
     fsType = "none";
@@ -295,22 +296,23 @@ in
     };
   };
 
-  security.wrappers.preview = {
-    source = "${pkgs.writeShellScript "maynardchess-preview-wrapper" ''
-      exec /etc/maynardchess/preview "$@"
-    ''}";
-    owner = "root";
-    group = "users";
-    permissions = "u+rx,g+x";
-    setuid = true;
-  };
-  security.wrappers.publish = {
-    source = "${pkgs.writeShellScript "maynardchess-publish-wrapper" ''
-      exec /etc/maynardchess/publish "$@"
-    ''}";
-    owner = "root";
-    group = "users";
-    permissions = "u+rx,g+x";
-    setuid = true;
-  };
+  security.sudo.extraRules = [
+    {
+      users = [ "esekla" "djbclark" ];
+      runAs = "root";
+      commands = [
+        { command = "/etc/maynardchess/preview \"\""; options = [ "NOPASSWD" ]; }
+        { command = "/etc/maynardchess/publish \"\""; options = [ "NOPASSWD" ]; }
+      ];
+    }
+  ];
+
+  environment.systemPackages = [
+    (pkgs.writeShellScriptBin "preview" ''
+      exec /run/wrappers/bin/sudo -n /etc/maynardchess/preview
+    '')
+    (pkgs.writeShellScriptBin "publish" ''
+      exec /run/wrappers/bin/sudo -n /etc/maynardchess/publish
+    '')
+  ];
 }
