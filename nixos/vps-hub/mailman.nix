@@ -43,6 +43,24 @@ let
   tlsDir = "/var/lib/postfix-tls";
   tunnelToken = "/etc/credstore/cloudflared-mailman-token";
 
+  # SES relay for @maynardchess.club outbound uses the dedicated SES-only AWS account, which has
+  # SES production access in us-east-1 (granted 2026-12-29). Daniel decided on 2026-12-28 not to
+  # use AWS account djbcmit.
+  sesRelayEnabled = true;
+  sesRelayHost = "[email-smtp.us-east-1.amazonaws.com]:587";
+  # Root-only credential file (root 0600, placed by hand, never in git or the Nix store).
+  # Accepted formats: "user:pass" on line 1, or username on line 1 and password on line 2.
+  sesSmtpCreds = "/etc/credstore/ses-smtp";
+  # Non-secret sender-dependent relay map for SES (referenced only when sesRelayEnabled is true).
+  sesSenderRelay = pkgs.writeText "postfix-ses-sender-relay" ''
+    @${listDomain} ${sesRelayHost}
+  '';
+
+  # Require verified TLS only for the SES next hop; all other destinations keep the NixOS default.
+  sesTlsPolicy = pkgs.writeText "postfix-ses-tls-policy" ''
+    ${sesRelayHost} secure match=nexthop
+  '';
+
   # Catch-all for maynardchess.club: keep all maynard-chess* Mailman addresses (including +VERP/+confirm)
   # unchanged so transport_maps delivers them to LMTP, and forward djbclark@maynardchess.club and any other
   # non-list address on maynardchess.club to djbclark@gmail.com.
@@ -110,6 +128,73 @@ let
   };
 in
 {
+  imports = lib.optional sesRelayEnabled {
+    services.postfix.settings.main = {
+      # Envelope sender for list mail is maynard-chess-bounces@maynardchess.club (VERP), which
+      # matches @maynardchess.club so it relays via SES, and bounces return to that address which
+      # transport_maps delivers to Mailman LMTP; a custom MAIL FROM domain must therefore stay a
+      # subdomain that does not interfere, or be omitted.
+      sender_dependent_relayhost_maps = [ "texthash:${sesSenderRelay}" ];
+      smtp_sender_dependent_authentication = true;
+      smtp_sasl_auth_enable = true;
+      smtp_sasl_password_maps = [ "texthash:/run/postfix-ses/sasl_passwd" ];
+      # Allow SES LOGIN/PLAIN only after the server certificate has been verified.
+      smtp_sasl_tls_verified_security_options = "noanonymous";
+      smtp_tls_policy_maps = [ "texthash:${sesTlsPolicy}" ];
+    };
+
+    # Generate /run/postfix-ses/sasl_passwd (root:postfix 0640) at runtime from /etc/credstore/ses-smtp
+    # (root 0600, placed by hand, never in git or the Nix store). Kept outside /var/lib/postfix/conf,
+    # which postfix-setup wipes and recreates, and generated before postfix starts. If sesRelayEnabled is true and the credential file is missing, ConditionPathExists
+    # skips this unit cleanly and /run/postfix-ses/sasl_passwd remains absent (Postfix starts and
+    # outbound SES delivery defers until credentials are placed and this unit runs).
+    systemd.services.postfix-ses-sasl = {
+      description = "Generate Postfix SES SASL password map from ${sesSmtpCreds}";
+      after = [ "postfix-setup.service" ];
+      requires = [ "postfix-setup.service" ];
+      before = [ "postfix.service" ];
+      requiredBy = [ "postfix.service" ];
+      unitConfig.ConditionPathExists = sesSmtpCreds;
+      path = [ pkgs.coreutils ];
+      serviceConfig = {
+        Type = "oneshot";
+        RemainAfterExit = true;
+        RuntimeDirectory = "postfix-ses";
+        RuntimeDirectoryMode = "0750";
+        Group = "postfix";
+      };
+      script = ''
+        set -euo pipefail
+        umask 027
+        line1=""
+        line2=""
+        {
+          IFS= read -r line1 || true
+          IFS= read -r line2 || true
+        } < ${sesSmtpCreds}
+        line1=$(printf '%s' "$line1" | tr -d '\r')
+        line2=$(printf '%s' "$line2" | tr -d '\r')
+        if [ -n "$line2" ]; then
+          creds="$line1:$line2"
+        else
+          creds="$line1"
+        fi
+        case "$creds" in
+          ?*:*?) ;;
+          *)
+            echo "postfix-ses-sasl: ${sesSmtpCreds} must be 'user:pass' or username on line 1 and password on line 2" >&2
+            exit 1
+            ;;
+        esac
+        tmp=$(mktemp /run/postfix-ses/.sasl_passwd.XXXXXX)
+        printf '@%s %s\n' '${listDomain}' "$creds" > "$tmp"
+        chown root:postfix "$tmp"
+        chmod 0640 "$tmp"
+        mv -f "$tmp" /run/postfix-ses/sasl_passwd
+      '';
+    };
+  };
+
   services.postfix = {
     enable = true;
     settings.main = {
