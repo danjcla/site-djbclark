@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# preview: rebuild the Maynard Chess dev site from the page emails. Does not touch the live site.
+source /etc/maynardchess/club-lib.sh
+if [ $# -ne 0 ]; then echo "usage: preview" >&2; exit 2; fi
+lock_build
+fix_content_perms
+check_index
+echo "Building the preview from $PUB ..."
+build_site
+deploy_to /srv/maynardchess/dev
+echo
+echo "Preview updated. Open http://localhost:8088/ in your browser."
+echo "This works while you are connected with:"
+echo "  ssh -L 8088:127.0.0.1:8088 esekla@ssh.maynardchess.club"
+echo "(Run that command on your own computer and keep the connection open while viewing.)"
+echo "If it looks right, run 'publish' to put it on https://maynardchess.club/."

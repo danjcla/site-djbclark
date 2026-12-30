@@ -73,6 +73,21 @@ let
   '';
 
   uwsgiSocket = "unix:/run/mailman-web.socket";
+  # Maple-and-walnut club theme. Base templates are derived from the installed
+  # Mailman packages so upstream template changes are retained on upgrade.
+  clubTheme = ./mailman/club-theme;
+  clubCssVersion = builtins.substring 0 12 (builtins.hashFile "sha256" ./mailman/club-theme/static/maynardchess/club.css);
+  clubTemplates = pkgs.runCommand "maynardchess-mailman-templates" {
+    nativeBuildInputs = [ pkgs.python3 ];
+  } ''
+    python3 ${clubTheme}/build-templates.py \
+      ${config.services.mailman.packageSet.postorius} \
+      ${config.services.mailman.packageSet.hyperkitty} \
+      ${clubTheme}/templates \
+      $out \
+      ${clubCssVersion}
+  '';
+
   dkimDns = pkgs.writeShellApplication {
     name = "mailman-dkim-dns";
     runtimeInputs = [
@@ -226,6 +241,7 @@ in
         "https://${forumsWebHost}"
       ];
       ACCOUNT_DEFAULT_HTTP_PROTOCOL = "https";
+      STATICFILES_DIRS = [ "${clubTheme}/static" ];
       DEFAULT_FROM_EMAIL = "noreply@${listDomain}";
     };
   };
@@ -348,6 +364,41 @@ in
   };
 
   networking.firewall.allowedTCPPorts = [ 25 ];
+
+  # Install the club's confirmation email template on every boot and configuration change.
+  # Mailman reads this file from its mutable template directory.
+  systemd.services.mailman-club-confirmation = {
+    description = "Install the Maynard Chess subscription confirmation email";
+    after = [ "local-fs.target" ];
+    before = [ "mailman.service" ];
+    wantedBy = [
+      "multi-user.target"
+      "mailman.service"
+    ];
+    serviceConfig = {
+      Type = "oneshot";
+      RemainAfterExit = true;
+      User = "mailman";
+      Group = "mailman";
+      UMask = "0027";
+      ExecStop = "${pkgs.coreutils}/bin/rm -f /var/lib/mailman/templates/lists/maynard-chess.${listDomain}/en/list:user:action:subscribe.txt";
+    };
+    path = [ pkgs.coreutils ];
+    script = ''
+      dir=/var/lib/mailman/templates/lists/maynard-chess.${listDomain}/en
+      mkdir -p "$dir"
+      install -m 0640 \
+        ${clubTheme}/confirmation-subscribe.txt \
+        "$dir/.list-user-action-subscribe.tmp"
+      mv -f "$dir/.list-user-action-subscribe.tmp" "$dir/list:user:action:subscribe.txt"
+    '';
+  };
+
+  # Add the club templates ahead of the application templates while retaining
+  # mailman-web's default template loaders and context processors across upgrades.
+  environment.etc."mailman3/settings.py".text = lib.mkAfter ''
+    TEMPLATES[0]["DIRS"] = ["${clubTemplates}", *TEMPLATES[0].get("DIRS", [])]
+  '';
 
   environment.systemPackages = [
     dkimDns

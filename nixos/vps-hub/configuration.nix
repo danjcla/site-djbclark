@@ -27,6 +27,7 @@
     ./mailman.nix
     ./matrix.nix
     ./vote-sso.nix
+    ./reboot-resilience.nix
     ../modules/google-proxy.nix
   ];
 
@@ -412,14 +413,23 @@
     "flakes"
   ];
 
-  # Builds from git like vps-primary (2026-11-09): github:djbclark/site-djbclark, branch deploy-vps-hub, flake in
+  # Builds from git like vps-primary (2026-11-09): git+https://github.com/frdminc/site-djbclark, branch deploy-vps-hub, flake in
   # nixos/. Deploy = `git push origin master:deploy-vps-hub`, then `systemctl start nixos-upgrade` on the host (or wait
   # for the 04:00 run). nixpkgs and bot-briefs are exactly nixos/flake.lock. Kernel/initrd changes reboot only inside
   # the 03:00-05:00 window. The private runtime config stays on the host (services.briefs.configFile).
+  # Use a registry name: the auto-upgrade module inserts the flake reference into
+  # its shell script without quoting, where the URL's "&" would split the command.
+  nix.registry.vps-hub-config.to = {
+    type = "git";
+    url = "https://github.com/frdminc/site-djbclark";
+    ref = "deploy-vps-hub";
+    dir = "nixos";
+  };
+
   system.autoUpgrade = {
     enable = true;
     operation = "switch";
-    flake = "github:djbclark/site-djbclark/deploy-vps-hub?dir=nixos#vps-hub";
+    flake = "vps-hub-config#vps-hub";
     upgrade = false;
     dates = "04:00";
     randomizedDelaySec = "45min";
@@ -451,8 +461,7 @@
   nix.optimise.automatic = true;
   boot.loader.grub.configurationLimit = 10;
 
-  # Cap the persistent journal (754 MB on 2026-10-24 on a 30 GB root, djbclark disk hygiene).
-  services.journald.extraConfig = "SystemMaxUse=200M";
+  # Journal cap and sync interval moved to ./reboot-resilience.nix (1G, SyncIntervalSec=1s, 2026-12-30).
 
   # tendcf's CFEngine fork: package and work directory only. cf-execd stays off: tendcf
   # enforces nothing on a Nix host (tendcf spec D3; djbclark go-ahead 2026-11-01).

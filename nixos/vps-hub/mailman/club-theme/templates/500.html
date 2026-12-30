@@ -1,0 +1,22 @@
+{% load i18n %}
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Server Error | Maynard Chess</title>
+    <link rel="stylesheet" href="/static/postorius/libs/bootstrap/css/bootstrap.min.css">
+    <link rel="stylesheet" href="/static/django-mailman3/css/main.css">
+    <link rel="stylesheet" href="/static/postorius/css/style.css">
+    {% block additionalcss %}{% endblock %}
+    {% include "maynardchess/head.html" %}
+  </head>
+  <body class="mc-club mc-error">
+    {% include "maynardchess/header.html" %}
+    <div class="container-xxl" role="main" id="mc-main">
+      <h1>{% trans 'Server error' %}</h1>
+      <div class="alert alert-danger">{% trans "An error occurred while processing your request." %}</div>
+    </div>
+    {% include "maynardchess/footer.html" %}
+  </body>
+</html>

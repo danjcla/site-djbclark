@@ -10,6 +10,7 @@ private_roster "List admin only" becomes member_roster_visibility moderators.
 """
 import json
 import os
+import re
 
 from mailman.config import config
 from mailman.interfaces.action import Action
@@ -55,6 +56,14 @@ def _ensure_role(mlist, email, role, display_name=""):
     return member, False
 
 
+
+def _current_club_url(text):
+    """Replace the retired club website in text restored from the MIT export."""
+    if not isinstance(text, str):
+        return text
+    return re.sub(r"https?://chess\.maynard\.wiki(?![\w.-])(/?)", lambda m: "https://maynardchess.club/", text)
+
+
 def apply(stage, new_owner):
     from mailman.database.transaction import transaction
     subs = json.load(open(os.path.join(stage, "subscribers.json")))
@@ -75,8 +84,11 @@ def apply(stage, new_owner):
         try:
             # Settings.
             mlist.display_name = g.get("real_name") or mlist.display_name
-            mlist.description = g.get("description", mlist.description)
-            mlist.info = g.get("info", mlist.info)
+            mlist.description = _current_club_url(g.get("description", mlist.description))
+            imported_info = g.get("info", mlist.info)
+            if imported_info == "Please visit https://chess.maynard.wiki":
+                imported_info = "Please visit [https://maynardchess.club/](https://maynardchess.club/)"
+            mlist.info = _current_club_url(imported_info)
             mlist.subject_prefix = g.get("subject_prefix", mlist.subject_prefix)
             mlist.reply_goes_to_list = REPLY.get(str(g.get("reply_goes_to_list", "")).lower(),
                                                  mlist.reply_goes_to_list)
@@ -173,7 +185,7 @@ def apply(stage, new_owner):
         tdir = os.path.join(config.TEMPLATE_DIR, "lists", mlist.list_id, lang)
         for key, name in (("msg_footer", "list:member:regular:footer.txt"),
                           ("msg_header", "list:member:regular:header.txt")):
-            text = nd.get(key, "")
+            text = _current_club_url(nd.get(key, ""))
             path = os.path.join(tdir, name)
             if text:
                 os.makedirs(tdir, exist_ok=True)

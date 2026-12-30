@@ -1,0 +1,4 @@
+# Copies of files at the root of /home/djbclark/src/maynardchess-imap2blog on vps-hub.
+# That directory is not a git repository, so these copies are the backup.
+# justfile: club build recipes (build, sandbox, prod) used by preview and publish.
+# club-env.sh: build environment sourced before just build.

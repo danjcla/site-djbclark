@@ -1,0 +1,35 @@
+{% extends "admin/base.html" %}
+{% load i18n static %}
+
+{% block title %}{% if subtitle %}{{ subtitle }} | {% endif %}{{ title }} | {{ site_title|default:_('Django site admin') }}{% endblock %}
+
+{% block extrastyle %}{{ block.super }}<link rel="stylesheet" href="{% static 'maynardchess/admin.css' %}?v=__MC_ADMIN_CSS_VERSION__">{% endblock %}
+
+{% block extrahead %}{{ block.super }}<link rel="icon" type="image/svg+xml" sizes="any" href="https://maynardchess.club/favicon.svg?v=ddfd4fe5fe">{% endblock %}
+
+{% block branding %}
+<div class="mc-admin-club">
+  <nav aria-label="Site">
+    <ul>
+      <li><a class="brand" href="https://maynardchess.club/"><img class="mc-admin-logo" src="https://maynardchess.club/logo.svg?v=ddfd4fe5fe" alt="Maynard Chess"/><span aria-hidden="true">Maynard Chess</span></a></li>
+      <li><a href="https://maynardchess.club/index.html">Home</a></li>
+      <li><a href="https://forums.maynardchess.club/">Forums</a></li>
+      <li><a href="https://mail.maynardchess.club/mailman/postorius/lists/maynard-chess.maynardchess.club/">Mailing list</a></li>
+    </ul>
+  </nav>
+</div>
+
+<div id="site-name"><a href="{% url 'admin:index' %}">{{ site_header|default:_('Django administration') }}</a></div>
+{% if user.is_anonymous %}
+  {% include "admin/color_theme_toggle.html" %}
+{% endif %}
+{% endblock %}
+
+{% block nav-global %}{% endblock %}
+
+{% block footer %}
+<div class="mc-admin-footer">
+  <p><a href="https://maynardchess.club/">Maynard Chess</a> · <a href="https://forums.maynardchess.club/">Forum archives</a> · <a href="https://mail.maynardchess.club/mailman/postorius/lists/maynard-chess.maynardchess.club/">Mailing list</a></p>
+  <p><small>&copy; Maynard-area Chess Club (#MaChessC). The club is entirely free.</small></p>
+</div>
+{% endblock %}

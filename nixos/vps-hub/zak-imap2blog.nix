@@ -28,6 +28,7 @@
 #     scp /workspace/zak-hosting/instamp.cpp esekla@vps-hub:instamp.cpp
 # Not deployed while /var/lib/hermes-migration/upgrade.hold is set.
 {
+  config,
   pkgs,
   lib,
   ...
@@ -57,6 +58,37 @@ let
   staticHost = root: {
     root = "${webRoot}/${root}";
     locations."/".tryFiles = "$uri $uri/ =404";
+  };
+
+  # Old MediaWiki URLs (/wiki/..., /w/index.php?title=..., /index.php?title=...)
+  # redirect to the matching imap2blog page; anything else under them goes home.
+  wikiRedirects = ''
+    location = /wiki { return 301 /; }
+    location = /wiki/ { return 301 /; }
+    location = /wiki/Main_Page { return 301 /; }
+    location = /wiki/Maynard-area_Chess_Club { return 301 /; }
+    location = /wiki/Maynard-area_Chess_Club/ { return 301 /; }
+    location = /wiki/Maynard-area_Chess_Club/Accounting { return 301 /1798560480_Accounting_history_g1_180008.html; }
+    location = /wiki/Maynard-area_Chess_Club/Clocks_HOWTO { return 301 /1767020580_Chess_clocks_HOWTO_g2_200004.html; }
+    location = /wiki/Maynard-area_Chess_Club/Donate { return 301 /1767020640_Donations_g1_200005.html; }
+    location = /wiki/Maynard-area_Chess_Club/KidsChess5x6 { return 301 /1798560360_Chess_variants_for_kids_g1_180006.html; }
+    location = /wiki/Maynard-area_Chess_Club/Organizing_Notes { return 301 /1798560420_Organizing_notes_g1_180007.html; }
+    location = /wiki/Area { return 301 /1798560540_Area_g1_180009.html; }
+    location = /wiki/Category:Area { return 301 /1798560540_Area_g1_180009.html; }
+    location ^~ /wiki/Area/ { return 301 /1798560540_Area_g1_180009.html; }
+    location = /wiki/File:KidsChess5x6.pdf { return 301 /media/KidsChess5x6.pdf; }
+    location = /wiki/File:Chess_Club_Donations_Begging.jpg { return 301 /media/Chess_Club_Donations_Begging.jpg; }
+    location = /wiki/File:Avery5520_Return_Address_Labels.pdf { return 301 /media/Avery5520_Return_Address_Labels.pdf; }
+    location = /wiki/File:Avery5520_Area_Community_B-Board_Requests.pdf { return 301 /media/Avery5520_Area_Community_B-Board_Requests.pdf; }
+    location ^~ /wiki/ { return 301 /; }
+    location ~ ^/(w/)?index\.php$ {
+      if ($arg_title = "") { return 301 /; }
+      rewrite ^ /wiki/$arg_title? permanent;
+    }
+  '';
+
+  prodHost = staticHost "prod" // {
+    extraConfig = wikiRedirects;
   };
 
   # Per-user build tools: only esekla's login profile gets them.
@@ -192,7 +224,7 @@ in
     virtualHosts = {
       ${devHost} = staticHost "dev";
     }
-    // lib.genAttrs prodHosts (_: staticHost "prod")
+    // lib.genAttrs prodHosts (_: prodHost)
     // {
       # Bare loopback URLs (no Host header, no /etc/hosts): 127.0.0.1:8088 is the dev site and
       # 127.0.0.1:8089 the prod site, each the default server on its port. The Host-based names
@@ -200,7 +232,7 @@ in
       "maynardchess-dev-loopback" = staticHost "dev" // {
         default = true;
       };
-      "maynardchess-prod-loopback" = staticHost "prod" // {
+      "maynardchess-prod-loopback" = prodHost // {
         default = true;
         listen = [
           {
@@ -215,4 +247,72 @@ in
       };
     };
   };
+
+  # Tailnet-only HTTPS preview of the club dev site. Separate port; never funnel it.
+  systemd.services.maynardchess-dev-tailscale-serve = {
+    description = "Serve the Maynard Chess dev site on the tailnet over HTTPS 22443";
+    wantedBy = [ "multi-user.target" ];
+    after = [ "tailscaled.service" "nginx.service" ];
+    bindsTo = [ "tailscaled.service" ];
+    wants = [ "nginx.service" ];
+    serviceConfig = {
+      Type = "oneshot";
+      RemainAfterExit = true;
+      ExecStartPre = "${pkgs.coreutils}/bin/timeout 120 ${pkgs.bash}/bin/sh -c 'until ${config.services.tailscale.package}/bin/tailscale status >/dev/null 2>&1; do sleep 1; done'";
+      ExecStart = "${pkgs.bash}/bin/sh -c 'for i in 1 2 3 4 5 6; do ${config.services.tailscale.package}/bin/tailscale serve --bg --https=22443 http://127.0.0.1:8088 && exit 0; sleep $$i; done; exit 1'";
+      ExecStop = "${pkgs.bash}/bin/sh -c 'for i in 1 2 3 4 5 6; do ${config.services.tailscale.package}/bin/tailscale serve --https=22443 off && exit 0; sleep $$i; done; exit 1'";
+    };
+  };
+
+  # Zak edits and publishes the live club site himself (Daniel approved, 2026-12-29).
+  # - The club page emails (/home/djbclark/Maildir/Publish) are bind-mounted at
+  #   /home/esekla/club-pages, so esekla reaches them without access to djbclark's home (0700).
+  #   Group "users" (only djbclark and esekla) gets read/write there.
+  # - `preview` and `publish` run the fixed root-owned scripts in /etc/maynardchess through sudo,
+  #   which esekla may use only for those two scripts, with no arguments and no password.
+  #   (A setuid wrapper was tried first, but bash drops root privileges when it runs a script.)
+  fileSystems."/home/esekla/club-pages" = {
+    device = "/home/djbclark/Maildir/Publish";
+    fsType = "none";
+    options = [ "bind" ];
+  };
+
+  environment.etc = {
+    "maynardchess/club-lib.sh" = {
+      source = ./maynardchess-club/club-lib.sh;
+      mode = "0644";
+    };
+    "maynardchess/club-backup.sh" = {
+      source = ./maynardchess-club/club-backup.sh;
+      mode = "0755";
+    };
+    "maynardchess/preview" = {
+      source = ./maynardchess-club/preview;
+      mode = "0755";
+    };
+    "maynardchess/publish" = {
+      source = ./maynardchess-club/publish;
+      mode = "0755";
+    };
+  };
+
+  security.sudo.extraRules = [
+    {
+      users = [ "esekla" "djbclark" ];
+      runAs = "root";
+      commands = [
+        { command = "/etc/maynardchess/preview \"\""; options = [ "NOPASSWD" ]; }
+        { command = "/etc/maynardchess/publish \"\""; options = [ "NOPASSWD" ]; }
+      ];
+    }
+  ];
+
+  environment.systemPackages = [
+    (pkgs.writeShellScriptBin "preview" ''
+      exec /run/wrappers/bin/sudo -n /etc/maynardchess/preview
+    '')
+    (pkgs.writeShellScriptBin "publish" ''
+      exec /run/wrappers/bin/sudo -n /etc/maynardchess/publish
+    '')
+  ];
 }
