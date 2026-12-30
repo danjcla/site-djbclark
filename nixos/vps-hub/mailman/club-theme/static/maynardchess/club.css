@@ -580,3 +580,13 @@ body.mc-club .mc-footer small { font-size: 0.833em; }
 /* Improve readability of labels in the forum sidebar. */
 body.mc-club .overview .stats .caption { color: var(--mc-muted); }
 body.mc-club .overview .stats .chart-data { border-color: var(--mc-tan); }
+
+/* Keep the signed-in user menu inside narrow phone screens. */
+@media (max-width: 767.98px) {
+ body.mc-hyperkitty #navbar-main .auth > .dropdown-menu.show {
+   position: fixed !important;
+   right: 8px !important;
+   left: auto !important;
+   max-width: calc(100vw - 16px);
+ }
+}
