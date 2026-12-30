@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# publish: rebuild the Maynard Chess site from the page emails, update dev and the live site,
+# then back up the page emails to the private club-pages branch on GitHub.
+source /etc/maynardchess/club-lib.sh
+if [ $# -ne 0 ]; then echo "usage: publish" >&2; exit 2; fi
+lock_build
+fix_content_perms
+check_index
+echo "Building the site from $PUB ..."
+build_site
+deploy_to /srv/maynardchess/dev
+deploy_to /srv/maynardchess/prod
+echo "Live site updated: https://maynardchess.club/"
+
+echo "Backing up the page emails to GitHub (club-pages branch) ..."
+if as_daniel /etc/maynardchess/club-backup.sh; then
+  :
+else
+  echo "Warning: the live site was updated, but the GitHub backup failed. Tell Daniel." >&2
+  exit 1
+fi

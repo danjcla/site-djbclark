@@ -263,4 +263,54 @@ in
       ExecStop = "${pkgs.bash}/bin/sh -c 'for i in 1 2 3 4 5 6; do ${config.services.tailscale.package}/bin/tailscale serve --https=22443 off && exit 0; sleep $$i; done; exit 1'";
     };
   };
+
+  # Zak edits and publishes the live club site himself (Daniel approved, 2026-12-29).
+  # - The club page emails (/home/djbclark/Maildir/Publish) are bind-mounted at
+  #   /home/esekla/club-pages, so esekla reaches them without access to djbclark's home (0700).
+  #   Group "users" (only djbclark and esekla) gets read/write there.
+  # - `preview` and `publish` are setuid-root wrappers around fixed scripts in /etc/maynardchess,
+  #   executable only by group users. They take no arguments. esekla still has no sudo.
+  fileSystems."/home/esekla/club-pages" = {
+    device = "/home/djbclark/Maildir/Publish";
+    fsType = "none";
+    options = [ "bind" ];
+  };
+
+  environment.etc = {
+    "maynardchess/club-lib.sh" = {
+      source = ./maynardchess-club/club-lib.sh;
+      mode = "0644";
+    };
+    "maynardchess/club-backup.sh" = {
+      source = ./maynardchess-club/club-backup.sh;
+      mode = "0755";
+    };
+    "maynardchess/preview" = {
+      source = ./maynardchess-club/preview;
+      mode = "0755";
+    };
+    "maynardchess/publish" = {
+      source = ./maynardchess-club/publish;
+      mode = "0755";
+    };
+  };
+
+  security.wrappers.preview = {
+    source = "${pkgs.writeShellScript "maynardchess-preview-wrapper" ''
+      exec /etc/maynardchess/preview "$@"
+    ''}";
+    owner = "root";
+    group = "users";
+    permissions = "u+rx,g+x";
+    setuid = true;
+  };
+  security.wrappers.publish = {
+    source = "${pkgs.writeShellScript "maynardchess-publish-wrapper" ''
+      exec /etc/maynardchess/publish "$@"
+    ''}";
+    owner = "root";
+    group = "users";
+    permissions = "u+rx,g+x";
+    setuid = true;
+  };
 }

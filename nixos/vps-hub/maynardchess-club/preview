@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+# preview: rebuild the Maynard Chess dev site from the page emails. Does not touch the live site.
+source /etc/maynardchess/club-lib.sh
+if [ $# -ne 0 ]; then echo "usage: preview" >&2; exit 2; fi
+lock_build
+fix_content_perms
+check_index
+echo "Building the preview from $PUB ..."
+build_site
+deploy_to /srv/maynardchess/dev
+echo
+echo "Preview updated: https://vps-hub.greyhound-sidemirror.ts.net:22443/"
+echo "If it looks right, run 'publish' to put it on https://maynardchess.club/."
