@@ -26,6 +26,67 @@ def find_base(package, app):
     return matches[0]
 
 
+def build_summary(postorius, out):
+    """Put the original anonymous subscription form first on the list summary."""
+    summary = (find_base(postorius, "postorius").parent / "lists/summary.html").read_text()
+    forms = list(re.finditer(
+        r'<form action="\{% url \'list_anonymous_subscribe\' list\.list_id %\}".*?</form>',
+        summary,
+        flags=re.S,
+    ))
+    if len(forms) != 1:
+        raise SystemExit("postorius summary: expected one anonymous subscription form")
+    anon_form = forms[0].group(0)
+
+    top = '''    {% if not user.is_authenticated and anon_subscribe %}
+      <section class="mc-join" id="join" aria-labelledby="mc-join-heading">
+        <h2 id="mc-join-heading">{% trans 'Join the Maynard Chess mailing list' %}</h2>
+        <p>{% trans 'No account needed. Enter your email address, then confirm using the email we send you.' %}</p>
+        ''' + anon_form + '''
+        <p class="mc-join-secondary">
+          {% trans 'To manage or cancel a subscription on the web,' %}
+          <a href="{% url LOGIN_URL %}?next={{ next|default:request.path|urlencode }}">{% trans 'sign in' %}</a>.
+          {% trans 'You need an account to use the subscription management pages.' %}
+        </p>
+      </section>
+    {% endif %}
+
+'''
+
+    lower = '''    {% else %}
+      {% if not anon_subscribe %}
+      __MC_ORIGINAL__
+      {% endif %}
+    {% endif %}
+
+'''
+    # Match only the anonymous subscription section, retaining upstream content
+    # as a fallback if anonymous subscriptions are disabled.
+    pattern = (
+        r"    \{% else %\}\n      <div>\n"
+        r"        <h2>\{% trans 'Subscription / Unsubscription' %\}</h2>"
+        r".*?(?=    \{# List metrics #\})"
+    )
+
+    def replace_lower(match):
+        original = match.group(0)
+        if not original.startswith("    {% else %}\n") or not original.rstrip().endswith("{% endif %}"):
+            raise SystemExit("postorius summary: unexpected anonymous subscription section")
+        inner = original[len("    {% else %}\n"):original.rstrip().rfind("{% endif %}")]
+        return lower.replace("      __MC_ORIGINAL__\n", inner)
+
+    summary = replace_once(summary, pattern, replace_lower, "postorius summary")
+    summary = replace_once(
+        summary,
+        r"\{% block content %\}\n",
+        lambda m: m.group(0) + "\n" + top,
+        "postorius summary",
+    )
+    target = out / "postorius/lists/summary.html"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(summary)
+
+
 def main():
     postorius, hyperkitty, fragments, output, version = sys.argv[1:]
     out = Path(output)
@@ -60,6 +121,8 @@ def main():
         target = out / app / "base.html"
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(text)
+
+    build_summary(postorius, out)
 
 
 if __name__ == "__main__":

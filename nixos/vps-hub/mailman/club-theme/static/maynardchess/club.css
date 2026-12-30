@@ -587,3 +587,32 @@ body.mc-club .overview .stats .chart-data { border-color: var(--mc-tan); }
    flex-wrap: wrap !important;
  }
 }
+/* Anonymous subscription form at the top of the Postorius list summary. */
+body.mc-postorius .mc-join {
+  margin: 1.25rem 0 1.5rem;
+  padding: 1.5rem;
+  background: var(--mc-paper);
+  border: 1px solid var(--mc-tan);
+  border-top: 4px solid var(--mc-walnut);
+  border-radius: 6px;
+}
+
+body.mc-postorius .mc-join h2 {
+  margin-top: 0;
+  margin-bottom: 0.75rem;
+  color: var(--mc-walnut);
+}
+
+body.mc-postorius .mc-join-secondary {
+  margin: 1rem 0 0;
+  padding-top: 0.85rem;
+  border-top: 1px solid var(--mc-line);
+  color: var(--mc-muted);
+  font-size: 0.9rem;
+}
+
+@media (max-width: 767.98px) {
+  body.mc-postorius .mc-join {
+    padding: 1rem;
+  }
+}

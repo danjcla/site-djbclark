@@ -365,6 +365,35 @@ in
 
   networking.firewall.allowedTCPPorts = [ 25 ];
 
+  # Install the club's confirmation email template on every boot and configuration change.
+  # Mailman reads this file from its mutable template directory.
+  systemd.services.mailman-club-confirmation = {
+    description = "Install the Maynard Chess subscription confirmation email";
+    after = [ "local-fs.target" ];
+    before = [ "mailman.service" ];
+    wantedBy = [
+      "multi-user.target"
+      "mailman.service"
+    ];
+    serviceConfig = {
+      Type = "oneshot";
+      RemainAfterExit = true;
+      User = "mailman";
+      Group = "mailman";
+      UMask = "0027";
+      ExecStop = "${pkgs.coreutils}/bin/rm -f /var/lib/mailman/templates/lists/maynard-chess.${listDomain}/en/list:user:action:subscribe.txt";
+    };
+    path = [ pkgs.coreutils ];
+    script = ''
+      dir=/var/lib/mailman/templates/lists/maynard-chess.${listDomain}/en
+      mkdir -p "$dir"
+      install -m 0640 \
+        ${clubTheme}/confirmation-subscribe.txt \
+        "$dir/.list-user-action-subscribe.tmp"
+      mv -f "$dir/.list-user-action-subscribe.tmp" "$dir/list:user:action:subscribe.txt"
+    '';
+  };
+
   # Add the club templates ahead of the application templates while retaining
   # mailman-web's default template loaders and context processors across upgrades.
   environment.etc."mailman3/settings.py".text = lib.mkAfter ''
