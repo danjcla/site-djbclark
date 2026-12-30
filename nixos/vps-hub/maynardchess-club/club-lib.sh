@@ -33,12 +33,12 @@ check_index() {
 
 build_site() {
   cd "$CLUB"
-  as_daniel bash -c 'source ./club-env.sh && cd imap2blog && make build-site'
+  as_daniel bash -c 'source ./club-env.sh && just build'
 }
 
 # rsync runs as root so publishing works whatever the prod directory ownership is
 # (systemd-tmpfiles resets /srv/maynardchess/prod to esekla on activation).
-# -L copies symlink targets as files, as the earlier prod deploys did.
+# -l keeps symlinks (index.html -> rank1_1.html) as symlinks.
 deploy_to() {
   local dest=$1
   rsync -rl --delete --exclude '.*' --chmod=Du=rwx,Dgo=rx,Fu=rw,Fgo=r "$CLUB/build/site/" "$dest/"
