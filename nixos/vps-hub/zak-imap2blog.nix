@@ -77,8 +77,6 @@ let
     location = /wiki/Category:Area { return 301 /1798560540_Area_g1_180009.html; }
     location ^~ /wiki/Area/ { return 301 /1798560540_Area_g1_180009.html; }
     location = /wiki/File:KidsChess5x6.pdf { return 301 /media/KidsChess5x6.pdf; }
-    location = /wiki/File:Chess-Flyer-4x6-v7.png { return 301 /media/Chess-Flyer-4x6-v7.png; }
-    location = /wiki/File:Maynard_Chess_Club_Flyer.jpg { return 301 /media/Maynard_Chess_Club_Flyer.jpg; }
     location = /wiki/File:Chess_Club_Donations_Begging.jpg { return 301 /media/Chess_Club_Donations_Begging.jpg; }
     location = /wiki/File:Avery5520_Return_Address_Labels.pdf { return 301 /media/Avery5520_Return_Address_Labels.pdf; }
     location = /wiki/File:Avery5520_Area_Community_B-Board_Requests.pdf { return 301 /media/Avery5520_Area_Community_B-Board_Requests.pdf; }
