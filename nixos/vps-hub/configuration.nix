@@ -19,6 +19,7 @@
     ./tailscale-scoped-dns.nix
     ./sudo-secretspec.nix
     ./briefs.nix
+    ./tailscale-serve-boot.nix
     ./rex.nix
     ./ade-nats.nix
     ./ade-nats-cloud.nix
