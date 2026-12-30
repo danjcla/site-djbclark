@@ -36,6 +36,14 @@
   networking.networkmanager.enable = true;
   networking.firewall.allowedTCPPorts = [ 22 ];
 
+  # ConfusedTCP (CVE-2026-157840). Keep this at the top of INPUT: ts-input and the
+  # established/related rule in nixos-fw otherwise accept ICMP errors first.
+  # The rule survives firewall reloads; check before inserting to avoid duplicates.
+  networking.firewall.extraCommands = ''
+    iptables -w -C INPUT ! -i lo -p icmp --icmp-type destination-unreachable -m u32 --u32 "0>>22&0x3C@20=0x7f000006" -j DROP 2>/dev/null || \
+      iptables -w -I INPUT 1 ! -i lo -p icmp --icmp-type destination-unreachable -m u32 --u32 "0>>22&0x3C@20=0x7f000006" -j DROP
+  '';
+
   users.users.root.openssh.authorizedKeys.keys = [
     "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIKaWfTezsujYpykja7WRikq6jjw3r5vKgcO8o1nSaNoB djbclark@vps-primary-automation"
     # Radar security-watch inventory (restrict,pty; needs root for rootful podman ps/images)
