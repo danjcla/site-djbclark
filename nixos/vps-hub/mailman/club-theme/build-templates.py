@@ -5,6 +5,7 @@ Postorius 1.3.13 and HyperKitty 1.3.12 do not expose their header or footer as
 template blocks. Keep their installed templates intact apart from inserting the
 club header and stylesheet and replacing the web footer.
 """
+import hashlib
 import re
 import shutil
 import sys
@@ -33,6 +34,11 @@ def main():
         path.chmod(0o755 if path.is_dir() else 0o644)
     head = out / "maynardchess/head.html"
     head.write_text(head.read_text().replace("__MC_CSS_VERSION__", version))
+
+    admin = out / "admin/base_site.html"
+    admin_css = Path(__file__).resolve().parent / "static/maynardchess/admin.css"
+    admin_version = hashlib.sha256(admin_css.read_bytes()).hexdigest()[:12]
+    admin.write_text(admin.read_text().replace("__MC_ADMIN_CSS_VERSION__", admin_version))
 
     apps = [
         ("postorius", postorius, r'<header\s+class="navbar\b[^"]*">'),
