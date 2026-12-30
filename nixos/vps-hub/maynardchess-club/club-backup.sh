@@ -18,7 +18,7 @@ git checkout -q --detach backup/club-pages
 git reset -q --hard backup/club-pages
 mkdir -p Publish/cur
 rsync -r --delete --exclude '.*' "$PUB/cur/" Publish/cur/
-( cd Publish/cur && find . -maxdepth 1 -type f -printf 'Publish/cur/%P\0' | sort -z | xargs -0 sha256sum ) > SHA256SUMS
+find Publish/cur -maxdepth 1 -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum > SHA256SUMS
 git add -A -- Publish SHA256SUMS
 if git diff --cached --quiet; then
   echo "GitHub backup already up to date ($(git rev-parse --short HEAD))."
