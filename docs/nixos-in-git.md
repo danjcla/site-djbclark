@@ -8,7 +8,7 @@ Hetzner host, vps-primary, is retired from active service.
 1. `nixos/flake.nix` + `nixos/flake.lock` define `nixosConfigurations.vps-hub`
    (modules: `nixos/vps-hub/configuration.nix`, `disko.nix`).
 2. The host's `system.autoUpgrade` pulls
-   `github:djbclark/site-djbclark/deploy-vps-hub?dir=nixos#vps-hub` (this repo is
+   `git+https://github.com/frdminc/site-djbclark?ref=deploy-vps-hub&dir=nixos#vps-hub` (this repo is
    public, so no credentials) every night at 04:00 UTC (plus a random delay of up to 45 min).
 3. **`deploy-vps-hub` is a promotion branch**, not `master`. Many agents commit to
    `master`, and an unattended host that also reboots itself must not run whatever landed

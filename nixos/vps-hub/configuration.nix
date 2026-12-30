@@ -413,14 +413,14 @@
     "flakes"
   ];
 
-  # Builds from git like vps-primary (2026-11-09): github:djbclark/site-djbclark, branch deploy-vps-hub, flake in
+  # Builds from git like vps-primary (2026-11-09): git+https://github.com/frdminc/site-djbclark, branch deploy-vps-hub, flake in
   # nixos/. Deploy = `git push origin master:deploy-vps-hub`, then `systemctl start nixos-upgrade` on the host (or wait
   # for the 04:00 run). nixpkgs and bot-briefs are exactly nixos/flake.lock. Kernel/initrd changes reboot only inside
   # the 03:00-05:00 window. The private runtime config stays on the host (services.briefs.configFile).
   system.autoUpgrade = {
     enable = true;
     operation = "switch";
-    flake = "github:djbclark/site-djbclark/deploy-vps-hub?dir=nixos#vps-hub";
+    flake = "git+https://github.com/frdminc/site-djbclark?ref=deploy-vps-hub&dir=nixos#vps-hub";
     upgrade = false;
     dates = "04:00";
     randomizedDelaySec = "45min";
