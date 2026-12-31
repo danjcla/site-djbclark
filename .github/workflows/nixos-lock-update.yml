@@ -14,6 +14,7 @@
 # says so. GitHub also emails the failed run itself. Design: docs/nixos-in-git.md.
 #
 # Setup: TELEGRAM_BOT_TOKEN as a repository secret (already used by the other monitors here).
+# Promotion uses VPS_HUB_PROMOTE_APP_ID and VPS_HUB_PROMOTE_APP_PRIVATE_KEY repository secrets.
 # Test the alarm path with: gh workflow run nixos-lock-update.yml -f simulate_failure=true
 
 ---
@@ -141,8 +142,20 @@ jobs:
           echo "::error::could not push the lock commit to master after 3 attempts."
           exit 1
 
+      - name: Create GitHub App token for deploy-vps-hub
+        id: promote-app
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          app-id: ${{ secrets.VPS_HUB_PROMOTE_APP_ID }}
+          private-key: ${{ secrets.VPS_HUB_PROMOTE_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ github.event.repository.name }}
+          permission-contents: write
+
       - name: Promote to deploy-vps-hub
         id: promote
+        env:
+          PROMOTE_APP_TOKEN: ${{ steps.promote-app.outputs.token }}
         run: |
           set -euo pipefail
           git fetch --quiet origin master "$DEPLOY_BRANCH"
@@ -155,7 +168,15 @@ jobs:
             if [ -n "$pending" ]; then
               state=blocked
             elif git merge-base --is-ancestor "origin/$DEPLOY_BRANCH" origin/master; then
-              git push origin "origin/master:refs/heads/$DEPLOY_BRANCH"
+              if [ -z "$PROMOTE_APP_TOKEN" ]; then
+                echo "::error::No GitHub App token for $DEPLOY_BRANCH."
+                exit 1
+              fi
+              branch_path="$(jq -rn --arg b "$DEPLOY_BRANCH" '$b | split("/") | map(@uri) | join("/")')"
+              GH_TOKEN="$PROMOTE_APP_TOKEN" gh api -X PATCH \
+                "repos/$GITHUB_REPOSITORY/git/refs/heads/$branch_path" \
+                -f "sha=$(git rev-parse origin/master)" \
+                -F force=false --silent
               state=promoted
             else
               state=diverged

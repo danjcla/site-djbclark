@@ -53,6 +53,17 @@ Hetzner host, vps-primary, is retired from active service.
    `deploy-vps-hub`, and `.github/workflows/deploy-branch-ancestry.yml` checks on every
    push and daily schedule that `deploy-vps-hub` stays an ancestor of `master`.
 
+   Both the manual promotion workflow and `.github/workflows/nixos-lock-update.yml`
+   fast-forward `deploy-vps-hub` through the Git Refs API (`force=false`) as the
+   `frdminc-vps-hub-promote` GitHub App (App ID `6484549`, a bypass actor on ruleset
+   `30949328`). Repository administrators also retain bypass access during the transition.
+   The App is installed only on `frdminc/site-djbclark`, with Contents read/write and
+   Metadata read permissions. `actions/create-github-app-token` mints a short-lived token
+   from the repository Actions secrets `VPS_HUB_PROMOTE_APP_ID` and
+   `VPS_HUB_PROMOTE_APP_PRIVATE_KEY`, and revokes it when the job ends. A manual dry run
+   does not mint an App token. The weekly workflow still commits lock updates to `master`
+   with `GITHUB_TOKEN`; its issue and reporting steps also keep using `GITHUB_TOKEN`.
+
    ```sh
    candidate=FULL_APPROVED_COMMIT_SHA
    gh workflow run promote-vps-hub.yml -R frdminc/site-djbclark -f sha="$candidate" || exit 1
