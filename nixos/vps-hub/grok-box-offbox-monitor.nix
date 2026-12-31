@@ -25,7 +25,7 @@ in
     path = [ pkgs.briefs ];
     serviceConfig = {
       Type = "oneshot";
-      ExecStart = "${checker}";
+      ExecStart = "${checker}/bin/grok-box-offbox-monitor";
       TimeoutStartSec = "2min";
       Nice = 10;
     };
