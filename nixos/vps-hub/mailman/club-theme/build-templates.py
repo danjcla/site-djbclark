@@ -30,7 +30,11 @@ def build_summary(postorius, out):
     """Put the original anonymous subscription form first on the list summary."""
     summary = (find_base(postorius, "postorius").parent / "lists/summary.html").read_text()
     if "{% load socialaccount %}" not in summary:
-        summary = "{% load socialaccount %}\n" + summary
+        # Django requires {% extends %} to be the first template tag, so load after it.
+        extends_tag = '{% extends "postorius/base.html" %}'
+        if extends_tag not in summary:
+            raise SystemExit("summary.html: expected extends tag not found")
+        summary = summary.replace(extends_tag, extends_tag + "\n{% load socialaccount %}", 1)
     forms = list(re.finditer(
         r'<form action="\{% url \'list_anonymous_subscribe\' list\.list_id %\}".*?</form>',
         summary,
