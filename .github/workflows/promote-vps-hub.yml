@@ -1,0 +1,147 @@
+name: Promote master -> deploy-vps-hub
+
+on:
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: "Full commit SHA on master to promote (defaults to origin/master HEAD)"
+        required: false
+        default: ""
+        type: string
+      dry_run:
+        description: "Validate checks and fast-forward eligibility without updating deploy-vps-hub"
+        required: false
+        default: false
+        type: boolean
+
+permissions: {}
+
+concurrency:
+  group: promote-vps-hub
+  cancel-in-progress: false
+
+jobs:
+  promote:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      checks: read
+      statuses: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: master
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Resolve target commit and verify fast-forward eligibility
+        id: resolve
+        env:
+          INPUT_SHA: ${{ inputs.sha }}
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin master deploy-vps-hub
+          MASTER_SHA="$(git rev-parse origin/master)"
+          DEPLOY_SHA="$(git rev-parse origin/deploy-vps-hub)"
+
+          if [ -n "$INPUT_SHA" ]; then
+            if [[ ! "$INPUT_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "::error::Input sha must be a full 40-character lowercase hex commit SHA (got: $INPUT_SHA)"
+              exit 1
+            fi
+            TARGET_SHA="$(git rev-parse --verify "${INPUT_SHA}^{commit}")"
+          else
+            TARGET_SHA="$MASTER_SHA"
+          fi
+
+          if ! git merge-base --is-ancestor "$TARGET_SHA" "$MASTER_SHA"; then
+            echo "::error::Target commit $TARGET_SHA is not an ancestor of origin/master ($MASTER_SHA)."
+            exit 1
+          fi
+
+          if ! git merge-base --is-ancestor "$DEPLOY_SHA" "$TARGET_SHA"; then
+            echo "::error::Refusing non-fast-forward promotion: origin/deploy-vps-hub ($DEPLOY_SHA) is not an ancestor of target ($TARGET_SHA)."
+            git log --oneline "${TARGET_SHA}..${DEPLOY_SHA}" || true
+            exit 1
+          fi
+
+          if [ "$DEPLOY_SHA" = "$TARGET_SHA" ]; then
+            ALREADY="true"
+          else
+            ALREADY="false"
+          fi
+
+          echo "target_sha=$TARGET_SHA" >> "$GITHUB_OUTPUT"
+          echo "deploy_sha=$DEPLOY_SHA" >> "$GITHUB_OUTPUT"
+          echo "already_up_to_date=$ALREADY" >> "$GITHUB_OUTPUT"
+          echo "Target: $TARGET_SHA (current deploy-vps-hub: $DEPLOY_SHA, up-to-date: $ALREADY)"
+
+      - name: Verify CI checks passed on target master commit
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TARGET_SHA: ${{ steps.resolve.outputs.target_sha }}
+          CURRENT_RUN_ID: ${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, subprocess, sys
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          sha = os.environ["TARGET_SHA"]
+          current_run_id = os.environ["CURRENT_RUN_ID"]
+
+          def gh_json(path):
+              out = subprocess.check_output(["gh", "api", path], text=True)
+              return json.loads(out)
+
+          runs = gh_json(f"repos/{repo}/commits/{sha}/check-runs?per_page=100").get("check_runs", [])
+          bad = []
+          pending = []
+          ok = []
+          for r in runs:
+              details = r.get("details_url") or ""
+              if f"/actions/runs/{current_run_id}" in details:
+                  continue
+              name = r.get("name", "<unnamed>")
+              status = r.get("status")
+              conclusion = r.get("conclusion")
+              if status != "completed":
+                  pending.append(f"{name} ({status})")
+              elif conclusion in ("success", "neutral", "skipped"):
+                  ok.append(f"{name} ({conclusion})")
+              else:
+                  bad.append(f"{name} ({conclusion})")
+
+          status_obj = gh_json(f"repos/{repo}/commits/{sha}/status")
+          combined = status_obj.get("state")
+          if combined in ("failure", "error"):
+              bad.append(f"combined commit status: {combined}")
+
+          print(f"Checks on {sha}: {len(ok)} passed, {len(pending)} pending, {len(bad)} failed")
+          if pending:
+              print("::error::Pending checks on target commit: " + ", ".join(pending))
+              sys.exit(1)
+          if bad:
+              print("::error::Failed checks on target commit: " + ", ".join(bad))
+              sys.exit(1)
+          PY
+
+      - name: Fast-forward deploy-vps-hub via Git Refs API
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TARGET_SHA: ${{ steps.resolve.outputs.target_sha }}
+          ALREADY: ${{ steps.resolve.outputs.already_up_to_date }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          if [ "$INPUT_DRY_RUN" = "true" ]; then
+            echo "Dry run requested: validated $TARGET_SHA; deploy-vps-hub left unchanged."
+            exit 0
+          fi
+          if [ "$ALREADY" = "true" ]; then
+            echo "deploy-vps-hub already points to $TARGET_SHA (no-op)."
+            exit 0
+          fi
+          gh api -X PATCH "repos/$GITHUB_REPOSITORY/git/refs/heads/deploy-vps-hub"             -f "sha=$TARGET_SHA"             -F force=false
+          echo "Fast-forwarded deploy-vps-hub to $TARGET_SHA."
