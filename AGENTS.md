@@ -198,3 +198,82 @@ Work in `~/ops/site-public-djbclark` in place on `master` ("Where work happens" 
 `home-agents.md`): `git pull --rebase` before writing, commit your own changes,
 push at opportune moments, and leave nothing of yours uncommitted. If another
 agent or the operator has unstaged edits in the checkout, never stash, add or
+reset their files and never `commit -a`; stage exact paths. If a rebase hits a
+merge conflict, STOP and report it.
+
+## Agent setup material here vs site-private and djbclark-ade
+
+Anything that need not be private lives here, at the same relative path it has
+in `site-private` (which keeps a symlink there): `home-agents.md`, `codex/`,
+`cursor/`, `zcode/`, `shell/`, `macos/`, `gradle/`, and files in `bin/`,
+`docs/` and `tests/`.
+
+Skills do not route through the ops repos. Every agent TUI links its skills dir
+directly at `~/src/djbclark-ade/skills/<name>` (public) or
+`~/ops/site-private-djbclark/skills/<name>` (private: `1password`), and since
+2026-11-06 at this repo's `skills/<name>` (`~/ops/site-public-djbclark/skills/`,
+the site skills moved out of djbclark-ade; see `skills/README.md`). Claude Code
+agents, commands and hooks and `zcode/commands` live in
+`~/src/djbclark-ade/claude/` and `~/src/djbclark-ade/zcode/`. Only
+`claude/local-marketplace` (the local-lsp Claude Code plugin marketplace,
+registered in `~/.claude/settings.json`) remains under `claude/` here.
+
+1. This repo is public. These directories describe one machine's agent setup;
+   credentials, tokens and vault or item identifiers still never go in them.
+2. What stays private (the list in `site-private/.githooks/private-paths`):
+   `memory/`, `web/`, `1password/`, `skills/1password/`,
+   and that repo's own top-level files.
+3. `site-private` enforces this with a pre-commit hook (`.githooks/pre-commit`
+   there): a regular file outside its private list is rejected.
+4. `codex/config.toml` is live local state and stays in `site-private/codex/`,
+   ignored. Never copy it here.
+5. **Orchestration and session-hygiene tooling lives in djbclark-ade**
+   (`~/src/djbclark-ade`, github.com/djbclark/djbclark-ade): its skills,
+   `bin/skill-everywhere` (README:
+   `~/src/djbclark-ade/docs/skill-everywhere.md`) and the `helm-all`,
+   `session-finder-all` and `resume` command wrappers. Paths for them here
+   are absolute compatibility symlinks into it; edit them there.
+
+## Herdr helper tools
+
+[`tools/herdr/pane-grep`](tools/herdr/pane-grep) searches the recent terminal text of
+every Herdr pane (`pane-grep [-n LINES] <regex>`; read-only, uses `herdr pane read`),
+because Herdr's Goto picker (`prefix+g`) matches names, not screen text. Its permanent
+home is undecided (todo note "Decide the permanent home for herdr pane-grep").
+
+## Shareable tools published from this repo
+
+[`tools/book-to-kb/`](tools/book-to-kb/) is a **self-contained, MIT-licensed**
+package published for other people to install: the `book-kb` CLI, the
+`book-to-kb` agent skill, an installer and the measured docs.
+
+Two rules when touching it:
+
+1. **It must stay portable.** No reference to this machine's paths, repo names or
+   private tooling. Its output names `book-kb ...`, never `just book-...`, and its
+   defaults come from `KB_ROOT` / `BOOK_KB_VENV` / `BOOK_KB_BM_PROJECT`.
+2. **`bin/book-kb` and `bin/clip` exist once, here.** `site-private/bin/book-kb`
+   and `site-private/bin/clip` are symlinks to `tools/book-to-kb/bin/`, so there is
+   nothing to keep in sync. The two `SKILL.md` files differ on purpose: the public
+   one has no references to this machine's repos.
+
+## CFEngine reference book — query it, don't guess
+
+`Learning CFEngine` (Diego Zamboni, 2nd ed.; covers CFEngine 3.12) is in the
+local book knowledge base as slug `learning-cfengine` — 69 chapters, 210 code
+blocks. **Before writing or reviewing CFEngine policy** — promise semantics,
+`edit_line`, bundle/body syntax, class expressions, normal ordering, testing —
+query it rather than relying on recall:
+
+- `~/ops/site-private-djbclark/bin/book-kb query '<regex>' learning-cfengine` — exact
+  match, ~0.5–5k tokens. **This is what proves a term is or is not in the book.**
+- `~/ops/site-private-djbclark/bin/book-kb toc learning-cfengine` — ~2.5k-token chapter
+  index; then read one chapter (~1.2k median). Add `--deep` for `file:line`
+  anchors to every sub-heading.
+- basic-memory `search_notes(project="books", query=…)` — semantic recall when
+  you don't know the author's wording. Ranked by similarity, so a hit is **not**
+  a match; confirm with the exact query above.
+
+Never read `~/kb/raw/learning-cfengine.md`: that is the entire book, ~115k
+tokens. The index exists so you don't have to. Full detail, including how to add
+a book: [`tools/book-to-kb/README.md`](tools/book-to-kb/README.md).
