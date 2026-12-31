@@ -43,6 +43,7 @@ in
     restartIfChanged = true;
     # Restart after systemd reloads so the credential path unit cannot start the old unit.
     stopIfChanged = false;
+    restartTriggers = [ "credential-path-restart-verification" ];
     serviceConfig.LoadCredential = [ "registration-token:${regToken}" ];
   };
   systemd.paths.tuwunel = {
@@ -62,6 +63,7 @@ in
     restartIfChanged = true;
     # Restart after systemd reloads so the credential path unit cannot start the old unit.
     stopIfChanged = false;
+    restartTriggers = [ "credential-path-restart-verification" ];
     serviceConfig = {
       LoadCredential = [ "tunnel-token:${tunnelToken}" ];
       ExecStart = "${pkgs.cloudflared}/bin/cloudflared tunnel --no-autoupdate run --token-file %d/tunnel-token";
