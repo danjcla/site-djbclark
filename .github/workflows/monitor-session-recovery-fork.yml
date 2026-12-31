@@ -60,7 +60,7 @@ jobs:
           set -euo pipefail
           pr_url="https://github.com/${UPSTREAM_REPO}/pull/${UPSTREAM_PR}"
           pr=$(gh pr view "$UPSTREAM_PR" --repo "$UPSTREAM_REPO" \
-            --json state,mergeCommit,mergeable,headRepository,headRepositoryOwner,headRefName)
+            --json state,mergeCommit,mergeable)
           state=$(jq -r '.state' <<<"$pr")
           event="" key="" text=""
           case "$state" in
@@ -97,18 +97,35 @@ jobs:
                 "The installed plugin stays pinned to its current fork (${FORK_BRANCH}); decide whether to keep the fork."
               ;;
             OPEN)
-              # Read the actual PR source instead of assuming which account owns the fork.
-              # Fail closed for a missing or unexpected repository/branch before constructing
-              # API paths, URLs, or suggested shell commands from PR metadata.
-              if ! fork_owner=$(jq -er '.headRepositoryOwner.login | select(type == "string") |
-                  select(test("\\A[A-Za-z0-9]([A-Za-z0-9-]{0,37}[A-Za-z0-9])?\\z"))' <<<"$pr") ||
-                 ! fork_name=$(jq -er --arg expected "${UPSTREAM_REPO#*/}" \
-                  '.headRepository.name | select(. == $expected)' <<<"$pr") ||
-                 ! fork_branch=$(jq -er --arg expected "$FORK_BRANCH" \
-                  '.headRefName | select(. == $expected)' <<<"$pr"); then
-                echo "::error::unexpected upstream PR head repository or branch"
+              # GraphQL headRepository can be null. The REST Get a pull request
+              # endpoint exposes this public PR head without a repository-scoped token.
+              # Recheck PR identity and OPEN state in case the PR changed between reads;
+              # fail closed if the exact expected fork/repository/branch cannot be verified.
+              if ! head_pr=$(curl --disable --fail --silent --show-error --proto '=https' --max-time 30 \
+                  --header 'Accept: application/vnd.github+json' \
+                  "https://api.github.com/repos/${UPSTREAM_REPO}/pulls/${UPSTREAM_PR}"); then
+                echo "::error::could not read upstream PR head from REST"
                 exit 1
               fi
+              if ! fork_owner=$(jq -ser --argjson number "$UPSTREAM_PR" \
+                  --arg repo "$UPSTREAM_REPO" --arg base "$UPSTREAM_BRANCH" \
+                  --arg name "${UPSTREAM_REPO#*/}" --arg branch "$FORK_BRANCH" '
+                    select(length == 1) | .[0]
+                    | select(.number == $number and .state == "open" and .merged == false
+                             and .base.repo.full_name == $repo and .base.ref == $base)
+                    | .head as $head
+                    | $head.repo.owner.login as $owner
+                    | select($owner | type == "string" and
+                             test("\\A[A-Za-z0-9]([A-Za-z0-9-]{0,37}[A-Za-z0-9])?\\z"))
+                    | select($head.repo.fork == true and $head.repo.name == $name
+                             and $head.repo.full_name == ($owner + "/" + $name)
+                             and $head.ref == $branch and $head.label == ($owner + ":" + $branch))
+                    | $owner' <<<"$head_pr"); then
+                echo "::error::unexpected upstream PR identity, head repository or branch"
+                exit 1
+              fi
+              fork_name="${UPSTREAM_REPO#*/}"
+              fork_branch="$FORK_BRANCH"
               fork_repo="${fork_owner}/${fork_name}"
               compare_ref="${UPSTREAM_BRANCH}...${fork_owner}:${fork_name}:${fork_branch}"
               compare=$(gh api "repos/${UPSTREAM_REPO}/compare/${compare_ref}")
