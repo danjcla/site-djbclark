@@ -18,10 +18,12 @@ import re
 
 LATEST_PATH_RE = re.compile(r"/archives/list/[^/]+/latest/?$")
 
-# <a href="...export/<file>.mbox.gz?start=YYYY-MM-DD&end=YYYY-MM-DD" title="This month in gzipped mbox format"
+# <a href="...export/<file>.mbox.gz?start=YYYY-MM-DD&end=YYYY-MM-DD" title="...">
+# The title is translated by HyperKitty, so match only the export URL. The middleware
+# runs only on the /latest page, which has just this one export link.
 EXPORT_LINK_RE = re.compile(
     rb'(href="[^"]*/export/[^"?]*\.mbox\.gz\?start=\d{4}-\d{2}-\d{2}(?:&amp;|&)end=)'
-    rb'\d{4}-\d{2}-\d{2}("[^>]*title="This month in gzipped mbox format")'
+    rb'\d{4}-\d{2}-\d{2}(")'
 )
 
 
