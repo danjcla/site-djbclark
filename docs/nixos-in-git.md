@@ -53,16 +53,19 @@ Hetzner host, vps-primary, is retired from active service.
    `deploy-vps-hub`, and `.github/workflows/deploy-branch-ancestry.yml` checks on every
    push and daily schedule that `deploy-vps-hub` stays an ancestor of `master`.
 
-   Both the manual promotion workflow and `.github/workflows/nixos-lock-update.yml`
+   The manual promotion workflow, `.github/workflows/nixos-lock-update.yml`, and
+   `.github/workflows/gradle-cache-repin.yml`
    fast-forward `deploy-vps-hub` through the Git Refs API (`force=false`) as the
    `frdminc-vps-hub-promote` GitHub App (App ID `6484549`, a bypass actor on ruleset
-   `30949328`). Repository administrators also retain bypass access during the transition.
-   The App is installed only on `frdminc/site-djbclark`, with Contents read/write and
-   Metadata read permissions. `actions/create-github-app-token` mints a short-lived token
+   `30949328`). Only this App is allowed to bypass the ruleset.
+   The App is installed only on `frdminc/site-djbclark`, with Contents read/write,
+   Workflows read/write, and Metadata read permissions. `actions/create-github-app-token` mints a short-lived token
    from the repository Actions secrets `VPS_HUB_PROMOTE_APP_ID` and
    `VPS_HUB_PROMOTE_APP_PRIVATE_KEY`, and revokes it when the job ends. A manual dry run
    does not mint an App token. The weekly workflow still commits lock updates to `master`
-   with `GITHUB_TOKEN`; its issue and reporting steps also keep using `GITHUB_TOKEN`.
+   with `GITHUB_TOKEN`; its issue and reporting steps also keep using `GITHUB_TOKEN`. The daily Gradle
+   cache workflow also uses `GITHUB_TOKEN` to commit pins to `master` and report issues,
+   and creates an App token only when it has a new pin to promote.
 
    ```sh
    candidate=FULL_APPROVED_COMMIT_SHA
