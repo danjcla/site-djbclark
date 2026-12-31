@@ -25,7 +25,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
-      contents: write
+      contents: read
       checks: read
       statuses: read
     steps:
@@ -127,9 +127,20 @@ jobs:
               sys.exit(1)
           PY
 
+      - name: Create GitHub App token for deploy-vps-hub
+        id: promote-app
+        if: ${{ inputs.dry_run != true && steps.resolve.outputs.already_up_to_date == 'false' }}
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          app-id: ${{ secrets.VPS_HUB_PROMOTE_APP_ID }}
+          private-key: ${{ secrets.VPS_HUB_PROMOTE_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ github.event.repository.name }}
+          permission-contents: write
+
       - name: Fast-forward deploy-vps-hub via Git Refs API
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ steps.promote-app.outputs.token }}
           TARGET_SHA: ${{ steps.resolve.outputs.target_sha }}
           ALREADY: ${{ steps.resolve.outputs.already_up_to_date }}
           INPUT_DRY_RUN: ${{ inputs.dry_run }}
@@ -142,6 +153,10 @@ jobs:
           if [ "$ALREADY" = "true" ]; then
             echo "deploy-vps-hub already points to $TARGET_SHA (no-op)."
             exit 0
+          fi
+          if [ -z "$GH_TOKEN" ]; then
+            echo "::error::No GitHub App token for deploy-vps-hub."
+            exit 1
           fi
           gh api -X PATCH "repos/$GITHUB_REPOSITORY/git/refs/heads/deploy-vps-hub"             -f "sha=$TARGET_SHA"             -F force=false
           echo "Fast-forwarded deploy-vps-hub to $TARGET_SHA."
