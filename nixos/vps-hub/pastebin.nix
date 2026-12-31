@@ -125,6 +125,7 @@ in
         "${pkgs.oauth2-proxy}/bin/oauth2-proxy"
         "--provider=github"
         "--github-user=djbclark"
+        "--scope=user:email"
         "--email-domain=*"
         "--http-address=127.0.0.1:${toString oauthPort}"
         "--upstream=static://202"
