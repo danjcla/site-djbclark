@@ -27,6 +27,7 @@
     ./mailman.nix
     ./matrix.nix
     ./vote-sso.nix
+    ./pastebin.nix
     ./reboot-resilience.nix
     ../modules/google-proxy.nix
   ];

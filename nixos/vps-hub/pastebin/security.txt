@@ -1,0 +1,6 @@
+# Abuse, takedown, and security reports for pastebin.freedomincluded.org
+# To report abusive, illegal, or sensitive pasted content for takedown, email the contact below with the paste URL.
+Contact: mailto:djbclark@freedomincluded.org
+Expires: 2027-12-30T23:59:59Z
+Preferred-Languages: en
+Canonical: https://pastebin.freedomincluded.org/.well-known/security.txt
