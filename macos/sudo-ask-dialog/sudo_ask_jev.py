@@ -203,8 +203,20 @@ _FALLBACK_BEARER_RE = re.compile(rf"(?i)\b(Bearer[ \t\r\n]+)({_FALLBACK_BEARER_V
 _FALLBACK_KV_RE = re.compile(
     rf"""(?i)((?:token|secret|password|api[-_]?key)(?:\\"|["'])?[ \t]*[:=][ \t\r\n]*)({_FALLBACK_QUOTED_OR_RAW})"""
 )
-_ENV_ASSIGNMENT_RE = re.compile(
-    rf"(?<![A-Za-z0-9_])([A-Za-z_][A-Za-z0-9_]*=)({_FALLBACK_QUOTED_OR_RAW})"
+# Match a name run only once. Do not consume a non-sensitive assignment's
+# value: it can itself contain an assignment we must scrub.
+_ENV_ASSIGNMENT_PREFIX_RE = re.compile(
+    r"(?<![A-Za-z0-9_])([A-Za-z0-9_]+)\s*=\s*"
+)
+_ENV_ASSIGNMENT_FAMILIES = (
+    "password",
+    "passwd",
+    "secret",
+    "api_key",
+    "apikey",
+    "access_key",
+    "auth_token",
+    "token",
 )
 _FALLBACK_CLI_USER_RE = re.compile(
     rf"""(?i)(?<![A-Za-z0-9_-])((?:--user|(?-i:-u))(?:[ \t]*=[ \t]*|[ \t]+))({_FALLBACK_QUOTED_OR_RAW})"""
@@ -921,10 +933,43 @@ def _apply_limits_atomic(
     return text
 
 
-def _mask_password_assignment(match: re.Match[str]) -> str:
-    if "password" in match.group(1).lower():
-        return _redact_fallback_val(match)
-    return match.group(0)
+def _assignment_value_end(text: str, start: int) -> tuple[int, str]:
+    """Find the full assignment value with one forward scan, retaining its quoting style."""
+    quote = '\\"' if text.startswith('\\"', start) else text[start : start + 1]
+    if quote not in ("'", '"', '\\"'):
+        end = start
+        while end < len(text) and not text[end].isspace():
+            end += 1
+        return end, ""
+
+    end = start + len(quote)
+    while end < len(text):
+        if text.startswith(quote, end):
+            return end + len(quote), quote
+        if text[end] == "\\" and end + 1 < len(text):
+            end += 2
+        else:
+            end += 1
+    # No closing quote: withhold the remaining value rather than exposing it.
+    return end, quote
+
+
+def _mask_sensitive_assignments(text: str) -> str:
+    """Preserve the historical eight case-insensitive assignment-name families."""
+    pieces: list[str] = []
+    pos = kept = 0
+    while (match := _ENV_ASSIGNMENT_PREFIX_RE.search(text, pos)) is not None:
+        name = match.group(1).lower()
+        pos = match.end()
+        if not any(family in name for family in _ENV_ASSIGNMENT_FAMILIES):
+            continue
+        end, quote = _assignment_value_end(text, pos)
+        if end == pos:
+            continue
+        pieces.extend((text[kept:pos], quote, _FALLBACK_REDACTED, quote))
+        pos = kept = end
+    pieces.append(text[kept:])
+    return "".join(pieces)
 
 
 def _fallback_sanitize_diagnostic(
@@ -988,8 +1033,8 @@ def _fallback_sanitize_diagnostic(
         or "--apikey" in lower
     ):
         s = _FALLBACK_CLI_FLAG_RE.sub(_redact_fallback_val, s)
-    if "=" in s and "password" in lower:
-        s = _ENV_ASSIGNMENT_RE.sub(_mask_password_assignment, s)
+    if "=" in s and any(family in lower for family in _ENV_ASSIGNMENT_FAMILIES):
+        s = _mask_sensitive_assignments(s)
     if ":" in s or "=" in s:
         s = _FALLBACK_KV_RE.sub(_redact_fallback_val, s)
     if single_line:

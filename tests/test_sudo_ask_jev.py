@@ -854,6 +854,74 @@ class SanitizerDelegationAndFallbackTests(unittest.TestCase):
                 self.assertIn(jev.REDACTED, state)
                 self.assertGreaterEqual(count, 1)
 
+    def test_legacy_assignment_families_and_benign_values(self) -> None:
+        families = (
+            "PASSWORD", "PASSWD", "SECRET", "API_KEY",
+            "APIKEY", "ACCESS_KEY", "AUTH_TOKEN", "TOKEN",
+        )
+        fixtures = (
+            ("fixture-part,another;part", "", ""),
+            ("'fixture words'", "'", "'"),
+            ('"fixture\nwords"', '"', '"'),
+        )
+        for family in families:
+            # Independently exercise the local and actual shared-delegating path.
+            for sanitizer in (jev._fallback_sanitize_diagnostic, jev.sanitize_diagnostic):
+                for raw, left, right in fixtures:
+                    name = "PREFIX_" + family.lower() + "_SUFFIX"
+                    text = f"MODE=fixture {name} = {raw} PORT=5678"
+                    expected = f"MODE=fixture {name} = {left}{jev.REDACTED}{right} PORT=5678"
+                    with self.subTest(
+                        family=family, sanitizer=sanitizer.__name__, quote=left
+                    ):
+                        self.assertEqual(
+                            sanitizer(text, max_len=None, single_line=False), expected
+                        )
+                        self.assertEqual(
+                            sanitizer(expected, max_len=None, single_line=False), expected
+                        )
+
+            state, count = jev.build_state_text(
+                category="fixture",
+                title="fixture",
+                cwd="/tmp",
+                reason="",
+                note="",
+                command="example PREFIX_" + family + "_SUFFIX=fixture-hidden-value",
+                mode="fixture",
+            )
+            self.assertNotIn("fixture-hidden-value", state)
+            self.assertGreaterEqual(count, 1)
+            prefix = "PREFIX_" + family + "_SUFFIX="
+            command = prefix + "fixture-hidden-value"
+            # Caller limits cannot expose part of the sensitive value or marker.
+            for limit in ({"max_len": len(prefix) + 6}, {"max_bytes": len(prefix) + 6}):
+                self.assertEqual(jev.sanitize_diagnostic(command, **limit), prefix + "...")
+
+        ordinary = "APP_MODE_OVERRIDE=fixture PORT=5678 LABEL='two words'"
+        self.assertEqual(jev.redact_text(ordinary), (ordinary, 0))
+
+    def test_nested_assignment_and_unclosed_value_are_scrubbed(self) -> None:
+        nested = "LABEL='prefix APP_PASSWD_OVERRIDE = fixture-value suffix' MODE=demo"
+        expected = nested.replace("fixture-value", jev.REDACTED)
+        self.assertEqual(
+            jev._fallback_sanitize_diagnostic(nested, single_line=False), expected
+        )
+        self.assertEqual(jev.redact_text(nested), (expected, 1))
+        # Incomplete quoted input never exposes the remaining value.
+        self.assertEqual(
+            jev.sanitize_diagnostic("APP_ACCESS_KEY_OVERRIDE='fixture\nwords", single_line=False),
+            "APP_ACCESS_KEY_OVERRIDE='" + jev.REDACTED + "'",
+        )
+
+    def test_assignment_scanning_many_ordinary_values_preserves_order(self) -> None:
+        ordinary = "MODE=fixture " * 4000
+        prefix = "PREFIX_ACCESS_KEY_SUFFIX="
+        text = ordinary + prefix + "fixture-value"
+        before = time.perf_counter()
+        self.assertEqual(jev._mask_sensitive_assignments(text), ordinary + prefix + jev.REDACTED)
+        self.assertLess(time.perf_counter() - before, 0.25)
+
     def test_service_mask_precedes_internal_and_caller_limits(self) -> None:
         prefix = "ts" + "key-"
         raw = "x " * (jev._FALLBACK_RAW_CAP // 2 - 4) + prefix + "z" * 30
