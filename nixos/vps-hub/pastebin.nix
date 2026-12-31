@@ -118,6 +118,11 @@ in
     wants = [ "network-online.target" ];
     wantedBy = [ "multi-user.target" ];
     unitConfig.ConditionPathExists = oauthEnv;
+    restartIfChanged = true;
+    # The credential path unit immediately starts this service whenever it stops.
+    # Restart in one step after systemd reloads, so it always gets the new unit.
+    # No ExecStop command is defined, so restarting with the new unit is safe.
+    stopIfChanged = false;
     serviceConfig = {
       DynamicUser = true;
       EnvironmentFile = oauthEnv;
@@ -126,6 +131,7 @@ in
         "--provider=github"
         "--github-user=djbclark"
         "--scope=user:email"
+        "--request-logging=true"
         "--email-domain=*"
         "--http-address=127.0.0.1:${toString oauthPort}"
         "--upstream=static://202"
