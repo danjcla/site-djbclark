@@ -203,6 +203,9 @@ _FALLBACK_BEARER_RE = re.compile(rf"(?i)\b(Bearer[ \t\r\n]+)({_FALLBACK_BEARER_V
 _FALLBACK_KV_RE = re.compile(
     rf"""(?i)((?:token|secret|password|api[-_]?key)(?:\\"|["'])?[ \t]*[:=][ \t\r\n]*)({_FALLBACK_QUOTED_OR_RAW})"""
 )
+_ENV_ASSIGNMENT_RE = re.compile(
+    rf"(?<![A-Za-z0-9_])([A-Za-z_][A-Za-z0-9_]*=)({_FALLBACK_QUOTED_OR_RAW})"
+)
 _FALLBACK_CLI_USER_RE = re.compile(
     rf"""(?i)(?<![A-Za-z0-9_-])((?:--user|(?-i:-u))(?:[ \t]*=[ \t]*|[ \t]+))({_FALLBACK_QUOTED_OR_RAW})"""
 )
@@ -918,12 +921,19 @@ def _apply_limits_atomic(
     return text
 
 
+def _mask_password_assignment(match: re.Match[str]) -> str:
+    if "password" in match.group(1).lower():
+        return _redact_fallback_val(match)
+    return match.group(0)
+
+
 def _fallback_sanitize_diagnostic(
     value: object,
     *,
     max_len: int | None = _FALLBACK_MAX_LEN,
     max_bytes: int | None = None,
     single_line: bool = True,
+    input_limit: int | None = None,
 ) -> str:
     """Minimal O(N) fallback sanitizer when copied outside the repo without bin/diag_redact.py."""
     if type(max_len) is bool or (max_len is not None and type(max_len) is not int):
@@ -952,6 +962,8 @@ def _fallback_sanitize_diagnostic(
             s = coerced if type(coerced) is str else str.__str__(coerced)
         except _UNPRINTABLE_ERRORS:
             s = "<unprintable>"
+    if input_limit is not None and len(s) > input_limit:
+        return "[diagnostic withheld: input too long]"
     if "\x1b" in s:
         s = _FALLBACK_ANSI_RE.sub("", s)
     s = _fallback_strip_controls(s)
@@ -976,6 +988,8 @@ def _fallback_sanitize_diagnostic(
         or "--apikey" in lower
     ):
         s = _FALLBACK_CLI_FLAG_RE.sub(_redact_fallback_val, s)
+    if "=" in s and "password" in lower:
+        s = _ENV_ASSIGNMENT_RE.sub(_mask_password_assignment, s)
     if ":" in s or "=" in s:
         s = _FALLBACK_KV_RE.sub(_redact_fallback_val, s)
     if single_line:
@@ -1017,32 +1031,24 @@ def sanitize_diagnostic(
         return ""
     if value is None:
         return ""
-    if _shared_sanitize_diagnostic is _fallback_sanitize_diagnostic:
-        return _fallback_sanitize_diagnostic(
-            value,
-            max_len=max_len,
-            max_bytes=max_bytes,
-            single_line=single_line,
-        )
-    if max_len is None and max_bytes is None:
-        out = _shared_sanitize_diagnostic(
-            value,
-            max_len=None,
-            max_bytes=None,
-            single_line=single_line,
-        )
-        if "ops_" in out or "tskey-" in out:
-            out = _JEV_EXTRA_MASK_RE.sub(REDACTED, out)
-        return out
-    pre_cap = max((max_len or 0) + 4096, (max_bytes or 0) + 4096, _FALLBACK_RAW_CAP)
-    out = _shared_sanitize_diagnostic(
+    # Preserve the tool's stricter historical coverage before either formatter
+    # can cap the text. Apply caller limits only to fully sanitized output.
+    local = _fallback_sanitize_diagnostic(
         value,
-        max_len=pre_cap,
+        max_len=None,
         max_bytes=None,
-        single_line=single_line,
+        single_line=False,
+        input_limit=2 * _FALLBACK_RAW_CAP
+        if max_len is not None or max_bytes is not None
+        else None,
     )
-    if "ops_" in out or "tskey-" in out:
-        out = _JEV_EXTRA_MASK_RE.sub(REDACTED, out)
+    if _shared_sanitize_diagnostic is _fallback_sanitize_diagnostic:
+        if single_line:
+            local = _FALLBACK_WS_RE.sub(" ", local).strip()
+        return _apply_limits_atomic(local, max_len, max_bytes, REDACTED)
+    out = _shared_sanitize_diagnostic(
+        local, max_len=None, max_bytes=None, single_line=single_line
+    )
     return _apply_limits_atomic(out, max_len, max_bytes, REDACTED)
 
 

@@ -831,6 +831,47 @@ def _load_isolated_jev(script_path: pathlib.Path, mod_name: str) -> types.Module
 
 
 class SanitizerDelegationAndFallbackTests(unittest.TestCase):
+    def test_state_scrubs_legacy_assignment_flags_and_short_key(self) -> None:
+        examples = [
+            ("APP_PASSWORD_OVERRIDE=", "local-fixture-a"),
+            ("PGPASSWORD=", "local-fixture-b"),
+            ("--passwd ", "local-fixture-c"),
+            ("--apikey ", "local-fixture-d"),
+            ("", "sk" + "-" + "x" * 17),
+        ]
+        for label, value in examples:
+            with self.subTest(label=label):
+                state, count = jev.build_state_text(
+                    category="fixture",
+                    title="fixture",
+                    cwd="/tmp",
+                    reason="",
+                    note="",
+                    command="example " + label + value,
+                    mode="fixture",
+                )
+                self.assertNotIn(value, state)
+                self.assertIn(jev.REDACTED, state)
+                self.assertGreaterEqual(count, 1)
+
+    def test_service_mask_precedes_internal_and_caller_limits(self) -> None:
+        prefix = "ts" + "key-"
+        raw = "x " * (jev._FALLBACK_RAW_CAP // 2 - 4) + prefix + "z" * 30
+        for limit in (jev._FALLBACK_RAW_CAP, jev._FALLBACK_RAW_CAP + 32):
+            with self.subTest(limit=limit):
+                result = jev.sanitize_diagnostic(raw, max_len=limit)
+                self.assertTrue(prefix not in result)
+                if limit > jev._FALLBACK_RAW_CAP:
+                    self.assertTrue(jev.REDACTED in result)
+                self.assertLessEqual(len(result), limit)
+
+    def test_bounded_diagnostic_withholds_oversized_input(self) -> None:
+        raw = "fixture " * jev._FALLBACK_RAW_CAP
+        self.assertEqual(
+            jev.sanitize_diagnostic(raw, max_len=100),
+            "[diagnostic withheld: input too long]",
+        )
+
     def test_sanitize_diagnostic_delegates_to_shared_diag_redact(self) -> None:
         expected_path = (ROOT / "bin" / "diag_redact.py").resolve()
         actual_path = pathlib.Path(
@@ -865,7 +906,7 @@ class SanitizerDelegationAndFallbackTests(unittest.TestCase):
         self.assertEqual(
             captured,
             [
-                ("hello", jev._FALLBACK_RAW_CAP, None, True),
+                ("hello", None, None, True),
                 ("line1\nline2", None, None, False),
             ],
         )
