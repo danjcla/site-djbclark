@@ -131,7 +131,6 @@ in
         "--provider=github"
         "--github-user=djbclark"
         "--scope=user:email"
-        "--request-logging=true"
         "--email-domain=*"
         "--http-address=127.0.0.1:${toString oauthPort}"
         "--upstream=static://202"
