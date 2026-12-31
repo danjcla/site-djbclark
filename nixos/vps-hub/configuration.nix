@@ -29,6 +29,7 @@
     ./vote-sso.nix
     ./pastebin.nix
     ./reboot-resilience.nix
+    ./grok-box-offbox-monitor.nix
     ../modules/google-proxy.nix
   ];
 
