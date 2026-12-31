@@ -172,8 +172,9 @@ jobs:
                 echo "::error::No GitHub App token for $DEPLOY_BRANCH."
                 exit 1
               fi
+              branch_path="$(jq -rn --arg b "$DEPLOY_BRANCH" '$b | split("/") | map(@uri) | join("/")')"
               GH_TOKEN="$PROMOTE_APP_TOKEN" gh api -X PATCH \
-                "repos/$GITHUB_REPOSITORY/git/refs/heads/$DEPLOY_BRANCH" \
+                "repos/$GITHUB_REPOSITORY/git/refs/heads/$branch_path" \
                 -f "sha=$(git rev-parse origin/master)" \
                 -F force=false --silent
               state=promoted
