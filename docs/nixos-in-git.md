@@ -47,9 +47,16 @@ Hetzner host, vps-primary, is retired from active service.
    `nixos-upgrade.timer` trigger leaves enough time to finish. Keep the timer active.
    [Operator ruling on the upgrade hold](https://github.com/frdminc/djbclark-ade/issues/1935)
 
+   Promote `master` to `deploy-vps-hub` through the `Promote master -> deploy-vps-hub`
+   workflow (`.github/workflows/promote-vps-hub.yml`) rather than pushing directly.
+   A repository ruleset blocks direct pushes, PR merges, force-pushes, and deletion on
+   `deploy-vps-hub`, and `.github/workflows/deploy-branch-ancestry.yml` checks on every
+   push and daily schedule that `deploy-vps-hub` stays an ancestor of `master`.
+
    ```sh
    candidate=FULL_APPROVED_COMMIT_SHA
-   git push origin "$candidate:refs/heads/deploy-vps-hub" || exit 1
+   gh workflow run promote-vps-hub.yml -R frdminc/site-djbclark -f sha="$candidate" || exit 1
+   # Wait for the promote run to finish, then confirm the remote ref:
    test "$(git ls-remote origin refs/heads/deploy-vps-hub | cut -f 1)" = "$candidate" || exit 1
    ```
 
