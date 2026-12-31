@@ -125,7 +125,8 @@ session, 2026-10-15), so hits are not split across two caches.
    pre-v0.3 `gh attestation verify` / `stage-image.yml` check), rewrites the pin
    (`nixos/vps-hub/gradle-cache.nix`, `registry/ports.yml`, item 1
    above), checks that vps-hub still evaluates with exactly that image, commits to
-   `master`, and fast-forwards `deploy-vps-hub` when nothing else under `nixos/` is
+   `master`, and fast-forwards `deploy-vps-hub`
+   as the `frdminc-vps-hub-promote` GitHub App when nothing else under `nixos/` is
    waiting (the [nixos-in-git.md](nixos-in-git.md) rule); the host's 04:00 run pulls it.
    A promoted bump sends a Telegram message (route `gha.gradle-cache-repin`, Pings topic)
    with the release notes link: read them for anything touching auth, storage or network
