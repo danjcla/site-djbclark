@@ -1,6 +1,6 @@
 # Post-Migration-Assistant Leftovers Checklist (site-djbclark)
 
-Repeatable site-specific sweep for back-to-back macOS moves using Apple Migration Assistant. This document pairs with the generic, public-safe companion skill [`$mac-migration-assistant`](https://github.com/frdminc/djbclark-ade/pull/1681) (`~/src/djbclark-ade/skills/mac-migration-assistant/SKILL.md`, Draft PR `#1681`, including the planned `$mac-migration-leftovers` entry).
+Repeatable site-specific sweep for back-to-back macOS moves using Apple Migration Assistant. This document pairs with the generic, public-safe companion skills [`$mac-migration-assistant`](https://github.com/frdminc/djbclark-ade/blob/master/skills/mac-migration-assistant/SKILL.md) (`~/src/djbclark-ade/skills/mac-migration-assistant/SKILL.md`, including [`references/leftovers-sweep.md`](https://github.com/frdminc/djbclark-ade/blob/master/skills/mac-migration-assistant/references/leftovers-sweep.md)) and [`$mac-migration-leftovers`](https://github.com/frdminc/djbclark-ade/blob/master/skills/mac-migration-leftovers/SKILL.md) (`~/src/djbclark-ade/skills/mac-migration-leftovers/SKILL.md`, merged in [PR #1681](https://github.com/frdminc/djbclark-ade/pull/1681)).
 
 Lessons below come from the `bigmac` Tailscale cutover (2026-11-26), replacement `bigmac` post-move fixups (2026-12-03 through 2026-12-25), and `mac` Tailscale/Hermes/ADE follow-ups (2026-12-04 through 2026-12-05). Never commit credentials, private keys, or vault item identifiers here.
 
