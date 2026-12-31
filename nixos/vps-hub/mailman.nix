@@ -5,8 +5,10 @@
 #   Mailman's generated relay_domains/transport_maps (LMTP to Mailman). Non-list addresses on
 #   maynardchess.club (including djbclark@maynardchess.club) are forwarded via a PCRE virtual_alias_maps
 #   catch-all to djbclark@gmail.com, replacing Cloudflare Email Routing on the apex.
-# - DKIM: OpenDKIM signs maynardchess.club with selector "lists", RSA 2048, key generated on the host
-#   in /var/lib/opendkim/keys (outside the Nix store). Print the DNS TXT with: mailman-dkim-dns
+# - DKIM: when sesRelayEnabled is true, Amazon SES Easy DKIM signs maynardchess.club and OpenDKIM is
+#   disabled, because SES rewrites headers and the additional local signature fails verification.
+#   Otherwise OpenDKIM signs maynardchess.club with selector "lists", RSA 2048, key generated on the host
+#   in /var/lib/opendkim/keys (outside the Nix store; retained for rollback). Print the DNS TXT with: mailman-dkim-dns
 # - STARTTLS: a self-signed certificate generated on the host in /var/lib/postfix-tls. The only ACME setup on
 #   vps-hub is ade-nats-cloud's DNS-01 for cloud-nats.fiefd.com, whose Cloudflare token covers fiefd.com, not
 #   maynardchess.club, and inbound port 80 is closed, so no ACME certificate is requested here.
@@ -223,9 +225,9 @@ in
       ];
       smtpd_tls_security_level = "may";
       smtpd_tls_loglevel = 1;
-      # DKIM signing of outbound and locally generated mail.
-      smtpd_milters = [ "inet:127.0.0.1:${toString milterPort}" ];
-      non_smtpd_milters = [ "inet:127.0.0.1:${toString milterPort}" ];
+      # Local DKIM signing of outbound and locally generated mail, only when not using SES.
+      smtpd_milters = lib.optional (!sesRelayEnabled) "inet:127.0.0.1:${toString milterPort}";
+      non_smtpd_milters = lib.optional (!sesRelayEnabled) "inet:127.0.0.1:${toString milterPort}";
       milter_default_action = "accept";
       # Conservative outbound pacing for the ~121-member Mailman list to avoid Gmail/Yahoo
       # throttling; prefer IPv4 for outbound delivery.
@@ -267,7 +269,7 @@ in
   };
 
   services.opendkim = {
-    enable = true;
+    enable = !sesRelayEnabled;
     selector = dkimSelector;
     domains = "csl:${listDomain}";
     keyPath = dkimDir;
@@ -284,7 +286,7 @@ in
   };
 
   # OpenDKIM's own preStart generates a 1024-bit key; create a 2048-bit key first so it keeps ours.
-  systemd.services.opendkim-key-2048 = {
+  systemd.services.opendkim-key-2048 = lib.mkIf (!sesRelayEnabled) {
     description = "Generate the RSA 2048-bit DKIM key for ${listDomain}";
     before = [ "opendkim.service" ];
     requiredBy = [ "opendkim.service" ];

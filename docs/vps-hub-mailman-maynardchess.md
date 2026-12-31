@@ -18,8 +18,12 @@ port 25.
 - **STARTTLS** (opportunistic) with a self-signed RSA 2048 certificate generated on the host in
   `/var/lib/postfix-tls` by `postfix-tls-cert.service`. No ACME: vps-hub's only ACME certificate is
   ade-nats-cloud's DNS-01 for `cloud-nats.fiefd.com`, and inbound port 80 is closed.
-- **OpenDKIM** signs `maynardchess.club`, selector `lists`, RSA 2048. `opendkim-key-2048.service`
-  creates the key in `/var/lib/opendkim/keys` (outside the Nix store) before OpenDKIM starts, because
+- **DKIM**: with `sesRelayEnabled = true`, outbound `@maynardchess.club` mail goes through Amazon SES
+  (us-east-1), which signs it with SES Easy DKIM. OpenDKIM and its Postfix milters are disabled, because
+  SES rewrites headers and the additional local signature fails verification. Setting
+  `sesRelayEnabled = false` restores local delivery and **OpenDKIM**, which signs `maynardchess.club`,
+  selector `lists`, RSA 2048. `opendkim-key-2048.service`
+  creates the key in `/var/lib/opendkim/keys` (outside the Nix store; retained while SES is enabled) before OpenDKIM starts, because
   OpenDKIM's own generator defaults to 1024 bits. Milter on `127.0.0.1:8891`.
 - **Mailman 3** with Postorius and HyperKitty, `siteOwner = djbclark@gmail.com`, web hosts
   `mail.maynardchess.club` and `forums.maynardchess.club` (`ALLOWED_HOSTS`; `CSRF_TRUSTED_ORIGINS`
@@ -50,7 +54,7 @@ port 25.
    `install -m 0600 -o root -g root /dev/stdin /etc/credstore/cloudflared-mailman-token < token-file`
    In the Cloudflare Zero Trust dashboard, the tunnel's public hostnames `mail.maynardchess.club` and
    `forums.maynardchess.club` must both point to service `http://127.0.0.1:8088`.
-2. Print the DKIM TXT record: `sudo mailman-dkim-dns`, then add it in Cloudflare at `lists._domainkey`.
+2. Only when `sesRelayEnabled = false`: print the DKIM TXT record: `sudo mailman-dkim-dns`, then add it in Cloudflare at `lists._domainkey`. With SES enabled, use the SES Easy DKIM DNS records.
 3. Copy the MIT export directory to vps-hub (it holds member addresses; keep it out of git), e.g.
    `/root/maynard-chess-mit-export/` with `subscribers.json` and `settings.json`, mode 0600.
 4. Dry run, then import:
@@ -74,7 +78,7 @@ port 25.
 | MX | @ | mx.maynardchess.club, priority 10 | apex mail (replaced Cloudflare Email Routing) |
 | TXT | @ | `v=spf1 mx a:mx.maynardchess.club -all` | SPF for the apex domain |
 | TXT | _dmarc | `v=DMARC1; p=none; rua=mailto:djbclark@gmail.com` | start with p=none |
-| TXT | lists._domainkey | from `sudo mailman-dkim-dns` | DKIM (selector `lists`, RSA 2048) |
+| TXT | lists._domainkey | from `sudo mailman-dkim-dns` | Legacy DKIM (selector `lists`, RSA 2048), used only when `sesRelayEnabled = false` |
 | CNAME | mail | `<tunnel-id>.cfargotunnel.com` | proxied; created by the tunnel's public hostname |
 | CNAME | forums | `<tunnel-id>.cfargotunnel.com` | proxied; created by the tunnel's public hostname |
 
