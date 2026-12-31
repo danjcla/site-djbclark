@@ -136,6 +136,99 @@ def build_reflow(hyperkitty, out):
                     out / "maynardchess_reflow.py")
 
 
+def build_attachments(hyperkitty, out):
+    """Render image attachments inline, add thumbnails/icons, and open renderable files in new tabs."""
+    target = out / "hyperkitty/messages/message.html"
+    if target.exists():
+        text = target.read_text()
+    else:
+        text = (find_base(hyperkitty, "hyperkitty").parent / "messages/message.html").read_text()
+
+    if "{% load maynardchess_attachments %}" not in text:
+        text = "{% load maynardchess_attachments %}\n" + text
+
+    unfolded_pattern = (
+        r"    \{% if unfolded and email\.attachments\.count %\}\n"
+        r"    <div class=\"attachments\">.*?    </div>\n"
+        r"    \{% endif %\}"
+    )
+    unfolded_replacement = '''    {% if unfolded and email.attachments.count %}
+    {% with email|mc_inline_images as mc_inline_imgs %}
+    {% if mc_inline_imgs %}
+    <div class="mc-inline-attachments" aria-label="{% trans 'Inline images' %}">
+        {% for attachment in mc_inline_imgs %}
+        <figure class="mc-inline-figure">
+            <a class="mc-inline-link" href="{% url 'hk_message_attachment' mlist_fqdn=mlist.name message_id_hash=email.message_id_hash counter=attachment.counter filename=attachment.name %}" target="_blank" rel="noopener noreferrer" title="{{ attachment.name|escape }}">
+                <img class="mc-inline-img" src="{% url 'hk_message_attachment' mlist_fqdn=mlist.name message_id_hash=email.message_id_hash counter=attachment.counter filename=attachment.name %}" alt="{{ attachment.name|escape }}" loading="lazy" decoding="async">
+            </a>
+            <figcaption class="mc-inline-caption">
+                <a href="{% url 'hk_message_attachment' mlist_fqdn=mlist.name message_id_hash=email.message_id_hash counter=attachment.counter filename=attachment.name %}" target="_blank" rel="noopener noreferrer">{{ attachment.name }}</a>
+                <span class="mc-att-meta">({{ attachment.size|filesizeformat }})</span>
+            </figcaption>
+        </figure>
+        {% endfor %}
+    </div>
+    {% endif %}
+    {% endwith %}
+    <div class="attachments">
+        <p class="attachments">{% trans "Attachments:" %}</p>
+        <ul class="attachments-list list-unstyled mc-att-list">
+        {% for attachment in email.attachments.all %}
+            <li class="mc-att-item">
+                <a class="mc-att-preview" href="{% url 'hk_message_attachment' mlist_fqdn=mlist.name message_id_hash=email.message_id_hash counter=attachment.counter filename=attachment.name %}"{% if attachment|mc_att_is_inline %} target="_blank" rel="noopener noreferrer"{% endif %} tabindex="-1" aria-hidden="true">
+                    {% if attachment|mc_att_is_image %}
+                    <img class="mc-att-thumb" src="{% url 'hk_message_attachment' mlist_fqdn=mlist.name message_id_hash=email.message_id_hash counter=attachment.counter filename=attachment.name %}" alt="" loading="lazy" decoding="async">
+                    {% else %}
+                    <span class="mc-att-icon"><i class="fa {{ attachment|mc_att_icon_class }}"></i><span class="mc-att-badge">{{ attachment|mc_att_badge }}</span></span>
+                    {% endif %}
+                </a>
+                <div class="mc-att-details">
+                    <a class="mc-att-name" href="{% url 'hk_message_attachment' mlist_fqdn=mlist.name message_id_hash=email.message_id_hash counter=attachment.counter filename=attachment.name %}"{% if attachment|mc_att_is_inline %} target="_blank" rel="noopener noreferrer"{% endif %}>{{ attachment.name }}</a>
+                    <span class="mc-att-meta">({{ attachment.content_type }} &mdash; {{ attachment.size|filesizeformat }})</span>
+                    {% if attachment|mc_att_is_inline %}
+                    <a class="mc-att-dl" href="{% url 'hk_message_attachment' mlist_fqdn=mlist.name message_id_hash=email.message_id_hash counter=attachment.counter filename=attachment.name %}?download=1" download="{{ attachment.name|escape }}" title="{% trans 'Download' %}"><i class="fa fa-download" aria-hidden="true"></i><span class="visually-hidden">{% trans "Download" %}</span></a>
+                    {% endif %}
+                </div>
+            </li>
+        {% endfor %}
+        </ul>
+    </div>
+    {% endif %}'''
+
+    text = replace_once(text, unfolded_pattern, lambda _m: unfolded_replacement, "hyperkitty unfolded attachments")
+
+    folded_pattern = (
+        r"            <ul class=\"attachments-list list-unstyled dropdown-menu\">\n"
+        r"            \{% for attachment in email\.attachments\.all %\}\n"
+        r"                <li>.*?</li>\n"
+        r"            \{% endfor %\}\n"
+        r"            </ul>"
+    )
+    folded_replacement = '''            <ul class="attachments-list list-unstyled dropdown-menu mc-att-dropdown">
+            {% for attachment in email.attachments.all %}
+                <li class="mc-att-dropdown-item">
+                    <a class="dropdown-item mc-att-dropdown-link" href="{% url 'hk_message_attachment' mlist_fqdn=mlist.name message_id_hash=email.message_id_hash counter=attachment.counter filename=attachment.name %}"{% if attachment|mc_att_is_inline %} target="_blank" rel="noopener noreferrer"{% endif %} title="{{ attachment.content_type|escape }}, {{ attachment.size|filesizeformat }}">
+                        {% if attachment|mc_att_is_image %}
+                        <img class="mc-att-thumb mc-att-thumb-sm" src="{% url 'hk_message_attachment' mlist_fqdn=mlist.name message_id_hash=email.message_id_hash counter=attachment.counter filename=attachment.name %}" alt="" loading="lazy" decoding="async">
+                        {% else %}
+                        <span class="mc-att-icon mc-att-icon-sm" aria-hidden="true"><i class="fa {{ attachment|mc_att_icon_class }}"></i></span>
+                        {% endif %}
+                        <span class="mc-att-dropdown-name">{{ attachment.name }}</span>
+                    </a>
+                </li>
+            {% endfor %}
+            </ul>'''
+
+    text = replace_once(text, folded_pattern, lambda _m: folded_replacement, "hyperkitty folded attachments")
+
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(text)
+    shutil.copyfile(
+        Path(__file__).resolve().parent / "maynardchess_attachments.py",
+        out / "maynardchess_attachments.py",
+    )
+
+
 def main():
     postorius, hyperkitty, fragments, output, version = sys.argv[1:]
     out = Path(output)
@@ -173,6 +266,7 @@ def main():
 
     build_summary(postorius, out)
     build_reflow(hyperkitty, out)
+    build_attachments(hyperkitty, out)
 
 
 if __name__ == "__main__":

@@ -502,8 +502,13 @@ in
     TEMPLATES[0]["OPTIONS"]["libraries"] = {
         **TEMPLATES[0]["OPTIONS"].get("libraries", {}),
         "maynardchess_reflow": "maynardchess_reflow",
+        "maynardchess_attachments": "maynardchess_attachments",
     }
-    MIDDLEWARE = [*MIDDLEWARE, "maynardchess_reflow.ReflowMetadataMiddleware"]
+    MIDDLEWARE = [
+        *MIDDLEWARE,
+        "maynardchess_reflow.ReflowMetadataMiddleware",
+        "maynardchess_attachments.AttachmentResponseMiddleware",
+    ]
 
     # Google sign-in for the Maynard Chess list (Daniel, 2026-12-31): the two-click
     # "Join with Google" flow. Only Google is enabled. The OAuth client ID and secret are
