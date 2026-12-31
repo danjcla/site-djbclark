@@ -493,6 +493,18 @@ in
   environment.etc."mailman3/settings.py".text = lib.mkAfter ''
     TEMPLATES[0]["DIRS"] = ["${clubTemplates}", *TEMPLATES[0].get("DIRS", [])]
 
+    # Forum display: reflow plain-text paragraphs and remember format=flowed
+    # separately from the archived messages.
+    import sys as _mc_sys
+    _mc_sys.path.insert(0, "${clubTemplates}")
+    TEMPLATES[0] = dict(TEMPLATES[0])
+    TEMPLATES[0]["OPTIONS"] = dict(TEMPLATES[0].get("OPTIONS", {}))
+    TEMPLATES[0]["OPTIONS"]["libraries"] = {
+        **TEMPLATES[0]["OPTIONS"].get("libraries", {}),
+        "maynardchess_reflow": "maynardchess_reflow",
+    }
+    MIDDLEWARE = [*MIDDLEWARE, "maynardchess_reflow.ReflowMetadataMiddleware"]
+
     # Google sign-in for the Maynard Chess list (Daniel, 2026-12-31): the two-click
     # "Join with Google" flow. Only Google is enabled. The OAuth client ID and secret are
     # read at startup from ${googleOAuthRuntime}, a copy of the root-only credstore file

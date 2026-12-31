@@ -102,6 +102,40 @@ def build_summary(postorius, out):
     target.write_text(summary)
 
 
+def build_reflow(hyperkitty, out):
+    """Mark message bodies; the static script reflows them for display only."""
+    base = find_base(hyperkitty, "hyperkitty")
+    patterns = [
+        ("messages/message.html", r'<div class="email-body [^"]*">'),
+        ("ajax/temp_message.html", r'<div class="email-body">'),
+    ]
+    for relative, pattern in patterns:
+        text = (base.parent / relative).read_text()
+
+        def mark(match):
+            opening = match.group(0)
+            preserve = "{% if email.display_fixed %} data-mc-preserve{% endif %}"
+            return opening[:-1] + ' data-mc-format="{{ email|mc_reflow_format }}"' + preserve + ">"
+
+        text = replace_once(text, pattern, mark, "hyperkitty " + relative)
+        text = "{% load maynardchess_reflow %}" + "\n" + text
+        target = out / "hyperkitty" / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text)
+
+    script = Path(__file__).resolve().parent / "static/maynardchess/reflow.js"
+    version = hashlib.sha256(script.read_bytes()).hexdigest()[:12]
+    snippet = (
+        '{% load static %}<script defer src="{% static '
+        + "'maynardchess/reflow.js'" + ' %}?v='
+        + version + '">' + "</" + "script>" + "\n</head>"
+    )
+    target = out / "hyperkitty/base.html"
+    target.write_text(replace_once(target.read_text(), r"</head>", snippet, "hyperkitty reflow"))
+    shutil.copyfile(Path(__file__).resolve().parent / "maynardchess_reflow.py",
+                    out / "maynardchess_reflow.py")
+
+
 def main():
     postorius, hyperkitty, fragments, output, version = sys.argv[1:]
     out = Path(output)
@@ -138,6 +172,7 @@ def main():
         target.write_text(text)
 
     build_summary(postorius, out)
+    build_reflow(hyperkitty, out)
 
 
 if __name__ == "__main__":
