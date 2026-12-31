@@ -4,7 +4,16 @@ let
   cfg = config.services.hermesMigration;
   user = "djbclark";
   home = "/home/${user}";
-  hermesHome = "${home}/.hermes";
+  isolated = cfg.isolateRuntime;
+  runtimeUser = "hermes-runtime";
+  runtimeHome = "/var/lib/${runtimeUser}";
+  hermesHome = "${if isolated then runtimeHome else home}/.hermes";
+  # Include every service that runs code from the fork or writes its auth store.
+  # Do not change the PostgreSQL peer identity, other proxies or the shared bus.
+  runtimeNames = [
+    "gateway" "dashboard" "mcp-bridge" "memory-journal"
+    "gateway-fork-invariants" "bot-screen" "xai-oauth-bridge"
+  ];
   migration = "/var/lib/hermes-migration";
   rfbDir = "${hermesHome}/bot-desktop";
   runtimeBin = "${migration}/bin";
@@ -84,17 +93,69 @@ let
   # binary or fixture is never replaced with an alternate runtime.
   runtime = name: "${runtimeBin}/${name}";
   app = args: lib.escapeShellArgs args;
+  checkProvider = ''
+    if ! ${pkgs.jq}/bin/jq -e '.agents.providers.hermes.enabled == false' \
+        ${home}/.paseo/config.json >/dev/null 2>&1; then
+      echo 'Paseo Hermes provider must be explicitly disabled' >&2
+      exit 1
+    fi
+  '';
+  checkIndex = ''
+    if ! ${pkgs.plocate}/bin/plocate --database /var/lib/plocate/plocate.db --limit 1 /etc >/dev/null; then
+      echo 'The host-local plocate index must be populated before the gateway starts' >&2
+      exit 1
+    fi
+  '';
+  # PID 1 connects once per start, including restarts. Never pass the operator's
+  # config, index, session bus or general vault access to the agent.
+  inputs = {
+    provider = checkProvider + "printf ok";
+    gateway = checkProvider + checkIndex + "printf ok";
+    dashboard = ''
+      exec /run/current-system/sw/bin/sudo-secretspec get HERMES_DASHBOARD_BASIC_AUTH_SECRET \
+        --reason 'Hermes dashboard startup' </dev/null
+    '';
+  };
+  socketPath = name: "/run/hermes-input-${name}.sock";
+  inputSockets = lib.mapAttrs' (name: _: lib.nameValuePair "hermes-input-${name}" {
+    socketConfig = {
+      ListenStream = socketPath name;
+      SocketMode = "0600";
+      Accept = true;
+      RemoveOnStop = true;
+    };
+  }) inputs;
+  inputServices = lib.mapAttrs' (name: body: lib.nameValuePair "hermes-input-${name}@" {
+    serviceConfig = {
+      User = user;
+      Group = "users";
+      ExecStart = pkgs.writeShellScript "hermes-input-${name}" body;
+      StandardInput = "socket";
+      StandardOutput = "socket";
+      StandardError = "null";
+      LimitCORE = 0;
+      RuntimeMaxSec = 20;
+    };
+  }) inputs;
   service =
     {
       name, command, conditions ? staging, dependencies ? [ ],
       environment ? { }, configOverrides ? { }, autoStart ? true,
     }:
     let
+      private = isolated && builtins.elem name runtimeNames;
+      needsState = private || (isolated && builtins.elem name [ "mcp-auth" "xai-oauth-auth" "funnel" ]);
+      cutover = builtins.elem "${migration}/cutover.ready" conditions;
+      guard = if name == "gateway" then "gateway" else "provider";
+      requiredInputs = lib.optionals private (
+        lib.optional cutover guard ++ lib.optional (name == "dashboard") "dashboard"
+      );
+      deps = dependencies ++ map (input: "hermes-input-${input}.socket") requiredInputs;
       start = pkgs.writeShellScript "${name}-start" (
-        lib.optionalString (builtins.elem "${migration}/cutover.ready" conditions) ''
-          if ! ${pkgs.jq}/bin/jq -e '.agents.providers.hermes.enabled == false' \
-              ${home}/.paseo/config.json >/dev/null; then
-            echo 'Paseo Hermes provider must be explicitly disabled' >&2
+        lib.optionalString (cutover && !private) checkProvider
+        + lib.optionalString (cutover && private) ''
+          if [[ "$(<"$CREDENTIALS_DIRECTORY/${guard}")" != ok ]]; then
+            echo 'Hermes operator preflight failed' >&2
             exit 1
           fi
         ''
@@ -104,27 +165,44 @@ let
     {
       description = "Hermes migration ${name}";
       wantedBy = lib.optional autoStart "multi-user.target";
-      after = [ "network-online.target" ] ++ dependencies;
+      after = [ "network-online.target" ] ++ deps;
       wants = [ "network-online.target" ];
-      requires = dependencies;
-      unitConfig.ConditionPathExists = conditions;
+      requires = deps;
+      unitConfig.ConditionPathExists = conditions ++ lib.optional needsState "${migration}/isolation.ready";
       path = runtimePackages;
       environment = {
-        HOME = home;
-        HERMES_HOME = hermesHome;
-        DBUS_SESSION_BUS_ADDRESS = "unix:path=/run/agent-session-bus/bus";
+        HOME = if private then runtimeHome else home;
+        HERMES_HOME = if private then hermesHome else "${home}/.hermes";
         TZ = "America/New_York";
         SSL_CERT_FILE = "/etc/ssl/certs/ca-certificates.crt";
         LD_LIBRARY_PATH = pipWheelLdLibraryPath;
+      } // lib.optionalAttrs (!private) {
+        DBUS_SESSION_BUS_ADDRESS = "unix:path=/run/agent-session-bus/bus";
       } // environment;
       serviceConfig = {
         ExecStart = start;
-        User = user;
-        Group = "users";
+        User = if private then runtimeUser else user;
+        Group = if private then runtimeUser else "users";
         UMask = "0077";
         Restart = "on-failure";
         RestartSec = 10;
-      } // configOverrides;
+      } // configOverrides // lib.optionalAttrs private {
+        WorkingDirectory = runtimeHome;
+        NoNewPrivileges = true;
+        CapabilityBoundingSet = "";
+        RestrictSUIDSGID = true;
+        ProtectSystem = "strict";
+        ProtectHome = "tmpfs";
+        # The staged launcher still imports the fork via its old absolute path.
+        # In this namespace that path aliases only the private runtime home.
+        BindPaths = [ "${runtimeHome}:${home}" ];
+        ReadWritePaths = [ runtimeHome ];
+        InaccessiblePaths = [ "-/run/agent-session-bus" "-/run/wrappers" ];
+        PrivateTmp = true;
+        ProtectProc = "invisible";
+        LimitCORE = 0;
+        LoadCredential = map (input: "${input}:${socketPath input}") requiredInputs;
+      };
     };
 
   # Retrieve named broker entries into the service environment. Values are
@@ -260,6 +338,7 @@ in
 {
   options.services.hermesMigration = {
     enable = lib.mkEnableOption "the held vps-hub Hermes migration runtime";
+    isolateRuntime = lib.mkEnableOption "an unprivileged Hermes fork and auth-store runtime";
     tailnetAddress = lib.mkOption {
       type = lib.types.str;
       description = "Local Tailscale IPv4 address for dashboard and authenticated xAI ingress.";
@@ -278,14 +357,21 @@ in
     networking.firewall.interfaces.tailscale0.allowedTCPPorts = [ 9119 14012 ];
     systemd.tmpfiles.rules = [ "d ${migration} 0755 root root - -" ];
 
-    systemd.services = {
+    users.groups = lib.optionalAttrs isolated { ${runtimeUser} = { }; };
+    users.users = lib.optionalAttrs isolated {
+      ${runtimeUser} = {
+        isSystemUser = true;
+        group = runtimeUser;
+        home = runtimeHome;
+        createHome = true;
+        homeMode = "0700";
+      };
+    };
+    systemd.sockets = lib.optionalAttrs isolated inputSockets;
+    systemd.services = lib.optionalAttrs isolated inputServices // {
       hermes-gateway = service {
         name = "gateway";
-        command = ''
-          if ! plocate --database /var/lib/plocate/plocate.db --limit 1 /etc >/dev/null; then
-            echo 'The host-local plocate index must be populated before the gateway starts' >&2
-            exit 1
-          fi
+        command = lib.optionalString (!isolated) checkIndex + ''
           if ! ${pkgs.jq}/bin/jq -e '
             if type == "object" then .jobs else . end
             | arrays
@@ -296,7 +382,8 @@ in
           fi
         '' + command [ (runtime "hermes") "gateway" "run" ];
         conditions = activation ++ [ "${hermesHome}/config.yaml" ];
-        dependencies = [ "agent-session-bus.service" "litellm.service" "hermes-bot-screen.service" ];
+        dependencies = lib.optional (!isolated) "agent-session-bus.service"
+          ++ [ "litellm.service" "hermes-bot-screen.service" ];
         environment = {
           DISPLAY = ":90";
           XAUTHORITY = "/run/hermes-bot-screen/Xauthority";
@@ -304,7 +391,11 @@ in
       };
       hermes-dashboard = service {
         name = "dashboard";
-        command = brokerCommand [ "HERMES_DASHBOARD_BASIC_AUTH_SECRET" ] [
+        command = (if isolated then ''
+          HERMES_DASHBOARD_BASIC_AUTH_SECRET="$(<"$CREDENTIALS_DIRECTORY/dashboard")" || exit 1
+          test -n "$HERMES_DASHBOARD_BASIC_AUTH_SECRET" || exit 1
+          export HERMES_DASHBOARD_BASIC_AUTH_SECRET
+        '' else broker "HERMES_DASHBOARD_BASIC_AUTH_SECRET") + command [
           (runtime "hermes") "dashboard" "--host" address "--port" "9119" "--no-open" "--skip-build"
         ];
         conditions = staging ++ [ "${hermesHome}/config.yaml" ];
@@ -402,6 +493,12 @@ in
         command = lib.concatMapStrings broker [ "LITELLM_MASTER_KEY" "LITELLM_SALT_KEY" "LITELLM_DATABASE_URL" ]
           + ''
             export DATABASE_URL="$LITELLM_DATABASE_URL"
+            if GEMINI_API_KEY="$(/run/current-system/sw/bin/sudo-secretspec get GEMINI_API_KEY --reason 'LiteLLM Gemini fallback' </dev/null 2>/dev/null)" && [ -n "$GEMINI_API_KEY" ]; then
+              export GEMINI_API_KEY
+            else
+              unset GEMINI_API_KEY
+              printf '%s\n' 'LiteLLM Gemini fallback unavailable: broker did not provide GEMINI_API_KEY' >&2
+            fi
           ''
           + prismaEngineExports
           + command [ (runtime "litellm") "--config" "${home}/.litellm/config.yaml" "--host" loopback "--port" "4000" ];

@@ -1,0 +1,39 @@
+# Maynard Chess club site build (Daniel, 2026-12-29).
+# Club-only build steps, moved out of imap2blog/Makefile so Zak's Makefile stays his.
+# Zak's make is used only to compile the C++ tools (make all).
+# preview and publish (the commands Zak runs) call "just build".
+
+club := justfile_directory()
+imap2blog := club / "imap2blog"
+build_dir := club / "build"
+site := build_dir / "site"
+config := imap2blog / "noncode/club-dev.cfg"
+club_maildir := "/home/djbclark/Maildir"
+sandbox_dir := "/srv/maynardchess/dev"
+prod_dir := "/srv/maynardchess/prod"
+
+default:
+    @just --list
+
+# Compile the tools with Zak's Makefile.
+compile:
+    cd {{imap2blog}} && make all
+
+# Rebuild every page from the club Publish folder into build/site.
+build: compile
+    rm -rf {{site}}
+    mkdir -p {{site}}
+    cd {{imap2blog}} && REMOTE_USER=djbclark ./imap2blog {{config}} --source={{club_maildir}}/Publish \
+      --webroot={{site}} --dest=/ --all-leaves \
+      > {{build_dir}}/imap2blog.html
+    cd {{imap2blog}} && make -C noncode sitestatic SITE_OUT={{site}}
+    python3 {{imap2blog}}/noncode/club-postprocess.py {{site}}
+    @if grep -il crowdwisers $(find {{site}} -name '*.html'); then echo "CrowdWisers branding still present"; exit 1; fi
+
+# Build and copy the site to the dev (sandbox) root.
+sandbox: build
+    rsync -rlv --delete --exclude '.*' {{site}}/ {{sandbox_dir}}/
+
+# Build and copy the site to the production root.
+prod: build
+    rsync -rlv --delete --exclude '.*' {{site}}/ {{prod_dir}}/

@@ -1,0 +1,40 @@
+name: Deploy branch ancestry gate
+
+on:
+  push:
+    branches:
+      - deploy-vps-hub
+  schedule:
+    - cron: "17 13 * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  ancestry:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify deploy-vps-hub is an ancestor of or equal to master
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin master deploy-vps-hub
+          MASTER_SHA="$(git rev-parse origin/master)"
+          DEPLOY_SHA="$(git rev-parse origin/deploy-vps-hub)"
+          echo "origin/master:         $MASTER_SHA"
+          echo "origin/deploy-vps-hub: $DEPLOY_SHA"
+          if git merge-base --is-ancestor "$DEPLOY_SHA" "$MASTER_SHA"; then
+            echo "OK: deploy-vps-hub is an ancestor of (or equal to) master."
+            exit 0
+          fi
+          echo "::error::deploy-vps-hub ($DEPLOY_SHA) has diverged from master ($MASTER_SHA)!"
+          echo "Commits on deploy-vps-hub missing from master:"
+          git log --oneline "${MASTER_SHA}..${DEPLOY_SHA}"
+          exit 1

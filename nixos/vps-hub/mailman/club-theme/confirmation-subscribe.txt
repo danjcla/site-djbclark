@@ -1,0 +1,13 @@
+Confirm your subscription to the Maynard Chess mailing list
+
+We received a request to subscribe $user_email to $display_name.
+
+Open this link, then click "Confirm" on the page:
+
+https://mail.maynardchess.club/mailman/postorius/lists/maynard-chess.maynardchess.club/confirm/?token=$token
+
+You don't need an account. You can also confirm by replying to this email.
+
+If you didn't ask to join, ignore this email and you won't be subscribed.
+
+Questions? Contact $owner_email.

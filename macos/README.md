@@ -444,5 +444,5 @@ the memory diet. The other recipes do not run unless you name them.
 | [`mds-xpc-clients/`](mds-xpc-clients/) | `just mds-clients`. Diagnostic only. It does not stop `mds`. |
 | [`net-watch/`](net-watch/) | plist only. Installed by `net-watch install`. Behaviour: [`docs/net-watch.md`](../docs/net-watch.md). |
 | [`stagger-login/`](stagger-login/) | plist only. The program is `bin/stagger-login-sync-agent`, outside this folder. |
-| [`athena-kerberos/`](athena-kerberos/README.md) | moved to [athena-mac](https://forgejo.mit.edu/djbclark/athena-mac). Nothing to install. |
+| [`athena-kerberos/`](athena-kerberos/README.md) | moved to `athena-mac` (formerly on retired Forgejo; local checkout `~/src/athena-mac`). Nothing to install. |
 | [`graft/`](graft/) | code-index cards for this folder. Not a tool. |

@@ -125,7 +125,8 @@ session, 2026-10-15), so hits are not split across two caches.
    pre-v0.3 `gh attestation verify` / `stage-image.yml` check), rewrites the pin
    (`nixos/vps-hub/gradle-cache.nix`, `registry/ports.yml`, item 1
    above), checks that vps-hub still evaluates with exactly that image, commits to
-   `master`, and fast-forwards `deploy-vps-hub` when nothing else under `nixos/` is
+   `master`, and fast-forwards `deploy-vps-hub`
+   as the `frdminc-vps-hub-promote` GitHub App when nothing else under `nixos/` is
    waiting (the [nixos-in-git.md](nixos-in-git.md) rule); the host's 04:00 run pulls it.
    A promoted bump sends a Telegram message (route `gha.gradle-cache-repin`, Pings topic)
    with the release notes link: read them for anything touching auth, storage or network
@@ -135,7 +136,7 @@ session, 2026-10-15), so hits are not split across two caches.
    carries the latest digest. By hand, the same steps: `bin/gradle-cache-repin resolve`,
    `bin/gradle-cache-repin verify v<ver> <digest>`, `bin/gradle-cache-repin apply <ver> <digest>`,
    commit, then promote and apply as in [nixos-in-git.md](nixos-in-git.md)
-   (`git push origin master:deploy-vps-hub`, then `systemctl start nixos-upgrade` on the VPS).
+   (run `.github/workflows/promote-vps-hub.yml` for the approved commit SHA, then `systemctl start nixos-upgrade` on the VPS).
 6. Pinned FosterStack root key (`.github/keys/fosterstack-release-key-root.pub`, ECDSA P-256):
    sourced from `fosterstack/cache` tag `v0.3.2` (commit `6fc5f921a552102dce334f18f14e2a0f45ae9260`,
    `.github/policy/release-key-root.pub`), PEM SHA-256
