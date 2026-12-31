@@ -29,6 +29,12 @@ def find_base(package, app):
 def build_summary(postorius, out):
     """Put the original anonymous subscription form first on the list summary."""
     summary = (find_base(postorius, "postorius").parent / "lists/summary.html").read_text()
+    if "{% load socialaccount %}" not in summary:
+        # Django requires {% extends %} to be the first template tag, so load after it.
+        extends_tag = '{% extends "postorius/base.html" %}'
+        if extends_tag not in summary:
+            raise SystemExit("summary.html: expected extends tag not found")
+        summary = summary.replace(extends_tag, extends_tag + "\n{% load socialaccount %}", 1)
     forms = list(re.finditer(
         r'<form action="\{% url \'list_anonymous_subscribe\' list\.list_id %\}".*?</form>',
         summary,
@@ -41,6 +47,15 @@ def build_summary(postorius, out):
     top = '''    {% if not user.is_authenticated and anon_subscribe %}
       <section class="mc-join" id="join" aria-labelledby="mc-join-heading">
         <h2 id="mc-join-heading">{% trans 'Join the Maynard Chess mailing list' %}</h2>
+        {% get_providers as mc_social_providers %}
+        {% for provider in mc_social_providers %}
+        {% if provider.id == 'google' %}
+        <p class="mc-join-social">
+          <a class="btn btn-primary mc-join-google" href="{% provider_login_url 'google' process='login' next=request.get_full_path %}">{% trans 'Join with Google' %}</a>
+        </p>
+        <p class="mc-join-or">{% trans 'Or join with your email address:' %}</p>
+        {% endif %}
+        {% endfor %}
         <p>{% trans 'No account needed. Enter your email address, then confirm using the email we send you.' %}</p>
         ''' + anon_form + '''
         <p class="mc-join-secondary">
