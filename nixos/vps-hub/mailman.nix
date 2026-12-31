@@ -96,6 +96,10 @@ let
   # Maple-and-walnut club theme. Base templates are derived from the installed
   # Mailman packages so upstream template changes are retained on upgrade.
   clubTheme = ./mailman/club-theme;
+  # Google OAuth client for Mailman social login: canonical copy root 0600 in credstore,
+  # runtime copy readable only by mailman-web.
+  googleOAuthCredstore = "/etc/credstore/maynardchess-google-oauth.json";
+  googleOAuthRuntime = "/var/lib/mailman-web/google-oauth.json";
   clubCssVersion = builtins.substring 0 12 (builtins.hashFile "sha256" ./mailman/club-theme/static/maynardchess/club.css);
   clubTemplates = pkgs.runCommand "maynardchess-mailman-templates" {
     nativeBuildInputs = [ pkgs.python3 ];
@@ -488,7 +492,57 @@ in
   # mailman-web's default template loaders and context processors across upgrades.
   environment.etc."mailman3/settings.py".text = lib.mkAfter ''
     TEMPLATES[0]["DIRS"] = ["${clubTemplates}", *TEMPLATES[0].get("DIRS", [])]
+
+    # Google sign-in for the Maynard Chess list (Daniel, 2026-12-31): the two-click
+    # "Join with Google" flow. Only Google is enabled. The OAuth client ID and secret are
+    # read at startup from ${googleOAuthRuntime}, a copy of the root-only credstore file
+    # ${googleOAuthCredstore} made by mailman-google-oauth.service, so they never enter git
+    # or the Nix store. Until that file exists, Google stays disabled and the site is unchanged.
+    SOCIALACCOUNT_LOGIN_ON_GET = True
+    _mc_google_oauth = "${googleOAuthRuntime}"
+    if os.path.exists(_mc_google_oauth):
+        import json as _mc_json
+        with open(_mc_google_oauth) as _mc_f:
+            _mc_google = _mc_json.load(_mc_f)
+        _mc_google = _mc_google.get("web", _mc_google.get("installed", _mc_google))
+        if _mc_google.get("client_id") and _mc_google.get("client_secret"):
+            if "allauth.socialaccount.providers.google" not in INSTALLED_APPS:
+                INSTALLED_APPS = list(INSTALLED_APPS) + ["allauth.socialaccount.providers.google"]
+            SOCIALACCOUNT_PROVIDERS = dict(SOCIALACCOUNT_PROVIDERS)
+            SOCIALACCOUNT_PROVIDERS["google"] = dict(
+                SOCIALACCOUNT_PROVIDERS.get("google", {}),
+                SCOPE=["email", "profile"],
+                AUTH_PARAMS={"access_type": "online"},
+                APPS=[{
+                    "client_id": _mc_google["client_id"],
+                    "secret": _mc_google["client_secret"],
+                    "key": "",
+                }],
+            )
+        del _mc_google, _mc_f
   '';
+
+  # Copy the Google OAuth client from credstore into a mailman-web-readable file before
+  # mailman-web starts. Skipped while the credstore file is absent.
+  systemd.services.mailman-google-oauth = {
+    description = "Install the Google OAuth client for Mailman web social login";
+    before = [
+      "mailman-web-setup.service"
+      "mailman-uwsgi.service"
+      "hyperkitty.service"
+    ];
+    wantedBy = [ "multi-user.target" ];
+    unitConfig.ConditionPathExists = googleOAuthCredstore;
+    serviceConfig = {
+      Type = "oneshot";
+      RemainAfterExit = true;
+    };
+    path = [ pkgs.coreutils ];
+    script = ''
+      install -m 0600 -o ${config.services.mailman.webUser} -g mailman \
+        ${googleOAuthCredstore} ${googleOAuthRuntime}
+    '';
+  };
 
   environment.systemPackages = [
     dkimDns

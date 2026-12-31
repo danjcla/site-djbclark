@@ -616,3 +616,13 @@ body.mc-postorius .mc-join-secondary {
     padding: 1rem;
   }
 }
+
+/* "Join with Google" link in the anonymous join box (shown only when the Google provider is configured). */
+body.mc-postorius .mc-join-social {
+  margin: 0.5rem 0 0.75rem;
+}
+
+body.mc-postorius .mc-join-or {
+  margin: 0 0 0.5rem;
+  color: var(--mc-muted);
+}
