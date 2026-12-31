@@ -1,0 +1,7 @@
+:root { color-scheme: light dark; }
+body { font: 16px/1.5 system-ui, sans-serif; max-width: 26rem; margin: 12vh auto; padding: 0 1rem; }
+h1 { font-size: 1.4rem; }
+a.btn { display: block; margin: .75rem 0; padding: .7rem 1rem; border: 1px solid currentColor; border-radius: .4rem;
+        text-align: center; text-decoration: none; color: inherit; font-weight: 600; }
+a.btn:hover, a.btn:focus { background: color-mix(in srgb, currentColor 12%, transparent); }
+small { opacity: .75; }

@@ -1,0 +1,12 @@
+<!-- Maynard Chess club header. Navigation URLs are copied from https://maynardchess.club/. -->
+<a class="mc-skip-link" href="#mc-main">Skip to main content</a>
+<header id="header" class="mc-header">
+  <nav aria-label="Site">
+    <ul>
+      <li><a class="brand" href="https://maynardchess.club/"><img id="logo" src="https://maynardchess.club/logo.svg?v=ddfd4fe5fe" alt="Maynard Chess"/><span aria-hidden="true">Maynard Chess</span></a></li>
+      <li><a href="https://maynardchess.club/index.html">Home</a></li>
+      <li><a href="https://forums.maynardchess.club/"{% if mc_app == "hyperkitty" %} aria-current="true"{% endif %}>Forums</a></li>
+      <li><a href="https://mail.maynardchess.club/mailman/postorius/lists/maynard-chess.maynardchess.club/"{% if mc_app == "postorius" %} aria-current="true"{% endif %}>Mailing list</a></li>
+    </ul>
+  </nav>
+</header>
