@@ -94,6 +94,10 @@
         pkgs = nixpkgs.legacyPackages.x86_64-linux;
       };
 
+      checks.x86_64-linux.hermes-isolation = import ./tests/hermes-isolation.nix {
+        pkgs = nixpkgs.legacyPackages.x86_64-linux;
+      };
+
       checks.x86_64-linux.hermes-bot-screen = import ./tests/hermes-bot-screen.nix {
         pkgs = nixpkgs.legacyPackages.x86_64-linux;
       };

@@ -1,0 +1,206 @@
+/* Maple-and-walnut theme for Django administration. */
+:root,
+html[data-theme="light"],
+html:root[data-theme="dark"] {
+  --primary: #a57346;
+  --secondary: #6e3923;
+  --accent: #e4b56a;
+  --primary-fg: #fffaf3;
+  --body-fg: #2c1c12;
+  --body-bg: #f3e6d2;
+  --body-quiet-color: #5c4636;
+  --body-medium-color: #5c4636;
+  --body-loud-color: #2c1c12;
+  --header-color: #f6efe4;
+  --header-branding-color: #f6efe4;
+  --header-bg: #3b2416;
+  --header-link-color: #f6efe4;
+  --breadcrumbs-fg: #f6efe4;
+  --breadcrumbs-link-fg: #fffaf3;
+  --breadcrumbs-bg: #6e3923;
+  --link-fg: #6b3418;
+  --link-hover-color: #3b2416;
+  --link-selected-fg: #3b2416;
+  --hairline-color: #e0d0b6;
+  --border-color: #a57346;
+  --darkened-bg: #f3e6d2;
+  --selected-bg: #ead9c0;
+  --selected-row: #ead9c0;
+  --button-fg: #fffaf3;
+  --button-bg: #3b2416;
+  --button-hover-bg: #6e3923;
+  --default-button-bg: #6e3923;
+  --default-button-hover-bg: #3b2416;
+  --object-tools-fg: #fffaf3;
+  --object-tools-bg: #6e3923;
+  --object-tools-hover-bg: #3b2416;
+  --font-family-primary: Georgia, "Times New Roman", serif;
+  color-scheme: light;
+}
+
+body { background: #f3e6d2; color: #2c1c12; }
+
+#header {
+  flex-wrap: wrap;
+  padding: 0 24px 8px;
+  background: #3b2416;
+  box-shadow: inset 0 -6px 0 #c9954a, inset 0 -9px 0 #6e3923;
+  padding-bottom: 17px;
+  color: #f6efe4;
+}
+#header #branding { display: contents; }
+#header .mc-admin-club {
+  order: -2;
+  flex: 0 0 calc(100% + 48px);
+  margin: 0 -24px 8px;
+  box-sizing: border-box;
+  background: #3b2416;
+}
+#header .mc-admin-club nav { margin: 0; }
+#header .mc-admin-club ul {
+  list-style: none;
+  margin: 0;
+  padding: 8px 24px;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 18px;
+}
+#header .mc-admin-club li { margin: 0; color: #f6efe4; font-size: 16px; }
+#header .mc-admin-club a,
+#header .mc-admin-club a:link,
+#header .mc-admin-club a:visited {
+  color: #f6efe4;
+  text-decoration: none;
+  padding: 4px 6px;
+}
+#header .mc-admin-club a:hover,
+#header .mc-admin-club a:focus { color: #e4b56a; }
+#header .mc-admin-club a.brand { display: inline-flex; align-items: center; gap: 10px; padding: 0; font-size: 24px; font-weight: 700; }
+#header .mc-admin-club img.mc-admin-logo { width: 48px; height: 48px; flex: none; vertical-align: middle; }
+#header #site-name { font-size: 1.15rem; }
+#header #site-name a:link,
+#header #site-name a:visited { color: #e4b56a; }
+#header #user-tools { font-size: .8125rem; }
+
+#content { background: #fffaf3; }
+h1, h2, h3, h4 { color: #3b2416; }
+.module, #content-related .module, .results, #changelist-filter {
+  background-color: #fffaf3;
+}
+#changelist-filter, #nav-sidebar { background: #ead9c0 !important; color: #2c1c12; }
+.module caption, .module h2, .module h3,
+.inline-group h2,
+#changelist table thead th,
+#result_list th {
+  background: #6e3923;
+  color: #fffaf3;
+}
+#changelist .results td { background-color: #fffaf3; }
+#changelist .results tr.row1 td { background-color: #fffaf3; }
+#changelist .results tr.row2 td { background-color: #f3e6d2; }
+fieldset, .module { border-color: #e0d0b6; }
+input:focus, textarea:focus, select:focus {
+  border-color: #6e3923;
+  outline: 2px solid #c9954a;
+}
+.login #content { background: #fffaf3; border: 1px solid #e0d0b6; }
+
+#footer {
+  background: #ead9c0;
+  border-top: 4px solid #a57346;
+  color: #2c1c12;
+  padding: 20px 24px;
+  text-align: left;
+}
+#footer p { margin: 0 0 .5em; }
+#footer p:last-child { margin-bottom: 0; }
+#footer a { color: #6b3418; }
+body.popup #footer { display: none; }
+
+@media (max-width: 700px) {
+  #header { padding: 0 16px 17px; }
+  #header .mc-admin-club {
+    flex-basis: calc(100% + 32px);
+    margin: 0 -16px 8px;
+  }
+  #header .mc-admin-club ul { padding: 8px 16px; gap: 4px 12px; }
+  #header .mc-admin-club li:first-child { flex: 0 0 100%; }
+  #header .mc-admin-club li:first-child + li a { padding-left: 0; }
+  #header .mc-admin-club li + li a { white-space: nowrap; }
+  #header #user-tools { margin-left: 0; text-align: left; }
+  #content { padding: 16px; }
+}
+
+/* Reset Django admin's list markers and keep the club navigation full width. */
+#header .mc-admin-club ul {
+ margin: 0;
+ padding: 8px 24px;
+ box-sizing: border-box;
+ list-style: none;
+}
+#header .mc-admin-club ul > li {
+ list-style: none;
+ margin: 0;
+ padding: 0;
+ box-sizing: border-box;
+}
+body #header,
+body.login #header {
+ display: flex;
+ flex-direction: row;
+ flex-wrap: wrap;
+ justify-content: flex-start;
+ align-items: center;
+ gap: 8px 12px;
+ padding: 0 0 17px;
+ box-sizing: border-box;
+}
+body #header #branding { display: contents; }
+body #header .mc-admin-club {
+ order: -2;
+ flex: 0 0 100%;
+ width: 100%;
+ margin: 0;
+ padding: 0;
+ box-sizing: border-box;
+}
+body #header #site-name {
+ order: 0;
+ margin: 0 24px;
+ font-size: 1.15rem;
+}
+body #header #user-tools {
+ order: 1;
+ margin: 0 24px 0 auto;
+}
+body.login #header .theme-toggle { order: 1; }
+
+@media (min-width: 701px) and (max-width: 1024px) {
+ body #header { flex-direction: row; }
+}
+@media (max-width: 700px) {
+ body #header,
+ body.login #header { padding: 0 0 17px; }
+ body #header .mc-admin-club ul { padding: 8px 16px; gap: 4px 12px; }
+ body #header #site-name { margin: 0 16px; }
+ body #header #user-tools {
+   order: 1;
+   flex: 0 0 calc(100% - 32px);
+   margin: 0 16px;
+   text-align: left;
+   line-height: 1.8;
+ }
+}
+@media (max-width: 1000px) {
+ .login #container {
+   width: auto;
+   min-width: 0;
+   margin: 20px 12px;
+   box-sizing: border-box;
+ }
+}
+
+@media (min-width: 701px) {
+ body.login #container { width: min(40rem, calc(100% - 24px)); }
+}
