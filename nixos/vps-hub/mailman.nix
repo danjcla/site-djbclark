@@ -351,6 +351,18 @@ in
     "= /mailman" = {
       return = "301 /mailman/";
     };
+    # COD-136: the bare /mailman/ and the list index send signed-out visitors to
+    # "There are currently no mailing lists." Send them to the club list instead.
+    # Exact matches win over the /mailman/ prefix, so every other Mailman path is unchanged.
+    "= /mailman/" = {
+      return = "302 /mailman/postorius/lists/maynard-chess.maynardchess.club/";
+    };
+    "= /mailman/mailman3/lists/" = {
+      return = "302 /mailman/postorius/lists/maynard-chess.maynardchess.club/";
+    };
+    "= /mailman/mailman3/lists" = {
+      return = "302 /mailman/postorius/lists/maynard-chess.maynardchess.club/";
+    };
     "/mailman/" = {
       uwsgiPass = uwsgiSocket;
       # A location that sets any uwsgi_param drops the http-level uwsgi_params (REQUEST_METHOD,
@@ -372,6 +384,13 @@ in
   services.nginx.virtualHosts.${forumsWebHost}.locations = {
     "= /" = {
       return = "302 /archives/";
+    };
+    # COD-136: "Manage lists" in the forum navbar opens the empty list index.
+    "= /mailman3/lists/" = {
+      return = "302 /postorius/lists/maynard-chess.maynardchess.club/";
+    };
+    "= /mailman3/lists" = {
+      return = "302 /postorius/lists/maynard-chess.maynardchess.club/";
     };
     # Same uwsgi_params re-include as above (location-level uwsgi_param drops inherited ones).
     "/".extraConfig = ''
@@ -508,6 +527,8 @@ in
         *MIDDLEWARE,
         "maynardchess_reflow.ReflowMetadataMiddleware",
         "maynardchess_attachments.AttachmentResponseMiddleware",
+        # /latest Download button: cover the whole current month (COD-136).
+        "maynardchess_latest_export.LatestExportMonthMiddleware",
     ]
 
     # Google sign-in for the Maynard Chess list (Daniel, 2026-12-31): the two-click

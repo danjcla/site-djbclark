@@ -227,6 +227,10 @@ def build_attachments(hyperkitty, out):
         Path(__file__).resolve().parent / "maynardchess_attachments.py",
         out / "maynardchess_attachments.py",
     )
+    shutil.copyfile(
+        Path(__file__).resolve().parent / "maynardchess_latest_export.py",
+        out / "maynardchess_latest_export.py",
+    )
 
 
 def main():
