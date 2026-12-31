@@ -167,6 +167,9 @@ in
     wants = [ "network-online.target" ];
     wantedBy = [ "multi-user.target" ];
     unitConfig.ConditionPathExists = gitEnv;
+    restartIfChanged = true;
+    # Restart after systemd reloads so the credential path unit cannot start the old unit.
+    stopIfChanged = false;
     serviceConfig = {
       DynamicUser = true;
       EnvironmentFile = gitEnv;
@@ -425,6 +428,9 @@ in
     wants = [ "network-online.target" ];
     wantedBy = [ "multi-user.target" ];
     unitConfig.ConditionPathExists = tunnelToken;
+    restartIfChanged = true;
+    # Restart after systemd reloads so the credential path unit cannot start the old unit.
+    stopIfChanged = false;
     serviceConfig = {
       LoadCredential = [ "tunnel-token:${tunnelToken}" ];
       ExecStart = "${pkgs.cloudflared}/bin/cloudflared tunnel --no-autoupdate run --token-file %d/tunnel-token";

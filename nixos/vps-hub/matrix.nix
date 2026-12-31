@@ -40,6 +40,9 @@ in
 
   systemd.services.tuwunel = {
     unitConfig.ConditionPathExists = regToken;
+    restartIfChanged = true;
+    # Restart after systemd reloads so the credential path unit cannot start the old unit.
+    stopIfChanged = false;
     serviceConfig.LoadCredential = [ "registration-token:${regToken}" ];
   };
   systemd.paths.tuwunel = {
@@ -56,6 +59,9 @@ in
     wants = [ "network-online.target" ];
     wantedBy = [ "multi-user.target" ];
     unitConfig.ConditionPathExists = tunnelToken;
+    restartIfChanged = true;
+    # Restart after systemd reloads so the credential path unit cannot start the old unit.
+    stopIfChanged = false;
     serviceConfig = {
       LoadCredential = [ "tunnel-token:${tunnelToken}" ];
       ExecStart = "${pkgs.cloudflared}/bin/cloudflared tunnel --no-autoupdate run --token-file %d/tunnel-token";
