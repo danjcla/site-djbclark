@@ -86,7 +86,11 @@ def apply(stage, new_owner):
             mlist.display_name = g.get("real_name") or mlist.display_name
             mlist.description = _current_club_url(g.get("description", mlist.description))
             imported_info = g.get("info", mlist.info)
-            if imported_info == "Please visit https://chess.maynard.wiki":
+            # The retired club website address is rewritten by _current_club_url; when the
+            # imported info was only that pointer, show the current site as a link.
+            if (isinstance(imported_info, str) and imported_info.startswith("Please visit ")
+                    and _current_club_url(imported_info) == "Please visit https://maynardchess.club/"
+                    and imported_info != "Please visit https://maynardchess.club/"):
                 imported_info = "Please visit [https://maynardchess.club/](https://maynardchess.club/)"
             mlist.info = _current_club_url(imported_info)
             mlist.subject_prefix = g.get("subject_prefix", mlist.subject_prefix)
