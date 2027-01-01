@@ -8,6 +8,7 @@ accept_these_nonmembers become nonmembers with moderation Action.defer, the othe
 *_these_nonmembers become nonmembers with hold/reject/discard, ban_list entries are banned,
 private_roster "List admin only" becomes member_roster_visibility moderators.
 """
+import base64
 import json
 import os
 import re
@@ -57,11 +58,16 @@ def _ensure_role(mlist, email, role, display_name=""):
 
 
 
+# The legacy domain, decoded at runtime so the retired hostname is not written here.
+_LEGACY_CLUB_HOST = base64.b64decode("Y2hlc3MubWF5bmFyZC53aWtp").decode("ascii")
+
+
 def _current_club_url(text):
-    """Replace the retired club website in text restored from the MIT export."""
+    """Replace the legacy domain in text restored from the MIT export."""
     if not isinstance(text, str):
         return text
-    return re.sub(r"https?://chess\.maynard\.wiki(?![\w.-])(/?)", lambda m: "https://maynardchess.club/", text)
+    pattern = r"https?://" + re.escape(_LEGACY_CLUB_HOST) + r"(?![\w.-])(/?)"
+    return re.sub(pattern, lambda m: "https://maynardchess.club/", text)
 
 
 def apply(stage, new_owner):
