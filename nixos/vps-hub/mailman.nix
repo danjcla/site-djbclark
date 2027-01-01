@@ -100,6 +100,12 @@ let
   # runtime copy readable only by mailman-web.
   googleOAuthCredstore = "/etc/credstore/maynardchess-google-oauth.json";
   googleOAuthRuntime = "/var/lib/mailman-web/google-oauth.json";
+  # Microsoft and Yahoo OAuth clients (COD-139, 2026-12-31): same layout as Google.
+  # Each provider stays disabled until its root-only credstore file exists.
+  microsoftOAuthCredstore = "/etc/credstore/maynardchess-microsoft-oauth.json";
+  microsoftOAuthRuntime = "/var/lib/mailman-web/microsoft-oauth.json";
+  yahooOAuthCredstore = "/etc/credstore/maynardchess-yahoo-oauth.json";
+  yahooOAuthRuntime = "/var/lib/mailman-web/yahoo-oauth.json";
   clubCssVersion = builtins.substring 0 12 (builtins.hashFile "sha256" ./mailman/club-theme/static/maynardchess/club.css);
   clubTemplates = pkgs.runCommand "maynardchess-mailman-templates" {
     nativeBuildInputs = [ pkgs.python3 ];
@@ -559,6 +565,49 @@ in
             )
         del _mc_google, _mc_f
 
+    # Microsoft and Yahoo sign-in for the Maynard Chess list (Daniel, 2026-12-31).
+    # Each provider is enabled only when its runtime credential file exists and
+    # holds a client_id and client_secret, so the site is unchanged until the
+    # OAuth apps are registered and the files are placed.
+    # Email verification differs by provider:
+    # - Yahoo returns the OIDC email_verified claim, and allauth's Yahoo provider
+    #   marks the email verified only when that claim is true.
+    # - Microsoft Graph returns mail/userPrincipalName with no verification
+    #   signal, and the mail attribute can be set by a tenant admin (nOAuth,
+    #   CVE-2023-36871). Microsoft emails are therefore left unverified
+    #   (VERIFIED_EMAIL stays false): no auto-link, and the normal confirm-by-email
+    #   flow applies before the address is attached to the core member.
+    _mc_extra_oauth = [
+        ("microsoft", "${microsoftOAuthRuntime}", ["User.Read"], {}),
+        ("yahoo", "${yahooOAuthRuntime}", ["openid", "profile", "email"], {}),
+    ]
+    for _mc_name, _mc_path, _mc_scope, _mc_extra in _mc_extra_oauth:
+        if not os.path.exists(_mc_path):
+            continue
+        import json as _mc_json2
+        try:
+            with open(_mc_path) as _mc_f2:
+                _mc_cred = _mc_json2.load(_mc_f2)
+        except (OSError, ValueError):
+            continue
+        _mc_cred = _mc_cred.get("web", _mc_cred.get("installed", _mc_cred))
+        if _mc_cred.get("client_id") and _mc_cred.get("client_secret"):
+            _mc_app_name = "allauth.socialaccount.providers." + _mc_name
+            if _mc_app_name not in INSTALLED_APPS:
+                INSTALLED_APPS = list(INSTALLED_APPS) + [_mc_app_name]
+            SOCIALACCOUNT_PROVIDERS = dict(SOCIALACCOUNT_PROVIDERS)
+            SOCIALACCOUNT_PROVIDERS[_mc_name] = dict(
+                SOCIALACCOUNT_PROVIDERS.get(_mc_name, {}),
+                SCOPE=_mc_scope,
+                APPS=[{
+                    "client_id": _mc_cred["client_id"],
+                    "secret": _mc_cred["client_secret"],
+                    "key": "",
+                }],
+                **_mc_extra
+            )
+    del _mc_extra_oauth
+
     # Link social sign-in to existing accounts by provider-verified email
     # (Daniel, 2026-12-31). Existing list members who never had a web account
     # already get a new web account whose verified address django_mailman3
@@ -620,6 +669,49 @@ in
     script = ''
       install -m 0600 -o ${config.services.mailman.webUser} -g mailman \
         ${googleOAuthCredstore} ${googleOAuthRuntime}
+    '';
+  };
+
+  # Copy the Microsoft and Yahoo OAuth clients from credstore into
+  # mailman-web-readable files before mailman-web starts. Each is skipped while
+  # its credstore file is absent.
+  systemd.services.mailman-microsoft-oauth = {
+    description = "Install the Microsoft OAuth client for Mailman web social login";
+    before = [
+      "mailman-web-setup.service"
+      "mailman-uwsgi.service"
+      "hyperkitty.service"
+    ];
+    wantedBy = [ "multi-user.target" ];
+    unitConfig.ConditionPathExists = microsoftOAuthCredstore;
+    serviceConfig = {
+      Type = "oneshot";
+      RemainAfterExit = true;
+    };
+    path = [ pkgs.coreutils ];
+    script = ''
+      install -m 0600 -o ${config.services.mailman.webUser} -g mailman \
+        ${microsoftOAuthCredstore} ${microsoftOAuthRuntime}
+    '';
+  };
+
+  systemd.services.mailman-yahoo-oauth = {
+    description = "Install the Yahoo OAuth client for Mailman web social login";
+    before = [
+      "mailman-web-setup.service"
+      "mailman-uwsgi.service"
+      "hyperkitty.service"
+    ];
+    wantedBy = [ "multi-user.target" ];
+    unitConfig.ConditionPathExists = yahooOAuthCredstore;
+    serviceConfig = {
+      Type = "oneshot";
+      RemainAfterExit = true;
+    };
+    path = [ pkgs.coreutils ];
+    script = ''
+      install -m 0600 -o ${config.services.mailman.webUser} -g mailman \
+        ${yahooOAuthCredstore} ${yahooOAuthRuntime}
     '';
   };
 
