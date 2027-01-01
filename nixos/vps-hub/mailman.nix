@@ -590,7 +590,13 @@ in
                 _mc_cred = _mc_json2.load(_mc_f2)
         except (OSError, ValueError):
             continue
+        # A JSON file of the wrong shape (null, a list, or {"web": null}) must
+        # leave only this provider disabled, not stop the settings from loading.
+        if not isinstance(_mc_cred, dict):
+            continue
         _mc_cred = _mc_cred.get("web", _mc_cred.get("installed", _mc_cred))
+        if not isinstance(_mc_cred, dict):
+            continue
         if _mc_cred.get("client_id") and _mc_cred.get("client_secret"):
             _mc_app_name = "allauth.socialaccount.providers." + _mc_name
             if _mc_app_name not in INSTALLED_APPS:
