@@ -53,9 +53,25 @@ def build_summary(postorius, out):
         <p class="mc-join-social">
           <a class="btn btn-primary mc-join-google" href="{% provider_login_url 'google' process='login' next=request.get_full_path %}">{% trans 'Join with Google' %}</a>
         </p>
-        <p class="mc-join-or">{% trans 'Or join with your email address:' %}</p>
         {% endif %}
         {% endfor %}
+        {% for provider in mc_social_providers %}
+        {% if provider.id == 'microsoft' %}
+        <p class="mc-join-social">
+          <a class="btn btn-primary mc-join-microsoft" href="{% provider_login_url 'microsoft' process='login' next=request.get_full_path %}">{% trans 'Join with Microsoft' %}</a>
+        </p>
+        {% endif %}
+        {% endfor %}
+        {% for provider in mc_social_providers %}
+        {% if provider.id == 'yahoo' %}
+        <p class="mc-join-social">
+          <a class="btn btn-primary mc-join-yahoo" href="{% provider_login_url 'yahoo' process='login' next=request.get_full_path %}">{% trans 'Join with Yahoo' %}</a>
+        </p>
+        {% endif %}
+        {% endfor %}
+        {% if mc_social_providers %}
+        <p class="mc-join-or">{% trans 'Or join with your email address:' %}</p>
+        {% endif %}
         <p>{% trans 'No account needed. Enter your email address, then confirm using the email we send you.' %}</p>
         ''' + anon_form + '''
         <p class="mc-join-secondary">
