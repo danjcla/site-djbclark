@@ -578,7 +578,7 @@ in
     #   (VERIFIED_EMAIL stays false): no auto-link, and the normal confirm-by-email
     #   flow applies before the address is attached to the core member.
     _mc_extra_oauth = [
-        ("microsoft", "${microsoftOAuthRuntime}", ["User.Read"], {}),
+        ("microsoft", "${microsoftOAuthRuntime}", ["User.Read"], {"TENANT": "consumers"}),
         ("yahoo", "${yahooOAuthRuntime}", ["openid", "profile", "email"], {}),
     ]
     for _mc_name, _mc_path, _mc_scope, _mc_extra in _mc_extra_oauth:
