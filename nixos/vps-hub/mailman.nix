@@ -629,31 +629,19 @@ in
     # If that existing web account never confirmed its email, allauth connects
     # the social account but then stops at the confirmation page, because the
     # local email is still unverified. The provider has verified the same
-    # address, so mark it verified. First drop any unconfirmed local password,
-    # the same protection as allauth's own wipe_password, in case someone else
-    # created that unconfirmed account.
-    def _mc_verify_local_email(sender, request, sociallogin, **kwargs):
-        email = getattr(sociallogin, "_did_authenticate_by_email", None)
-        user = sociallogin.user
-        if not email or user is None or not user.pk:
-            return
-        from allauth.account.models import EmailAddress
-        pending = list(EmailAddress.objects.filter(
-            user=user, email__iexact=email, verified=False))
-        if not pending:
-            return
-        if user.has_usable_password():
-            user.set_unusable_password()
-            user.save(update_fields=["password"])
-        from allauth.account.signals import email_confirmed
-        for ea in pending:
-            ea.verified = True
-            ea.save(update_fields=["verified"])
-            email_confirmed.send(sender=EmailAddress, request=request, email_address=ea)
-
-    from allauth.socialaccount.signals import pre_social_login as _mc_pre_social_login
-    _mc_pre_social_login.connect(
-        _mc_verify_local_email, dispatch_uid="mc_verify_local_email")
+    # address, so maynardchess_social marks it verified, drops any unconfirmed
+    # local password and, if the account had no verified address at all, removes
+    # the social accounts attached before (a Microsoft sign-up saves its
+    # SocialAccount before the address is confirmed).
+    _mc_sys.path.insert(0, "${./mailman/social-login}")
+    import maynardchess_social as _mc_social
+    _mc_social.connect()
+    # Record those removals (ids only) in the journal and mailmanweb.log.
+    LOGGING["loggers"]["maynardchess_social"] = {
+        "handlers": ["console", "file"],
+        "level": "INFO",
+        "propagate": False,
+    }
   '';
 
   # Copy the Google OAuth client from credstore into a mailman-web-readable file before
