@@ -200,7 +200,9 @@ in
         environment = {
           HOST_MODE = "single";
           BASE_URL = "https://vote.freedomincluded.org";
-          EMAIL_NOREPLY = "Freedom Included <noreply@freedomincluded.org>";
+          # Fider v0.42.0 passes EMAIL_NOREPLY raw to SMTP MAIL FROM (smtp.go:103,146),
+          # so this must be a bare addr-spec with no display name or angle brackets.
+          EMAIL_NOREPLY = "noreply@freedomincluded.org";
           EMAIL_SMTP_HOST = "smtp.resend.com";
           EMAIL_SMTP_PORT = "587";
           EMAIL_SMTP_USERNAME = "resend";
@@ -220,7 +222,9 @@ in
         environment = {
           HOST_MODE = "single";
           BASE_URL = "https://vote.fiefd.com";
-          EMAIL_NOREPLY = "fiefd <noreply@freedomincluded.org>";
+          # Bare addr-spec required by Fider SMTP MAIL FROM; uses freedomincluded.org
+          # because fiefd.com is not yet a verified domain in Resend.
+          EMAIL_NOREPLY = "noreply@freedomincluded.org";
           EMAIL_SMTP_HOST = "smtp.resend.com";
           EMAIL_SMTP_PORT = "587";
           EMAIL_SMTP_USERNAME = "resend";
